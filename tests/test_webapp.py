@@ -80,6 +80,78 @@ def test_overview_reports_next_stage(root):
     assert data["next"]["stage"] == "story"
 
 
+def _production_project(root):
+    webapp.create_project(root, {"name": "production-fixture", "genre": "live_action", "theme": "Дождь",
+                                 "format": "wide_16x9", "episodes": 1, "episode_duration_sec": 5}, KNOWLEDGE)
+    project = root / "production-fixture"
+    webapp.set_project_settings(project, {"autonomy": "full", "bypass_permission": True})
+    return project
+
+
+class ProductionRunner:
+    def __init__(self):
+        self.started = []
+
+    def is_running(self):
+        return False
+
+    def start(self, cmd, meta):
+        self.started.append((cmd, meta))
+        return meta
+
+
+def test_panel_start_requires_current_confirmation_and_pins_explicit_bypass(root):
+    project = _production_project(root)
+    runner = ProductionRunner()
+    payload = {"mode": "full", "episodes": ["ep01"]}
+    with pytest.raises(webapp.WebappError, match="смет"):
+        webapp.start_production(runner, project, payload)
+
+    preview = webapp.production_plan_view(project, "ep01")["preview"]
+    payload.update(expected_plans={"ep01": preview["plan_sha"]}, expected_inputs={"ep01": preview["approval_sha"]})
+    run = webapp.start_production(runner, project, payload)["run"]
+    assert run["bypass_permission"] is False
+    with pytest.raises(webapp.WebappError, match="прогон|задач"):
+        webapp.start_production(runner, project, payload)
+    assert len(runner.started) == 1
+
+
+def test_checkpoint_start_binds_stage_to_run_record(root):
+    project = _production_project(root)
+    runner = ProductionRunner()
+    run = webapp.start_production(runner, project, {"episode": "ep01", "stage": "storyboard",
+                                                    "bypass_permission": False})["run"]
+    assert run["stage"] == "storyboard_generate"
+    assert run["item_id"] is None
+
+
+def test_panel_plan_quote_uses_a_single_read_and_redacts_machine_values(root, monkeypatch):
+    from factory import production, production_plan
+
+    project = _production_project(root)
+    directory = project / "episodes" / "ep01"
+    secret = "local-test-secret-value"
+    monkeypatch.setenv("CONTENT_FACTORY_TEST_API_KEY", secret)
+    (directory / "shots.json").write_text(json.dumps({
+        "episode": "ep01", "frames": [{"n": 1, "id": "intro", "prompt": f"Draw a light {secret} C:\\private\\voice.wav"}],
+    }), encoding="utf-8")
+    (directory / "audio.json").write_text("{}", encoding="utf-8")
+    build = production_plan.build_plan
+    reads = []
+
+    def counted(*args, **kwargs):
+        reads.append(args)
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(production_plan, "build_plan", counted)
+    monkeypatch.setattr(production, "build_plan", counted)
+    combined = webapp.production_plan_view(project, "ep01")
+    assert len(reads) == 1
+    assert combined["plan"]["plan_sha"] == combined["preview"]["plan_sha"]
+    assert secret not in json.dumps(combined)
+    assert "private" not in json.dumps(combined)
+
+
 # --- отдача файлов: containment -------------------------------------------
 
 def test_media_path_inside_project(root):
@@ -244,6 +316,32 @@ def test_run_stage_while_busy_explains_what_is_running(root):
 
 
 # --- смета -----------------------------------------------------------------
+
+def test_refs_have_a_price_before_shots_and_are_shared_across_episodes(root):
+    p = root / "pilot"
+    (p / "episodes/ep01/shots.json").unlink()
+    _retype(root, episodes=2)
+    for ep in ("ep01", "ep02"):
+        script = p / "episodes" / ep / "script.md"
+        script.parent.mkdir(exist_ok=True)
+        script.write_text("---\ncharacters: [Ann]\n---\nTest", encoding="utf-8")
+    estimate = webapp.episode_estimate(p, "ep01", KNOWLEDGE)
+    assert estimate["rows"][0]["stage"] == "characters"
+    assert estimate["total"] > 0
+    assert webapp.project_estimate(p, KNOWLEDGE)["total"] == estimate["total"]
+    m = Manifest(p / "manifest.json")
+    for name in ("Ann", "Bob"):
+        key = f"bible/characters/{name}"
+        m.add(key, "character_ref")
+        m.set_status(key, "generating")
+        m.set_status(key, "generated")
+    m.save()
+    overview = webapp.project_overview(p, KNOWLEDGE)
+    assert [i["id"] for i in overview["episodes"][0]["items"]] == ["bible/characters/Ann"]
+    assert webapp.review_all(p, "ep01", "accept")["items"] == ["bible/characters/Ann"]
+    assert Manifest(m.path).get("bible/characters/Bob")["status"] == "generated"
+    assert webapp.project_estimate(p, KNOWLEDGE)["total"] == 0
+
 
 def test_stage_estimate_counts_pending_work(root):
     est = webapp.episode_estimate(root / "pilot", "ep01", KNOWLEDGE)
@@ -771,6 +869,18 @@ def test_project_estimate_survives_an_episode_without_a_plan(root):
 
     assert [e["episode"] for e in est["episodes"]] == ["ep01"]
     assert est["forecast"]["episodes_without_plan"] == ["ep02"]
+    assert est["forecast"]["episodes"] == 1
+    assert next(r for r in est["forecast"]["rows"] if r["stage"] == "segments")["count"] == 12
+
+
+def test_foley_priced_by_segment_even_if_plan_omits_duration(root):
+    p = root / "pilot"
+    webapp.set_project_models(p, {"audio.foley": {
+        "provider": "wavespeed", "model": "mmaudio_v2"}}, KNOWLEDGE)
+    (p / "episodes/ep01/audio.json").write_text(json.dumps({
+        "foley": [{"id": "f1", "segment": 1, "prompt": "wind"}]}), encoding="utf-8")
+    rows = webapp.episode_estimate(p, "ep01", KNOWLEDGE)["rows"]
+    assert next(r for r in rows if r["stage"] == "foley")["cost"] == pytest.approx(0.005)
 
 
 def test_project_estimate_reports_the_ceiling_when_it_is_set(root):

@@ -97,6 +97,15 @@ def test_review_problems_empty_when_everything_accepted(proj):
     assert montage.review_problems(manifest, "ep01", shots, plan) == {}
 
 
+def test_requested_lipsync_must_be_reviewed(proj):
+    project, shots, manifest = _load(proj)
+    plan = montage.load_plan(proj / "episodes/ep01", shots)
+    line = plan["voice_lines"][0]
+    line["lipsync"] = True
+    key = f"ep01/lipsync/{line['segment']:03d}"
+    assert key in montage.review_problems(manifest, "ep01", shots, plan)
+
+
 def test_review_problems_merges_segments_and_audio(proj):
     """Один список на оба гейта: прежде это были два разных скрипта."""
     m = Manifest(proj / "manifest.json")

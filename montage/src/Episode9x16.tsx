@@ -84,8 +84,6 @@ export const Episode9x16: React.FC<EpisodeProps> = ({
 						from={segment.from}
 						durationInFrames={segment.durationInFrames}
 					>
-						{/* muted — по той же причине, что в 16:9: у выдачи модели своя
-						    aac-дорожка, звук эпизода приходит из сведённых дорожек. */}
 						<OffthreadVideo
 							src={staticFile(segment.file)}
 							muted
@@ -129,7 +127,7 @@ export const Episode9x16: React.FC<EpisodeProps> = ({
 			{/* Флаг листа, а не «в шортсе всегда»: жанр может их и запретить. */}
 			{captions === false ? null : (
 				<Captions
-					voice={layout.voice}
+					voice={layout.captions}
 					band={box.captionBand}
 					overlay={overlay}
 				/>

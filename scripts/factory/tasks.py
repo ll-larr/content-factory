@@ -22,6 +22,8 @@ import time
 import uuid
 from collections import deque
 
+from factory.production import _redact
+
 # Сколько строк вывода держим в памяти. Панель показывает хвост; полный вывод
 # провайдера — в терминале и в файлах проекта, дублировать его в RAM незачем.
 JOURNAL_SIZE = 400
@@ -50,6 +52,7 @@ class TaskRunner:
         self._task: dict | None = None
         self._reader: threading.Thread | None = None
         self._cancelling = False
+        self._continuing = False
         # Кого позвать, когда задача кончилась. Через него автономный режим
         # продолжает конвейер: решение «что дальше» принадлежит СЕРВЕРУ, а не
         # вкладке браузера — закрытая вкладка не должна останавливать прогон.
@@ -66,7 +69,10 @@ class TaskRunner:
             if self._task is None:
                 return None
             snap = dict(self._task)
-            snap["lines"] = list(self._task["lines"])
+            snap["lines"] = [_redact(line) for line in self._task["lines"]]
+            if self._continuing and not self._cancelling:
+                # Панель продолжает опрос, пока автопилот выбирает следующий шаг.
+                snap.update(status="running", finished_at=None, exit_code=None)
             return snap
 
     # snapshot — имя из спеки; current короче и читается в коде панели лучше.
@@ -74,7 +80,8 @@ class TaskRunner:
 
     def is_running(self) -> bool:
         with self._lock:
-            return self._task is not None and self._task["status"] == "running"
+            return self._continuing or (self._task is not None
+                                        and self._task["status"] == "running")
 
     # --- запуск ---
 
@@ -82,6 +89,11 @@ class TaskRunner:
         """Запустить команду. Пока идёт предыдущая — отказ, а не очередь."""
         meta = dict(meta or {})
         with self._lock:
+            if self._continuing:
+                if self._cancelling:
+                    raise TaskBusyError("автономный запуск отменён")
+                if threading.current_thread() is not self._reader:
+                    raise TaskBusyError("автопилот выбирает следующую стадию")
             if self._task is not None and self._task["status"] == "running":
                 raise TaskBusyError(
                     f"идёт стадия {self._task.get('stage') or '—'}: "
@@ -91,9 +103,10 @@ class TaskRunner:
                 "id": uuid.uuid4().hex[:12],
                 "kind": meta.get("kind", "stage"),
                 "project": meta.get("project"),
+                "autonomous": meta.get("autonomous", False),
                 "episode": meta.get("episode"),
                 "stage": meta.get("stage"),
-                "cmd": list(cmd),
+                **({"run_id": meta["run_id"]} if meta.get("run_id") else {}),
                 "status": "running",
                 "lines": deque(maxlen=self._journal_size),
                 "exit_code": None,
@@ -115,6 +128,7 @@ class TaskRunner:
             self._proc = proc
             self._task = task
             self._cancelling = False
+            self._continuing = False
             self._reader = threading.Thread(
                 target=self._pump, args=(proc, task), daemon=True)
             self._reader.start()
@@ -152,7 +166,7 @@ class TaskRunner:
             if proc.stdout is not None:
                 for line in proc.stdout:
                     with self._lock:
-                        task["lines"].append(line.rstrip("\n"))
+                        task["lines"].append(_redact(line.rstrip("\n")))
                         task["last_output"] = time.time()
         finally:
             code = proc.wait()
@@ -168,8 +182,8 @@ class TaskRunner:
                     # данные, 3 — закрытый гейт. Показать их человеку важнее,
                     # чем сказать «не получилось».
                     task["status"] = "failed"
-            hook, snapshot = self.on_finished, dict(task)
-            snapshot["lines"] = task["lines"]
+                hook, snapshot = self.on_finished, dict(task)
+                self._continuing = bool(hook and task["autonomous"] and task["status"] == "done")
 
         # Водитель зовётся ВНЕ замка: он запускает следующую задачу, а `start`
         # берёт тот же замок. И его поломка не должна уносить чтение вывода —
@@ -179,7 +193,11 @@ class TaskRunner:
                 hook(snapshot)
             except Exception as e:                      # noqa: BLE001
                 with self._lock:
-                    task["lines"].append(f"— автономный режим сорвался: {e}")
+                        task["lines"].append(_redact(f"— автономный режим сорвался: {e}"))
+            finally:
+                with self._lock:
+                    if self._task is task:
+                        self._continuing = False
 
     def _beat(self, task: dict) -> None:
         """Отмечать в журнале, что молчащая стадия ещё идёт.
@@ -204,15 +222,20 @@ class TaskRunner:
 
     # --- отмена ---
 
-    def cancel(self) -> bool:
+    def cancel(self, *, terminate: bool = True) -> bool:
         """Прервать текущую задачу. Возвращает False, если прерывать нечего."""
         with self._lock:
+            if self._continuing:
+                self._cancelling = True
+                self._task["status"] = "cancelled"
+                self._task["lines"].append("— продолжение прервано человеком из панели")
+                return True
             if self._task is None or self._task["status"] != "running":
                 return False
             proc, task = self._proc, self._task
             self._cancelling = True
             task["lines"].append("— прервано человеком из панели")
 
-        if proc is not None:
+        if proc is not None and terminate:
             proc.terminate()
         return True

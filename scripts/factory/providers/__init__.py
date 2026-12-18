@@ -12,12 +12,16 @@ from factory.providers.base import ProviderError, SearchProvider, VideoProvider
 from factory.providers.openrouter import OpenRouterProvider
 from factory.providers.runware import RunwareProvider
 from factory.providers.tavily import TavilyProvider
+from factory.providers.voicestudio import VoiceStudioProvider
+from factory.providers.wangp import WanGPProvider
 from factory.providers.wavespeed import WaveSpeedProvider
 
 _REGISTRY = {
     "wavespeed": WaveSpeedProvider,
     "runware": RunwareProvider,
     "openrouter": OpenRouterProvider,
+    "wangp": WanGPProvider,
+    "voicestudio": VoiceStudioProvider,
 }
 
 _SEARCH_REGISTRY = {

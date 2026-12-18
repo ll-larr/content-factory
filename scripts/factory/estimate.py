@@ -11,11 +11,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from factory import production, takes
 from factory.audio_plan import load_audio_plan
 from factory.manifest import Manifest, ManifestError
 from factory.models import ModelError
+from factory.preprod import episode_ref_ids
 from factory.project import ProjectError, load_project
 from factory.providers import get_provider
+from factory.providers.base import ProviderError
 from factory.shots import ShotsError, load_shots, stills_mode
 
 KNOWLEDGE_DIR = Path("knowledge")
@@ -51,8 +54,9 @@ FORECAST_LINE_SECONDS = 12
 
 
 def forecast(project_dir: Path | str,
-             knowledge_dir: Path | str = KNOWLEDGE_DIR) -> dict:
-    """Во сколько обойдётся весь проект по брифу — до всякой раскадровки.
+             knowledge_dir: Path | str = KNOWLEDGE_DIR, *,
+             episode_count: int | None = None) -> dict:
+    """Прогноз по брифу на весь проект или только на серии без плана.
 
     Возвращает ту же форму, что и `episode_estimate`, плюс `assumptions`:
     строки о том, из чего собран расчёт. Музыка, эффекты и фоли в прогноз НЕ
@@ -65,7 +69,8 @@ def forecast(project_dir: Path | str,
     except (ProjectError, OSError, ValueError) as e:
         raise EstimateError(f"непригодный project.json: {e}") from None
 
-    episodes = int(project.raw.get("episodes") or 1)
+    episodes = (int(project.raw.get("episodes") or 1)
+                if episode_count is None else episode_count)
     seconds = project.raw.get("episode_duration_sec") or project.raw.get("duration_sec")
     if not seconds:
         raise EstimateError(
@@ -117,6 +122,8 @@ def _ceil_div(value: int, by: int) -> int:
 
 
 def _unit(provider_name: str, model: str, knowledge_dir, params: dict) -> float:
+    if not model:
+        raise EstimateError("выберите модель для оценки")
     return get_provider(provider_name, knowledge_dir).estimate(model, params)
 
 
@@ -129,12 +136,13 @@ def _add_row(rows: list[dict], problems: list[str], stage: str, count: int,
     """
     try:
         rows.append({"stage": stage, "count": count, "cost": count * unit()})
-    except (ProjectError, ModelError, ValueError) as e:
+    except (ProjectError, ModelError, ProviderError, ValueError) as e:
         problems.append(f"{stage}: {e}")
 
 
 def episode_estimate(project_dir: Path | str, episode: str,
-                     knowledge_dir: Path | str = KNOWLEDGE_DIR) -> dict:
+                     knowledge_dir: Path | str = KNOWLEDGE_DIR, *,
+                     counted_refs: set[str] | None = None) -> dict:
     """Что осталось снять в эпизоде и во сколько это обойдётся.
 
     Возвращает `{"rows": [{"stage", "count", "cost"}], "total": float,
@@ -152,12 +160,9 @@ def episode_estimate(project_dir: Path | str, episode: str,
     except (ProjectError, OSError, ValueError) as e:
         raise EstimateError(f"непригодный project.json: {e}") from None
 
-    try:
-        shots = load_shots(episode_dir / "shots.json", project_dir, episode)
-    except (ShotsError, OSError) as e:
-        raise EstimateError(f"нет пригодного shots.json: {e}") from None
-
     manifest = Manifest(project_dir / "manifest.json")
+    if takes.is_versioned(manifest):
+        return _production_estimate(project_dir, episode, counted_refs=counted_refs)
     problems: list[str] = []
 
     def pending(item_id: str) -> bool:
@@ -167,6 +172,24 @@ def episode_estimate(project_dir: Path | str, episode: str,
             return True
 
     rows: list[dict] = []
+
+    # Референсы нужны до раскадровки. Общий герой оплачивается один раз.
+    refs = episode_ref_ids(project_dir, episode)
+    if counted_refs is not None:
+        refs -= counted_refs
+        counted_refs.update(refs)
+    count = sum(pending(key) for key in refs)
+    if count:
+        _add_row(rows, problems, "characters", count, lambda: _unit(
+            project.image_provider, project.image_model, knowledge_dir,
+            {"resolution": project.resolution, "tier": project.image_tier}))
+    path = episode_dir / "shots.json"
+    if not path.exists() and refs:
+        return _summary(project, manifest, rows, problems)
+    try:
+        shots = load_shots(path, project_dir, episode)
+    except (ShotsError, OSError) as e:
+        raise EstimateError(f"нет пригодного shots.json: {e}") from None
 
     frames = [f for f in shots["frames"]
               if pending(f"{episode}/storyboard/{f['n']:03d}")]
@@ -210,6 +233,54 @@ def episode_estimate(project_dir: Path | str, episode: str,
             rows.extend(_audio_rows(plan, project, episode, pending,
                                     knowledge_dir, problems))
 
+    return _summary(project, manifest, rows, problems)
+
+
+def _production_estimate(project_dir: Path, episode: str, *, counted_refs: set[str] | None) -> dict:
+    try:
+        overview = production.preview(project_dir, episode)
+    except (OSError, ValueError, ProviderError) as exc:
+        raise EstimateError(production._safe(exc)) from exc
+    stages = {"portrait": "characters", "image": "storyboard", "video": "segments", "tts": "voice_lines",
+              "music": "music_cues", "sfx": "sfx", "foley": "foley", "lipsync": "lipsync"}
+    rows = {}
+    problems = list(overview["problems"])
+    local = {"jobs": 0, "frames": 0, "seconds": 0.0, "voice_lines": 0}
+    for item in overview["items"]:
+        if not item["required"] or item["status"] in {"current", "review"}:
+            continue
+        if counted_refs is not None and item["item_id"].startswith("bible/"):
+            shared = f"{item['item_id']}@{item['input_sha'] or item['model']}"
+            if shared in counted_refs:
+                continue
+            counted_refs.add(shared)
+        stage = stages[item["role"]]
+        key = (stage, item["provider"], item["model"])
+        row = rows.setdefault(key, {"stage": stage, "provider": item["provider"], "model": item["model"],
+                                    "count": 0, "cost": 0.0, "ready_cost": 0.0, "unknown_price": 0, "waiting": 0,
+                                    "execution": item["execution"]})
+        problems.extend(f"{item['item_id']}: {problem}" for problem in item["problems"])
+        if item["status"] not in {"queued", "running", "unknown", "cancel_requested"}:
+            row["count"] += 1
+            if item["estimate_usd"] is None and item["execution"] == "external":
+                row["unknown_price"] += 1
+            if item["estimate_usd"] is not None:
+                row["cost"] += item["estimate_usd"]
+                if item["status"] == "ready":
+                    row["ready_cost"] += item["estimate_usd"]
+            if item["execution"] == "local":
+                local["jobs"] += 1
+                local["frames"] += item["role"] in {"image", "portrait"}
+                local["voice_lines"] += item["role"] == "tts" and item["kind"] != "voice_sample"
+                if item["role"] in {"video", "lipsync"}:
+                    local["seconds"] += item["duration_s"] or 0
+        row["waiting"] += item["status"] != "ready"
+    return {"rows": list(rows.values()), "total": sum(row["cost"] for row in rows.values()),
+            "ready_total": overview["total_usd"], "local_volume": local, "budget": overview["budget"],
+            "problems": list(dict.fromkeys(problems)), "production": overview}
+
+
+def _summary(project, manifest, rows: list[dict], problems: list[str]) -> dict:
     total = sum(row["cost"] for row in rows)
 
     budget = None
@@ -227,6 +298,7 @@ def episode_estimate(project_dir: Path | str, episode: str,
 # живёт здесь, рядом с самими строками: панель, посчитавшая его по-своему,
 # обещала бы кнопкой не то число, что смета (D-3).
 STAGE_ROWS = {
+    "characters": ("characters",),
     "storyboard": ("storyboard",),
     "segments": ("segments",),
     "audio": ("voice_lines", "music_cues", "sfx"),
@@ -294,9 +366,10 @@ def _audio_rows(plan: dict, project, episode: str, pending, knowledge_dir,
         # занизил смету эпизода впятеро — $0.19 против $1.04 списанных.
         # У реплик длительности нет: TTS платится за вызов.
         try:
-            cost = sum(provider.estimate(model,
-                                         {"tier": project.audio_tier(role),
-                                          "duration": e.get("duration", 0)})
+            cost = sum(provider.estimate(model, {
+                           "tier": project.audio_tier(role),
+                           "duration": (project.segment_seconds if role == "foley"
+                                        else e.get("duration", 0))})
                        for e in entries)
         except (ModelError, ValueError) as e:
             problems.append(f"{list_name}: {e}")

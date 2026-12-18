@@ -33,12 +33,22 @@ CLAIMS_ANSWER = """Проверяемых утверждений одно.
 === END CLAIM ===
 """
 
-VERDICT_ANSWER = """=== VERDICT: passed ===
+URLS = [f"https://{host}/apollo11" for host in
+        ("nasa.gov", "esa.int", "si.edu", "britannica.com", "bbc.co.uk")]
+
+
+def sources(urls=URLS, number=1):
+    lines = [f"{url} | Архив {i}" for i, url in enumerate(urls)]
+    return "\n".join([f"=== SOURCES: {number} ===", *lines, "=== END SOURCES ==="])
+
+
+VERDICT_ANSWER = f"""=== VERDICT: passed ===
 
 === FILE: episodes/ep01/fact-check.md ===
 | утверждение | вердикт |
 |---|---|
 | Аполлон-11 сел на Луну в 1969 | подтверждено |
+{sources()}
 === END FILE ===
 """
 
@@ -67,8 +77,8 @@ class FakeSearch:
 
     def __init__(self, results=None, fail=False):
         self.results = results if results is not None else [
-            {"title": "NASA", "url": "https://nasa.gov/apollo11",
-             "snippet": "20 июля 1969", "score": 0.9}]
+            {"title": "Архив", "url": url, "snippet": "20 июля 1969",
+             "score": 0.9} for url in URLS]
         self.fail = fail
         self.queries = []
 
@@ -402,6 +412,11 @@ def test_cartoon_never_needs_a_fact_check(cartoon):
     assert preprod.fact_check_problem(cartoon, "ep01") is None
 
 
+def test_changing_working_directory_does_not_remove_required_check(project, monkeypatch):
+    monkeypatch.chdir(project.parent)
+    assert preprod.fact_check_problem(project, "ep01")
+
+
 def test_educational_script_stage_lists_the_check_as_its_own_work(project):
     blockers, own_work = preprod.stage_problems(project, "script", "ep01")
 
@@ -704,7 +719,7 @@ def test_panel_run_refuses_without_a_script(project, monkeypatch):
 
 # --- точечные правки вместо целого сценария (2026-09-10) -------------------
 
-FIX_ANSWER = """=== VERDICT: passed ===
+FIX_ANSWER = f"""=== VERDICT: passed ===
 
 === FIX ===
 --- было ---
@@ -715,8 +730,60 @@ FIX_ANSWER = """=== VERDICT: passed ===
 
 === FILE: episodes/ep01/fact-check.md ===
 исправлено: 1970 → 1969
+{sources()}
 === END FILE ===
 """
+
+
+@pytest.mark.parametrize("search,claims,answer", [
+    (FakeSearch([]), CLAIMS_ANSWER, VERDICT_ANSWER),
+    (FakeSearch(fail=True), CLAIMS_ANSWER, VERDICT_ANSWER),
+    (FakeSearch(), "", VERDICT_ANSWER),
+    (FakeSearch(), CLAIMS_ANSWER * 2, VERDICT_ANSWER),
+    (FakeSearch(), CLAIMS_ANSWER, VERDICT_ANSWER.replace(sources(), "")),
+    (FakeSearch(), CLAIMS_ANSWER, VERDICT_ANSWER.replace(URLS[0], URLS[1])),
+    (FakeSearch(), CLAIMS_ANSWER, VERDICT_ANSWER.replace("Архив 0", "архив 1")),
+    (FakeSearch(), CLAIMS_ANSWER, VERDICT_ANSWER.replace(URLS[0], "https://other.org")),
+])
+def test_model_cannot_pass_without_evidence_for_each_claim(project, search, claims, answer):
+    result = factcheck.run(project, REPO, "ep01", engine=FakeEngine([claims, answer]),
+                           search=search, log=lambda *_: None)
+    assert result["verdict"] == "failed"
+    state = factcheck.report_state(project, "ep01")
+    assert not state["passed"] and state["verdict"] == "failed"
+    assert "источник" in state["problem"]
+
+
+@pytest.mark.parametrize("urls,expected", [
+    (URLS, "passed"),
+    ([f"https://{i}.bbc.co.uk/story" for i in range(5)], "failed"),
+    ([*URLS[:4], "https://127.0.0.1/"], "failed"),
+])
+def test_agent_search_checks_distinct_domains(project, monkeypatch, urls, expected):
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    answer = VERDICT_ANSWER.replace(sources(), sources(urls))
+    engine = FakeEngine([CLAIMS_ANSWER, answer], name="claude-code")
+    result = factcheck.run(project, REPO, "ep01", engine=engine, log=lambda *_: None)
+    assert result["verdict"] == expected
+
+
+def test_unverified_corrections_never_modify_the_script(project):
+    script = project / "episodes/ep01/script.md"
+    original = SCRIPT.replace("1969", "1970")
+    script.write_text(original, encoding="utf-8")
+    result = factcheck.run(project, REPO, "ep01", engine=FakeEngine([CLAIMS_ANSWER, FIX_ANSWER]),
+                           search=FakeSearch([]), log=lambda *_: None)
+    assert script.read_text(encoding="utf-8") == original
+    assert result["fixes"] == 0
+
+
+def test_edited_or_legacy_report_no_longer_permits_approval(project):
+    factcheck.run(project, REPO, "ep01", engine=FakeEngine([CLAIMS_ANSWER, VERDICT_ANSWER]),
+                  search=FakeSearch(), log=lambda *_: None)
+    report = project / factcheck.report_rel("ep01")
+    report.write_text(report.read_text(encoding="utf-8").replace(URLS[0], "https://other.org"),
+                      encoding="utf-8")
+    assert factcheck.report_problem(project, "ep01")
 
 
 def test_fixes_are_parsed_as_pairs():

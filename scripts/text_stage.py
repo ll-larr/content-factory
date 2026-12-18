@@ -25,6 +25,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from factory.env import load_env                               # noqa: E402
+from factory.manifest import ManifestError                     # noqa: E402
+from factory.production import _safe, check_text_stage         # noqa: E402
 from factory.project import ProjectError, load_project         # noqa: E402
 from factory.text import factcheck as text_factcheck           # noqa: E402
 from factory.text import stages as text_stages                 # noqa: E402
@@ -62,15 +64,16 @@ def _run_factcheck(args, project_dir: Path) -> int:
     try:
         result = text_factcheck.run(project_dir, ROOT, args.episode,
                                     engine=engine, model=args.model,
-                                    effort=args.effort)
+                                    effort=args.effort, run_id=args.run_id,
+                                    log=lambda text: print(_safe(text)))
     except text_factcheck.FactCheckBlocked as e:
         # Код 2 — отказ по контракту входных данных, та же дисциплина, что у
         # ShotsError в generate_batch: техническим сбоем (1) это не является, и
         # путать их нельзя — лечится оно не повтором, а предыдущим этапом.
-        print(f"проверка не начата: {e}")
+        print(f"проверка не начата: {_safe(e)}")
         return 2
     except text_factcheck.FactCheckError as e:
-        print(f"проверка не проведена: {e}")
+        print(f"проверка не проведена: {_safe(e)}")
         return 1
 
     for rel in result["written"]:
@@ -101,7 +104,7 @@ def _fill_from_brief(args, project_dir: Path) -> None:
     args.effort = args.effort or choice["effort"]
 
 
-def _said_approval(project_dir: Path, written: list[str]) -> str:
+def _said_approval(written: list[str], autonomous: bool) -> str:
     """Кому и что делать с записанным — по факту, а не одной фразой на всё.
 
     Совет «одобряй артефакты» печатался после ЛЮБОЙ стадии. После раскадровки
@@ -114,11 +117,7 @@ def _said_approval(project_dir: Path, written: list[str]) -> str:
     if not approvable:
         return ("готово. Одобрять нечего: это не артефакт одобрения — "
                 "статуса у него нет, его читает следующая стадия.")
-    try:
-        autonomy = load_project(project_dir / "project.json").raw.get("autonomy")
-    except (ProjectError, OSError, ValueError):
-        autonomy = None
-    if autonomy == "full":
+    if autonomous:
         return ("готово. Одобрит автономный режим сам — в файле останется "
                 "approved_by: auto.")
     return ("готово. Одобрять артефакты — factory.py approve, "
@@ -144,6 +143,8 @@ def main(argv=None) -> int:
     ap.add_argument("--engine")
     ap.add_argument("--effort", help="усилие Claude Code: low…max")
     ap.add_argument("--request", default="")
+    ap.add_argument("--autonomous", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--run-id", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
     load_env(ROOT)
@@ -158,17 +159,23 @@ def main(argv=None) -> int:
         return _run_factcheck(args, project_dir)
 
     try:
+        expected = (text_stages.stage_versions(project_dir, args.stage, args.episode)
+                    if load_project(project_dir / "project.json").schema_version == 2 else None)
+        if args.run_id:
+            check_text_stage(project_dir, args.run_id, args.stage, args.episode)
         prompt = text_stages.build_prompt(
             args.stage, project_dir, ROOT,
             request=args.request, episode=args.episode)
-    except text_stages.StageError as e:
-        print(f"стадия не собрана: {e}")
+        if expected is not None:
+            text_stages.check_stage_versions(project_dir, expected)
+    except (OSError, ProjectError, ManifestError, text_stages.StageError) as e:
+        print(f"стадия не собрана: {_safe(e)}")
         return 1
 
     try:
         engine = pick_engine(args.engine)
     except TextEngineError as e:
-        print(f"нечем писать: {e}")
+        print(f"нечем писать: {_safe(e)}")
         return 1
 
     print(_said_engine(engine, args))
@@ -187,34 +194,33 @@ def main(argv=None) -> int:
                                  episode=args.episode, model=args.model,
                                  effort=args.effort)
     except TextEngineError as e:
-        print(f"движок отказал: {e}")
+        print(f"движок отказал: {_safe(e)}")
         return 1
 
     if not prompt.stage.outputs:
         # Питч ничего не записывает: пока вариант не выбран, записывать нечего.
         print()
-        print(answer.strip())
+        from factory.production import _redact
+
+        print(_redact(answer.strip()))
         return 0
 
     try:
         files = text_stages.parse_files(answer)
         written = text_stages.write_files(
-            args.stage, project_dir, files, episode=args.episode)
-    except text_stages.StageError as e:
-        print(f"ответ модели не разложить: {e}")
+            args.stage, project_dir, files, episode=args.episode, run_id=args.run_id, expected=expected)
+    except (OSError, ManifestError, text_stages.StageError) as e:
+        print(f"ответ модели не разложить: {_safe(e)}")
         # Ответ печатаем целиком: за него уже заплачено токенами, и терять его
         # из-за неверного формата — значит платить второй раз. Журнал панели
         # при этом ограничен, поэтому называем и файл, где ответ лежит целиком.
-        draft = (project_dir / "episodes" / args.episode / text_stages.LAST_ANSWER
-                 if args.episode else project_dir / text_stages.LAST_ANSWER)
-        print(f"черновик ответа целиком: {draft}")
-        print()
-        print(answer.strip())
+        draft = Path("episodes", args.episode, text_stages.LAST_ANSWER) if args.episode else Path(text_stages.LAST_ANSWER)
+        print(f"черновик ответа сохранён в проекте: {draft.as_posix()}")
         return 1
 
     for rel in written:
         print(f"записан {rel}")
-    print(_said_approval(project_dir, written))
+    print(_said_approval(written, args.autonomous))
     return 0
 
 

@@ -455,6 +455,61 @@ def test_job_id_persisted_when_wait_fails(proj, monkeypatch):
     assert item["job_id"] == "job-abc123"
 
 
+def test_restart_resumes_submitted_order_before_any_new_charge(proj, monkeypatch):
+    fp = fake_provider(monkeypatch)
+
+    def interrupt(job_id):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(fp, "wait", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        run(proj, "storyboard")
+    key = "ep01/storyboard/001"
+    item = Manifest(proj / "manifest.json").get(key)
+    assert item["status"] == "generating" and item["job_id"] == "job-1"
+    second = fake_provider(monkeypatch)
+    assert run(proj, "storyboard") == 0
+    assert len(second.submitted) == 2
+    manifest = Manifest(proj / "manifest.json")
+    assert manifest.get(key)["attempts"] == 1
+    assert manifest.credits_total() == 1.5
+
+
+def test_wait_timeout_reuses_id_only_for_same_request(proj, monkeypatch):
+    fp = fake_provider(monkeypatch)
+
+    def timeout(job_id):
+        raise ProviderError("timeout")
+
+    monkeypatch.setattr(fp, "wait", timeout)
+    assert run(proj, "storyboard") == 1
+    path = proj / "episodes/ep01/shots.json"
+    shots = json.loads(path.read_text(encoding="utf-8"))
+    shots["frames"][0]["prompt"] += " changed"
+    path.write_text(json.dumps(shots), encoding="utf-8")
+    second = fake_provider(monkeypatch)
+    assert run(proj, "storyboard") == 0
+    assert len(second.submitted) == 1
+    assert "changed" in second.submitted[0]["prompt"]
+    m = Manifest(proj / "manifest.json")
+    m.set_status("ep01/storyboard/002", "rejected", reject_reason="wrong colour")
+    m.save()
+    third = fake_provider(monkeypatch)
+    assert run(proj, "storyboard") == 0
+    assert len(third.submitted) == 1
+
+
+def test_terminal_provider_failure_allows_new_order(proj, monkeypatch):
+    fp = fake_provider(monkeypatch)
+    monkeypatch.setattr(fp, "download", BaseHTTPProvider.download.__get__(fp))
+    monkeypatch.setattr(fp, "poll", lambda _: {"status": "failed"})
+    monkeypatch.setattr(fp, "_status", lambda result: result["status"])
+    assert run(proj, "storyboard") == 1
+    second = fake_provider(monkeypatch)
+    assert run(proj, "storyboard") == 0
+    assert len(second.submitted) == 3
+
+
 def test_refs_resolved_against_project_dir(tmp_path, monkeypatch):
     """refs в shots.json — относительно папки проекта; в params должны быть
     пути, существующие от CWD (корень репо)."""
@@ -1129,6 +1184,46 @@ PLAN = {
 }
 
 
+def test_narration_only_needs_only_a_voice_model(proj, monkeypatch):
+    enable_audio(proj)
+    path = proj / "project.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["models"]["audio"] = {"tts": data["models"]["audio"]["tts"]}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    write_audio_plan(proj, {"voice_lines": PLAN["voice_lines"]})
+    fp = fake_provider(monkeypatch)
+    assert run(proj, "audio") == 0
+    assert [s["voice"] for s in fp.submitted] == ["Kore"]
+
+
+def test_all_used_audio_models_checked_before_any_order(proj, monkeypatch):
+    enable_audio(proj)
+    write_audio_plan(proj, PLAN)
+    fp = fake_provider(monkeypatch)
+    monkeypatch.setattr(fp, "preflight_problems",
+                        lambda model, params: ["bad music"] if model == "music_x" else [])
+    assert run(proj, "audio") == 2
+    assert not fp.estimates and not fp.submitted
+
+
+def test_missing_audio_key_stops_before_estimate(proj, monkeypatch):
+    enable_audio(proj)
+    write_audio_plan(proj, PLAN)
+    monkeypatch.delenv("KEYED_API_KEY", raising=False)
+    fp = fake_provider(monkeypatch, KeyedProvider)
+    assert run(proj, "audio") == 2
+    assert not fp.estimates and not fp.submitted
+
+
+@pytest.mark.parametrize("stage", ["audio", "foley", "lipsync"])
+def test_stage_without_entries_uses_no_audio_models(proj, monkeypatch, stage):
+    write_audio_plan(proj, {"foley": [{"id": "f1", "segment": 1, "prompt": "wind"}]}
+                     if stage == "audio" else {"voice_lines": PLAN["voice_lines"]})
+    fp = fake_provider(monkeypatch)
+    assert run(proj, stage) == 0
+    assert not fp.submitted
+
+
 def test_audio_stage_submits_all_three_lists(proj, monkeypatch):
     enable_audio(proj)
     write_audio_plan(proj, PLAN)
@@ -1236,7 +1331,15 @@ def test_lipsync_writes_separate_file(proj, monkeypatch):
     m.set_status("ep01/segments/001", "generated")
     m.set_status("ep01/segments/001", "done")
     m.save()
-    fake_provider(monkeypatch)
+    fp = fake_provider(monkeypatch)
+    m.add("ep01/audio/vl-01", kind="audio_unit")
+    m.set_status("ep01/audio/vl-01", "generating")
+    m.set_status("ep01/audio/vl-01", "generated")
+    m.save()
+    assert run(proj, "lipsync") == 3
+    assert not fp.submitted
+    m.set_status("ep01/audio/vl-01", "done")
+    m.save()
     assert run(proj, "lipsync") == 0
     assert (ep / "segments" / "001-lipsync.mp4").exists()
     assert not (ep / "segments" / "001.mp4").exists()  # исходника и не было

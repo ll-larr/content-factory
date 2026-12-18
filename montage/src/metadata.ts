@@ -9,16 +9,37 @@
 
 export type MediaFacts = {
 	durationInSeconds: number;
+	videoDurationInSeconds?: number;
+	audioDurationInSeconds?: number;
 	fps: number;
 	width: number;
 	height: number;
+	hasAudio?: boolean;
 };
 
+export const visualDuration = (facts: MediaFacts | undefined) =>
+	facts?.videoDurationInSeconds ?? facts?.durationInSeconds ?? 0;
+
+export const soundDuration = (facts: MediaFacts | undefined) =>
+	facts?.audioDurationInSeconds ?? facts?.durationInSeconds ?? 0;
+
+import type {Interval} from './ducking';
 import type {EnvelopePoint} from './envelope';
 import {placeStills, stillsDuration} from './stills';
 import type {ListStill, PlacedStill, StillsSettings} from './stills';
 
-export type ListSegment = {n: number; file: string};
+const PROJECT_TRACKS = ['voice', 'sfx', 'music', 'ambience', 'foley'] as const;
+type ProjectTrack = typeof PROJECT_TRACKS[number];
+type ReplacementTrack = Exclude<ProjectTrack, 'voice'>;
+
+type ListCaption = {text: string; offset: number; duration: number};
+
+export type SegmentSound =
+	| {mode: 'project'}
+	| {mode: 'original'; volume: number; captions?: ListCaption[]}
+	| {mode: 'background'; volume: number; replace?: ReplacementTrack[]};
+
+export type ListSegment = {n: number; file: string; sound?: SegmentSound};
 
 export type ListAudio = {
 	id: string;
@@ -27,11 +48,16 @@ export type ListAudio = {
 	offset: number;
 	volume: number;
 	text?: string;
+	/** Реплика для синхронизации, исключённая автором из микса. */
+	mix?: boolean;
+	/** Правило перехода реплики через стык. Старые листы дают предупреждение. */
+	timing?: 'within' | 'cross-cut';
 	/** Движение уровня внутри единицы: приближение, отдаление, затухание. */
 	envelope?: EnvelopePoint[];
 };
 
 export type EditList = {
+	schemaVersion?: 2;
 	episode: string;
 	format: '16x9' | '9x16';
 	/** Режим сборки. Старые листы без поля читаются как 'video'. */
@@ -74,13 +100,18 @@ export type PlacedSegment = {
 	durationInFrames: number;
 };
 
-export type PlacedAudio = {
+export type PlacedCaption = {
 	id: string;
-	file: string;
-	volume: number;
 	from: number;
 	durationInFrames: number;
 	text?: string;
+	sourceStart?: number;
+	sourceDuration?: number;
+};
+
+export type PlacedAudio = PlacedCaption & {
+	file: string;
+	volume: number;
 	envelope?: EnvelopePoint[];
 };
 
@@ -100,11 +131,38 @@ export type Layout = {
 	music: PlacedAudio[];
 	ambience: PlacedAudio[];
 	foley: PlacedAudio[];
+	original: PlacedAudio[];
+	background: PlacedAudio[];
+	captions: PlacedCaption[];
 	warnings: string[];
 	errors: string[];
 };
 
 const DEFAULT_FPS = 24;
+
+// Окна заглушения идут по порядку отрезков. У правой части сохраняем позицию
+// в файле, чтобы после склейки продолжились музыка, огибающая и текст.
+const audibleParts = (entry: PlacedAudio, muted: Interval[]): PlacedAudio[] => {
+	const to = entry.from + entry.durationInFrames;
+	const cuts = muted.filter((cut) => cut.from < to && cut.to > entry.from);
+	if (cuts.length === 0) return [entry];
+
+	const part = (from: number, end: number): PlacedAudio => ({
+		...entry,
+		from,
+		durationInFrames: end - from,
+		sourceStart: from - entry.from,
+		sourceDuration: entry.durationInFrames,
+	});
+	const parts: PlacedAudio[] = [];
+	let from = entry.from;
+	for (const cut of cuts) {
+		if (from < cut.from) parts.push(part(from, cut.from));
+		from = cut.to;
+	}
+	if (from < to) parts.push(part(from, to));
+	return parts;
+};
 
 export const layout = (
 	list: EditList,
@@ -119,17 +177,6 @@ export const layout = (
 		crossfadeSeconds: 0.4,
 		zoom: 1.08,
 	};
-
-	for (const file of [
-		...list.segments.map((s) => s.file),
-		...[...list.voice, ...list.sfx, ...list.music].map((a) => a.file),
-	]) {
-		if (!media[file]) {
-			// Тихий ноль здесь означал бы отрезок нулевой длины в готовом эпизоде —
-			// дефект, который заметят уже на просмотре.
-			errors.push(`нет метаданных для файла: ${file}`);
-		}
-	}
 
 	// В режиме кадров опорного видео нет вовсе: fps задаём сами, а размер берём
 	// у первого кадра — картинки тоже имеют ширину и высоту.
@@ -151,7 +198,11 @@ export const layout = (
 	// падение с внятным сообщением честнее молчаливого апскейла).
 	for (const seg of list.segments) {
 		const f = media[seg.file];
-		if (!f) continue;
+		const seconds = visualDuration(f);
+		if (!f || seconds <= 0 || !Number.isFinite(seconds)) {
+			errors.push(`нет измеренной длительности видео: ${seg.file}`);
+			continue;
+		}
 		if (f.fps !== fps) {
 			warnings.push(
 				`${seg.file}: fps ${f.fps} против ${fps} у первого отрезка — ` +
@@ -175,7 +226,7 @@ export const layout = (
 	const durationFramesOf = new Map<number, number>();
 	let cursor = 0;
 	for (const seg of list.segments) {
-		const durationInFrames = toFrames(media[seg.file]?.durationInSeconds ?? 0);
+		const durationInFrames = toFrames(visualDuration(media[seg.file]));
 		segments.push({n: seg.n, file: seg.file, from: cursor, durationInFrames});
 		startFrameOf.set(seg.n, cursor);
 		durationFramesOf.set(seg.n, durationInFrames);
@@ -198,33 +249,81 @@ export const layout = (
 	}
 
 	const durationInFrames = stillsMode ? stillsDuration(stills) : cursor;
+	const muted: Record<ProjectTrack, Interval[]> = {
+		voice: [], sfx: [], music: [], ambience: [], foley: [],
+	};
+	const original: PlacedAudio[] = [];
+	const background: PlacedAudio[] = [];
+	const originalCaptions: PlacedCaption[] = [];
+	for (const [i, segment] of segments.entries()) {
+		const sound = list.segments[i].sound;
+		if (!sound || sound.mode === 'project') continue;
+		if (media[segment.file]?.hasAudio === false) {
+			errors.push(`${segment.file}: выбранный дубль без читаемого звукового потока`);
+			continue;
+		}
+		const {from, durationInFrames: frames} = segment;
+		const interval = {from, to: from + frames};
+		const audioFrames = Math.min(frames, Math.max(1, toFrames(soundDuration(media[segment.file]))));
+		const entry = {id: String(segment.n), file: segment.file,
+			from, durationInFrames: audioFrames, volume: sound.volume};
+		if (sound.mode === 'background') {
+			background.push(entry);
+			for (const track of sound.replace ?? []) muted[track].push(interval);
+			continue;
+		}
 
-	/**
-	 * `warnOverrun` — предупреждать ли о выходе за границу своего отрезка.
-	 *
-	 * Для речи и SFX выход за границу это ошибка тайминга: звук привязан к
-	 * действию в кадре и обязан в него уместиться. Для музыки — штатный случай:
-	 * подложка ставится на первый отрезок и играет весь эпизод. Прежний
-	 * mix_audio.py предупреждал одинаково для всех трёх списков, то есть ругался
-	 * на нормальную работу; предупреждение, срабатывающее всегда, читать
-	 * перестают.
-	 */
-	const place = (entries: ListAudio[], warnOverrun: boolean): PlacedAudio[] =>
-		entries.map((entry) => {
+		original.push(entry);
+		for (const track of PROJECT_TRACKS) muted[track].push(interval);
+		for (const [index, caption] of (sound.captions ?? []).entries()) {
+			const offset = toFrames(caption.offset);
+			const end = toFrames(caption.offset + caption.duration);
+			if (offset < 0 || end <= offset || end > frames) {
+				errors.push(`${segment.file}: субтитр ${index + 1} выходит за границы оригинала`);
+				continue;
+			}
+			originalCaptions.push({id: `original-${segment.n}-${index}`, text: caption.text,
+				from: from + offset, durationInFrames: end - offset});
+		}
+	}
+
+	const place = (entries: ListAudio[], track: ProjectTrack): PlacedAudio[] =>
+		entries.flatMap((entry) => {
 			const segmentStart = startFrameOf.get(entry.segment);
 			if (segmentStart === undefined) {
 				errors.push(`${entry.id}: ссылается на отрезок ${entry.segment}, ` +
 					`которого нет в листе`);
+				return [];
 			}
-			const from = (segmentStart ?? 0) + toFrames(entry.offset);
-			const audioFrames = toFrames(media[entry.file]?.durationInSeconds ?? 0);
+			const duration = soundDuration(media[entry.file]);
+			if (!duration || !Number.isFinite(duration) || duration < 0) {
+				errors.push(`нет измеренной длительности звука: ${entry.file}`);
+				return [];
+			}
+			const offset = toFrames(entry.offset);
+			const from = segmentStart + offset;
+			const frames = entry.timing ? toFrames(entry.offset + duration) - offset : toFrames(duration);
+			const audioFrames = list.schemaVersion === 2 ? Math.max(1, frames) : frames;
 			const segmentFrames = durationFramesOf.get(entry.segment) ?? 0;
-			if (warnOverrun && toFrames(entry.offset) + audioFrames > segmentFrames) {
+			if (entry.timing === 'within' && !stillsMode) {
+				const segment = segments.find((segment) => segment.n === entry.segment);
+				const seconds = segment ? visualDuration(media[segment.file]) : 0;
+				const overrun = entry.offset + duration - seconds;
+				if (overrun > 1e-6) {
+					errors.push(`${entry.id}: реплика выходит за границу отрезка ${entry.segment} ` +
+						`на ${overrun.toFixed(3)} с. Измените смещение, текст или длительность отрезка`);
+				}
+			} else if (entry.timing === undefined && (track === 'voice' || track === 'sfx') &&
+				offset + audioFrames > segmentFrames) {
 				warnings.push(
 					`${entry.id}: звук длиннее, чем остаток отрезка ` +
 						`${entry.segment} — вылезает за его границу`,
 				);
 			}
+			if (entry.timing === 'cross-cut' && from + audioFrames > durationInFrames) {
+				errors.push(`${entry.id}: реплика выходит за конец эпизода`);
+			}
+			if (entry.mix === false || audioFrames === 0) return [];
 			const placed: PlacedAudio = {
 				id: entry.id,
 				file: entry.file,
@@ -234,8 +333,9 @@ export const layout = (
 			};
 			if (entry.text !== undefined) placed.text = entry.text;
 			if (entry.envelope !== undefined) placed.envelope = entry.envelope;
-			return placed;
+			return audibleParts(placed, muted[track]);
 		});
+	const voice = place(list.voice, 'voice');
 
 	const plannedSeconds = list.expected.segments * list.expected.segmentSeconds;
 	const actualSeconds = durationInFrames / fps;
@@ -259,15 +359,14 @@ export const layout = (
 		height,
 		durationInFrames,
 		segments,
-		voice: place(list.voice, true),
-		sfx: place(list.sfx, true),
-		music: place(list.music, false),
-		// Подложка длиннее своего отрезка по определению — предупреждать не о чем.
-		ambience: place(list.ambience ?? [], false),
-		// Фоли не предупреждает о выходе за границу отрезка по той же причине,
-		// что музыка: он длиной ровно в отрезок, и округление кадров регулярно
-		// даёт лишний кадр — предупреждение срабатывало бы всегда.
-		foley: place(list.foley ?? [], false),
+		voice,
+		sfx: place(list.sfx, 'sfx'),
+		music: place(list.music, 'music'),
+		ambience: place(list.ambience ?? [], 'ambience'),
+		foley: place(list.foley ?? [], 'foley'),
+		original,
+		background,
+		captions: [...voice, ...originalCaptions],
 		warnings,
 		errors,
 	};

@@ -58,6 +58,12 @@ def episode_cast(project_dir: Path, episode: str) -> list[str]:
     return _script_cast(Path(project_dir) / "episodes" / episode / "script.md")
 
 
+def episode_ref_ids(project_dir: Path, episode: str) -> set[str]:
+    """Референс общий для всех серий, в которых объявлен персонаж."""
+    return {f"bible/characters/{name}" for name in episode_cast(project_dir, episode)
+            if is_safe_name(name)}
+
+
 def dependencies(project_dir: Path, art: Artifact) -> list[Path]:
     """Файлы, от которых артефакт зависит. Для персонажа к статическому списку
     добавляются сценарии, объявившие его в своём составе: правка такого сценария
@@ -181,16 +187,11 @@ FACT_CHECK_STAGE = "factcheck"
 # Платные стадии: их гейты живут в generate_batch/render, но спрашивать про них
 # человек должен той же командой. Пока `check` знала только пре-продакшн, ответ
 # «известны research…storyboard» выглядел так, будто отрезков в конвейере нет.
-PAID_STAGES = ("storyboard_generate", "segments", "audio", "foley", "lipsync",
-               "render")
+PAID_STAGES = ("characters_generate", "storyboard_generate", "segments",
+               "audio", "foley", "lipsync", "render")
 
-# Имя стадии у резолвера и имя, которым её запускают, совпадают везде, кроме
-# кадров: резолверу нужно отличать текстовый этап `storyboard` (пишет
-# shots.json) от платной генерации кадров, а CLI знает вторую как
-# `--stage storyboard`. Перевод живёт ЗДЕСЬ и только здесь: панель отправляла
-# в запуск имя резолвера как есть и получала «неизвестная стадия», то есть
-# конвейер вставал на первом же платном шаге (найдено ревью 2026-09-09).
-_RUN_NAME = {"storyboard_generate": "storyboard"}
+# У карточек и раскадровки текстовый и платный CLI принимают одно имя.
+_RUN_NAME = {"characters_generate": "characters", "storyboard_generate": "storyboard"}
 
 
 def cli_stage(stage: str) -> str:
@@ -200,6 +201,7 @@ def cli_stage(stage: str) -> str:
 # Человеческие имена стадий: машинное `storyboard_generate` в сообщении гейта
 # ничего не объясняет тому, кто спрашивает «почему нельзя».
 STAGE_LABELS = {
+    "characters_generate": "генерация референсов персонажей",
     "audio_plan": "план звука",
     "storyboard_generate": "генерация кадров раскадровки",
     "segments": "генерация видеоотрезков",
@@ -207,7 +209,27 @@ STAGE_LABELS = {
     "foley": "дорожки фактуры по отрезкам",
     "lipsync": "синхронизация губ",
     "render": "монтаж эпизода",
+    "production_review": "приёмка материалов",
+    "production_blocked": "ожидание входов производства",
 }
+
+
+_PRODUCTION_STAGES = {"character_ref": "characters_generate", "frame": "storyboard_generate",
+                      "segment": "segments", "voice_sample": "audio", "audio_unit": "audio",
+                      "foley": "foley", "lipsync": "lipsync"}
+
+
+def unit_stage(unit: dict) -> str:
+    return _PRODUCTION_STAGES[unit["kind"]]
+
+
+def versioned_project(project_dir: Path) -> bool:
+    from factory.takes import is_versioned
+
+    try:
+        return is_versioned(Manifest(Path(project_dir) / "manifest.json"))
+    except (OSError, ValueError):
+        return False
 
 # Что каждый этап требует одобренным. {ep} подставляется номером эпизода.
 STAGE_REQUIRES: dict[str, list[str]] = {
@@ -368,6 +390,17 @@ def _paid_stage_problems(project_dir: Path, stage: str,
     """
     if episode is None:
         return [f"этап {stage} требует --episode"]
+    if stage == "characters_generate":
+        problems = stage_gate(project_dir, "characters", episode)
+        if problems:
+            return problems
+        manifest = Manifest(Path(project_dir) / "manifest.json")
+        if any(_pending(manifest, key) for key in episode_ref_ids(project_dir, episode)):
+            return []
+        return ["нет референсов для генерации — проверь приёмку"]
+    problem = fact_check_problem(project_dir, episode)
+    if problem:
+        return [problem]
     episode_dir = Path(project_dir) / "episodes" / episode
     if not (episode_dir / "shots.json").exists():
         return [f"нет {episode_dir / 'shots.json'} — сначала этап storyboard"]
@@ -515,6 +548,8 @@ def stage_problems(project_dir: Path, stage: str,
     if stage == FACT_CHECK_STAGE:
         return _fact_check_stage_problems(project_dir, episode)
     if stage in PAID_STAGES:
+        if versioned_project(project_dir):
+            return production_gate(project_dir, stage, episode), []
         return _paid_stage_problems(project_dir, stage, episode), []
     if stage not in STAGES:
         return ([f"неизвестный этап {stage!r}; известны "
@@ -601,7 +636,7 @@ def stage_problems(project_dir: Path, stage: str,
     # человек получал бы по две строки на каждого. Та же дисциплина, что внутри
     # _cast_problems: называем первую блокирующую причину, а не её последствия.
     if stage in ("characters", "storyboard") and episode is not None \
-            and not cast_problems:
+            and not cast_problems and not versioned_project(project_dir):
         refs = refs_problems(project_dir, episode,
                              require_accepted=(stage == "storyboard"))
         (own_work if stage == "characters" else blockers).extend(refs)
@@ -643,12 +678,31 @@ _UNSAFE_NAME_MARKER = "имя не годится как имя файла"
 def _cast_problems(project_dir: Path, episode: str) -> list[str]:
     """По строке на каждого персонажа серии, у которого нет одобренной карточки."""
     problems = []
+    versioned = versioned_project(project_dir)
+    if versioned:
+        from factory.characters import Characters, CharacterError
+        project = load_project(project_dir / "project.json")
+        try:
+            profiles = Characters(project_dir, project.raw.get("character_profiles", {}))
+        except CharacterError as exc:
+            return [str(exc)]
     for name in episode_cast(project_dir, episode):
         if not is_safe_name(name):
             problems.append(
                 f"персонаж {name!r}: {_UNSAFE_NAME_MARKER} — уберите "
                 "разделители пути и точки-родители")
             continue
+        if versioned:
+            try:
+                char_id = profiles.resolve(name)
+                profile = profiles.profiles.get(char_id, {})
+                if isinstance(profile, dict) and profile.get("appearance") and profile.get("approved") is not False:
+                    profiles.appearance(char_id)
+                    continue
+                name = char_id
+            except CharacterError as exc:
+                problems.append(str(exc))
+                continue
         card = project_dir / "bible" / "characters" / f"{name}.md"
         rel = card.relative_to(project_dir).as_posix()
         state = artifact_state(project_dir, card)
@@ -734,7 +788,8 @@ def research_required(project_dir: Path) -> bool:
     return bool(card.get("requires_research"))
 
 
-def next_stage(project_dir: Path) -> tuple[str, str | None] | None:
+def next_stage(project_dir: Path, *, episodes: list[str] | None = None,
+               excluded_units: set[str] = frozenset()) -> tuple[str, str | None] | None:
     """Первый незакрытый шаг. Порядок: research (там, где жанр его требует),
     story, затем эпизоды ПО ПОРЯДКУ, в каждом script → factcheck → characters →
     storyboard (спека §7: автономный режим идёт по всем)."""
@@ -763,21 +818,17 @@ def next_stage(project_dir: Path) -> tuple[str, str | None] | None:
     # сезон: референс на ревью машина не сдвинет, а текстовая работа следующих
     # серий бесплатна и от предыдущей не зависит (D-7 первого живого прогона —
     # один упавший платный шаг останавливал всю бесплатную работу по сезону).
-    # Откладывание — не забывание: если больше делать нечего, возвращаем первую
-    # отложенную, а не «всё закрыто».
-    deferred: list[tuple[str, str | None]] = []
-    for ep in episode_ids(project_dir):
+    ready = []
+    versioned = versioned_project(project_dir)
+    for ep in episode_ids(project_dir) if episodes is None else episodes:
         script = project_dir / f"episodes/{ep}/script.md"
         script_state = artifact_state(project_dir, script)
+        written = (script_state == "approved" or
+                   (script_state not in ("missing", "broken") and artifact_written(script)))
+        # После одобрения отчёт мог измениться или утратить силу.
+        if written and fact_check_problem(project_dir, ep):
+            return (FACT_CHECK_STAGE, ep)
         if script_state != "approved":
-            written = (script_state not in ("missing", "broken")
-                       and artifact_written(script))
-            # Написанный, но непроверенный сценарий — работа для ПРОВЕРКИ, а не
-            # повод переписать его заново. Возвращать здесь "script" значило бы
-            # отправить автора сочинять поверх того, что уже сочинено, и
-            # проверка не позвалась бы никогда.
-            if written and fact_check_problem(project_dir, ep):
-                return (FACT_CHECK_STAGE, ep)
             # Написан, факты сверены — дальше ждут ЧЕЛОВЕКА с `approve`, и
             # машине тут делать нечего. Возвращать "script" значило бы
             # переписывать по кругу за токены то, что человек не успел
@@ -787,18 +838,20 @@ def next_stage(project_dir: Path) -> tuple[str, str | None] | None:
             if script_state == "draft" and written:
                 continue
             return ("script", ep)
-        if (genre_stage_problem(project_dir, "characters") is None
-                and (_cast_problems(project_dir, ep)
-                     or refs_problems(project_dir, ep))):
-            if not _cast_problems(project_dir, ep) \
-                    and refs_awaiting_review(project_dir, ep):
-                deferred.append(("characters", ep))
-                continue
-            return ("characters", ep)
+        if genre_stage_problem(project_dir, "characters") is None:
+            if _cast_problems(project_dir, ep):
+                return ("characters", ep)
+            if not versioned:
+                if refs_awaiting_review(project_dir, ep):
+                    continue
+                if refs_problems(project_dir, ep):
+                    return ("characters_generate", ep)
         # Непригодный план съёмки — работа этапа storyboard, а не повод идти
         # дальше: тот же вердикт выносит `_paid_stage`, и спрашиваем его одной
         # функцией, чтобы два места не разошлись в ответе про один файл.
         if not _shots_usable(project_dir, ep):
+            if versioned and (project_dir / "episodes" / ep / "shots.json").exists():
+                return ("production_blocked", ep)
             return ("storyboard", ep)
         # План звука — тоже текстовая работа, и идёт в этом же бесплатном
         # проходе. Пока его не звали, серия ехала в съёмку молчаливой, а в
@@ -807,18 +860,66 @@ def next_stage(project_dir: Path) -> tuple[str, str | None] | None:
         # спрашиваем существование файла, а не его содержимое.
         if not (project_dir / "episodes" / ep / "audio.json").exists():
             return ("audio_plan", ep)
+        ready.append(ep)
 
-    # Платная половина — ВТОРЫМ проходом, после текстовой работы всех серий.
-    # Тот же принцип, что и с отложенными сериями (D-7): бесплатная работа по
-    # сезону не должна ждать, пока досняли предыдущую серию. Внутри прохода
-    # порядок обычный — по сериям.
-    for ep in episode_ids(project_dir):
-        if not (project_dir / "episodes" / ep / "shots.json").exists():
+    # Кадры, отрезки, звук и монтаж запускаются только у готовых к съёмке серий.
+    # Общие референсы появляются раньше, поскольку они нужны для раскадровки.
+    waiting = None
+    for ep in ready:
+        paid = _production_stage(project_dir, ep, excluded_units) if versioned else _paid_stage(project_dir, ep)
+        if paid in ("production_review", "production_blocked"):
+            waiting = waiting or (paid, ep)
             continue
-        paid = _paid_stage(project_dir, ep)
         if paid is not None:
             return (paid, ep)
-    return deferred[0] if deferred else None
+    return waiting
+
+
+def production_gate(project_dir: Path, stage: str, episode: str | None,
+                    *, snapshot: dict | None = None) -> list[str]:
+    from factory.production_plan import build_plan
+
+    if episode is None or episode not in episode_ids(project_dir):
+        return ["Укажите существующую серию проекта"]
+    if fact_problem := fact_check_problem(project_dir, episode):
+        return [fact_problem]
+    script = project_dir / "episodes" / episode / "script.md"
+    if artifact_state(project_dir, script) != "approved":
+        return [f"episodes/{episode}/script.md: сначала утвердите сценарий"]
+    if problem := genre_stage_problem(project_dir, stage):
+        return [problem]
+    plan = build_plan(project_dir, episode) if snapshot is None else snapshot
+    if stage == "render":
+        assembly = plan["assembly"]
+        if assembly["status"] == "ready":
+            return []
+        return assembly["problems"] or ["Сборка ждёт актуальных принятых материалов"]
+    applicable = [unit for unit in plan["units"] if unit_stage(unit) == stage and unit["required"]]
+    if any(unit["status"] == "ready" for unit in applicable):
+        return []
+    return [f"{unit['item_id']}: {problem}" for unit in applicable if not unit["current"]
+            for problem in unit["problems"]] or ["Для этой стадии нет готовых к запуску материалов"]
+
+
+def _production_stage(project_dir: Path, episode: str, excluded: set[str]) -> str | None:
+    from factory.montage import render_is_current
+    from factory.production_plan import build_plan
+    from factory.shots import load_shots
+
+    plan = build_plan(project_dir, episode)
+    for unit in plan["units"]:
+        if unit["required"] and unit["status"] == "ready" and unit["item_id"] not in excluded:
+            stage = unit_stage(unit)
+            if genre_stage_problem(project_dir, stage) is None:
+                return stage
+    if plan["assembly"]["status"] == "ready":
+        shots = load_shots(project_dir / "episodes" / episode / "shots.json", project_dir, episode,
+                           check_ref_files=False)
+        manifest = Manifest(project_dir / "manifest.json")
+        return None if render_is_current(project_dir, episode, shots, manifest, plan) else "render"
+    if any(unit["required"] and unit["status"] == "review" for unit in plan["units"]):
+        return "production_review"
+    return "production_blocked"
 
 
 # Платная половина: что делать, когда план съёмки написан. Порядок следует из
@@ -849,7 +950,7 @@ def _shots_usable(project_dir: Path, episode: str) -> bool:
 
     try:
         load_shots(Path(project_dir) / "episodes" / episode / "shots.json",
-                   project_dir, episode)
+                   project_dir, episode, check_ref_files=not versioned_project(project_dir))
     except (ShotsError, OSError, ValueError):
         return False
     return True
@@ -857,7 +958,7 @@ def _shots_usable(project_dir: Path, episode: str) -> bool:
 
 def _paid_stage(project_dir: Path, episode: str) -> str | None:
     """Первый незакрытый платный шаг эпизода или None, если всё сделано."""
-    from factory.audio_plan import AudioPlanError, load_audio_plan
+    from factory import montage
     from factory.shots import ShotsError, load_shots
 
     episode_dir = Path(project_dir) / "episodes" / episode
@@ -911,27 +1012,17 @@ def _paid_stage(project_dir: Path, episode: str) -> str | None:
     if not all_accepted("segments", segment_numbers):
         return None
 
-    audio_file = episode_dir / "audio.json"
-    if audio_file.exists():
-        try:
-            plan = load_audio_plan(audio_file, shots)
-        except (AudioPlanError, OSError, ValueError):
-            return "audio"
-        if any(_pending(manifest, f"{episode}/audio/{e['id']}")
-               for name in ("voice_lines", "music_cues", "sfx")
-               for e in plan.get(name, [])):
-            return "audio"
-        if any(_pending(manifest, f"{episode}/foley/{e['id']}")
-               for e in plan.get("foley", [])):
-            return "foley"
-        if any(_pending(manifest, f"{episode}/lipsync/{e['segment']:03d}")
-               for e in plan.get("voice_lines", []) if e.get("lipsync")):
-            return "lipsync"
+    try:
+        plan = montage.load_plan(episode_dir, shots)
+    except (OSError, ValueError):
+        return "audio_plan"
+    for stage, keys in montage.sound_items(episode, plan).items():
+        if any(_pending(manifest, key) for key in keys):
+            return stage
+        if any(manifest.get(key)["status"] not in accepted for key in keys):
+            return None
 
-    # Готовый файл эпизода — единственный признак, что монтаж уже сделан.
-    # Форматов может быть несколько (16x9 и 9x16), хватает любого.
-    final = episode_dir / "final"
-    rendered = final.exists() and any(final.glob("*.mp4"))
+    rendered = montage.render_is_current(Path(project_dir), episode, shots, manifest, plan)
     return None if rendered else "render"
 
 

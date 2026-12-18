@@ -16,7 +16,9 @@
  */
 import type {MediaFacts} from './metadata';
 
-export type ListStill = {n: number; file: string};
+export type StillCamera = {id: 'static' | 'push_in'; zoom?: number};
+
+export type ListStill = {n: number; file: string; camera?: StillCamera};
 
 export type StillsSettings = {
 	minSeconds: number;
@@ -33,9 +35,7 @@ export type StillVoice = {
 	file: string;
 };
 
-export type PlacedStill = {
-	n: number;
-	file: string;
+export type PlacedStill = ListStill & {
 	from: number;
 	durationInFrames: number;
 };
@@ -56,7 +56,7 @@ export const stillSeconds = (
 			const facts = media[entry.file];
 			// Нет фактов о файле — считаем реплику нулевой длины, а не роняем
 			// сборку: молчаливый кадр лучше, чем несобранный эпизод.
-			const duration = facts ? facts.durationInSeconds : 0;
+			const duration = facts?.audioDurationInSeconds ?? facts?.durationInSeconds ?? 0;
 			return entry.offset + duration;
 		});
 
@@ -81,7 +81,7 @@ export const placeStills = (
 	return stills.map((still) => {
 		const seconds = stillSeconds(still.n, voice, media, settings);
 		const durationInFrames = Math.max(1, Math.round(seconds * fps));
-		const placed = {n: still.n, file: still.file, from, durationInFrames};
+		const placed = {...still, from, durationInFrames};
 		from += durationInFrames;
 		return placed;
 	});
@@ -98,10 +98,11 @@ export const stillZoom = (
 	frameInStill: number,
 	durationInFrames: number,
 	settings: StillsSettings,
+	camera?: StillCamera,
 ): number => {
-	if (durationInFrames <= 1) return 1;
+	if (camera?.id === 'static' || durationInFrames <= 1) return 1;
 	const progress = Math.min(1, Math.max(0, frameInStill / (durationInFrames - 1)));
-	return 1 + (settings.zoom - 1) * progress;
+	return 1 + ((camera?.zoom ?? settings.zoom) - 1) * progress;
 };
 
 /**

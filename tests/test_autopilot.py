@@ -49,7 +49,42 @@ def root(tmp_path, monkeypatch):
 
 def done_task(stage="script", episode="ep01", status="done"):
     return {"kind": "text", "project": "pilot", "episode": episode,
-            "stage": stage, "status": status, "lines": []}
+            "stage": stage, "status": status, "lines": [], "autonomous": True}
+
+
+def test_standalone_task_neither_accepts_media_nor_continues_in_full(root):
+    from factory.manifest import Manifest
+
+    manifest = Manifest(root / "pilot" / "manifest.json")
+    manifest.add("ep01/storyboard/001", "frame")
+    manifest.set_status("ep01/storyboard/001", "generating")
+    manifest.set_status("ep01/storyboard/001", "generated")
+    manifest.save()
+    runner = FakeRunner()
+    task = webapp.run_text_task(runner, root, "pilot", "pitch")
+    task.update(status="done", lines=[])
+    assert autopilot.step(runner, root, task) is None
+    assert Manifest(manifest.path).get("ep01/storyboard/001")["status"] == "generated"
+    assert len(runner.started) == 1
+
+
+def test_kick_propagates_confirmation_to_text_and_paid_tasks(root, monkeypatch):
+    runner = FakeRunner()
+    steps = iter([("audio_plan", "ep01"), ("storyboard_generate", "ep01")])
+    monkeypatch.setattr(autopilot, "next_stage", lambda pdir: next(steps))
+    task = autopilot.kick(runner, root, "pilot")["started"]
+    assert task.get("autonomous") and task["kind"] == "text"
+    task.update(status="done", lines=[])
+    child = autopilot.step(runner, root, task)
+    assert child.get("autonomous") and child["kind"] == "stage"
+    assert not webapp.run_stage(runner, root, "pilot", "ep01", "audio").get("autonomous")
+
+
+def test_busy_kick_cannot_approve_before_start(root, monkeypatch):
+    runner = FakeRunner()
+    monkeypatch.setattr(runner, "is_running", lambda: True)
+    with pytest.raises(webapp.WebappError):
+        autopilot.kick(runner, root, "pilot")
 
 
 def test_next_stage_starts_without_a_browser(root, monkeypatch):
@@ -203,6 +238,39 @@ def test_kick_refuses_in_manual_mode(root):
 
     with pytest.raises(webapp.WebappError, match="ручн"):
         autopilot.kick(FakeRunner(), root, "pilot", repo_root=REPO_ROOT)
+
+
+def test_character_cards_proceed_to_paid_references_and_storyboard(root):
+    from factory.artifact import Artifact, save_artifact
+    from factory.manifest import Manifest
+    from factory.preprod import scaffold_project
+
+    project = root / "pilot"
+    scaffold_project(project)
+    (project / "bible/craft-notes.md").write_text("notes", encoding="utf-8")
+    for rel, kind, body in [
+        ("bible/idea.md", "idea", "Idea"), ("bible/season-arc.md", "season-arc", "Arc"),
+        ("bible/style-guide.md", "style-guide", "<!-- canonical:style -->ink<!-- /canonical:style -->"),
+        ("episodes/ep01/script.md", "script", "Test"),
+        ("bible/characters/Ann.md", "character", "<!-- canonical:appearance -->blue<!-- /canonical:appearance -->"),
+    ]:
+        meta = {"kind": kind, "status": "draft"}
+        if kind == "script":
+            meta["characters"] = ["Ann"]
+        save_artifact(Artifact(project / rel, meta, body))
+    runner = FakeRunner()
+    task = autopilot.step(runner, root, done_task("characters"))
+    assert task and task["kind"] == "stage" and task["stage"] == "characters"
+    assert "generate_batch.py" in runner.started[0]["cmd"][1]
+    m = Manifest(project / "manifest.json")
+    m.add("bible/characters/Ann", "character_ref")
+    m.set_status("bible/characters/Ann", "generating")
+    m.set_status("bible/characters/Ann", "generated")
+    m.save()
+    task.update(status="done", lines=[])
+    after = autopilot.step(runner, root, task)
+    assert after["kind"] == "text" and after["stage"] == "storyboard"
+    assert Manifest(m.path).get("bible/characters/Ann")["accepted_by"] == "auto"
 
 
 def test_text_storyboard_is_not_mistaken_for_the_paid_one(root, monkeypatch):

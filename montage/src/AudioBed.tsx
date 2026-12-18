@@ -3,7 +3,7 @@
  *
  * Громкости перенесены из mix_audio.py вместе с их обоснованием и лежат в
  * монтажном листе (`volume` каждой единицы): речь 1.0, SFX 0.7, музыка 0.35.
- * Музыка — единственная дорожка с переменной громкостью.
+ * Музыка, подложка и оригинальный фон уступают речи проекта.
  */
 import React, {useMemo} from 'react';
 import {Audio, Sequence, staticFile, useVideoConfig} from 'remotion';
@@ -14,14 +14,21 @@ import type {Layout, PlacedAudio} from './metadata';
 
 type Duck = {gain: number; attackMs: number; releaseMs: number};
 
+const AudioPart: React.FC<{
+	entry: PlacedAudio;
+	volume: number | ((frame: number) => number);
+}> = ({entry, volume}) => (
+	<Sequence from={entry.from} durationInFrames={entry.durationInFrames} layout="none">
+		<Audio src={staticFile(entry.file)} trimBefore={entry.sourceStart || undefined}
+			volume={volume} />
+	</Sequence>
+);
+
 const StaticTrack: React.FC<{entry: PlacedAudio}> = ({entry}) => {
 	const {fps} = useVideoConfig();
 	const volume = staticTrackVolume(entry.volume, entry.envelope, fps);
-	return (
-		<Sequence from={entry.from} durationInFrames={entry.durationInFrames}>
-			<Audio src={staticFile(entry.file)} volume={volume} />
-		</Sequence>
-	);
+	return <AudioPart entry={entry} volume={typeof volume === 'number' ? volume
+		: (frame) => volume(frame + (entry.sourceStart ?? 0))} />;
 };
 
 /** Дорожка, уступающая речи: музыка и подложка ведут себя одинаково. */
@@ -36,22 +43,12 @@ const DuckedTrack: React.FC<{
 		[duck, entry.volume, fps],
 	);
 	return (
-		<Sequence from={entry.from} durationInFrames={entry.durationInFrames}>
-			<Audio
-				src={staticFile(entry.file)}
-				// Кадр внутри Sequence отсчитывается от её начала, а интервалы речи
-				// заданы в абсолютных кадрах эпизода — поэтому смещение возвращается.
-				// Огибающая и приглушение ПЕРЕМНОЖАЮТСЯ: первая — авторское движение
-				// уровня, второе — служебное освобождение места под речь; выбрать
-				// одно из двух значило бы потерять либо замысел, либо разборчивость.
-				volume={(frame) => {
-					const ducked = musicVolumeAtFrame(frame + entry.from, intervals, opts);
-					return entry.envelope
-						? (ducked * envelopeVolumeAtFrame(frame, entry.envelope, 1, fps))
-						: ducked;
-				}}
-			/>
-		</Sequence>
+		<AudioPart entry={entry} volume={(frame) => {
+			const ducked = musicVolumeAtFrame(frame + entry.from, intervals, opts);
+			return entry.envelope ? envelopeVolumeAtFrame(
+				frame + (entry.sourceStart ?? 0), entry.envelope, ducked, fps,
+			) : ducked;
+		}} />
 	);
 };
 
@@ -75,17 +72,24 @@ export const AudioBed: React.FC<{
 	return (
 		<>
 			{layout.voice.map((entry) => (
-				<StaticTrack key={`v-${entry.id}`} entry={entry} />
+				<StaticTrack key={`v-${entry.id}-${entry.from}`} entry={entry} />
 			))}
 			{layout.sfx.map((entry) => (
-				<StaticTrack key={`s-${entry.id}`} entry={entry} />
+				<StaticTrack key={`s-${entry.id}-${entry.from}`} entry={entry} />
 			))}
 			{layout.foley.map((entry) => (
-				<StaticTrack key={`f-${entry.id}`} entry={entry} />
+				<StaticTrack key={`f-${entry.id}-${entry.from}`} entry={entry} />
+			))}
+			{layout.original.map((entry) => (
+				<StaticTrack key={`o-${entry.id}`} entry={entry} />
+			))}
+			{layout.background.map((entry) => (
+				<DuckedTrack key={`b-${entry.id}`} entry={entry}
+					intervals={intervals} duck={duck} />
 			))}
 			{layout.music.map((entry) => (
 				<DuckedTrack
-					key={`m-${entry.id}`}
+					key={`m-${entry.id}-${entry.from}`}
 					entry={entry}
 					intervals={intervals}
 					duck={duck}
@@ -93,7 +97,7 @@ export const AudioBed: React.FC<{
 			))}
 			{layout.ambience.map((entry) => (
 				<DuckedTrack
-					key={`a-${entry.id}`}
+					key={`a-${entry.id}-${entry.from}`}
 					entry={entry}
 					intervals={intervals}
 					duck={duck}

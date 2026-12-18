@@ -2,12 +2,19 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 VALID_QUALITY = {"high": 5, "budget": 10}  # режим -> секунд на отрезок (спека §4)
 VALID_STRICTNESS = {"low", "medium", "high"}
 VALID_RESOLUTIONS = {"720p", "1080p"}
+
+
+def valid_resolution(value, schema_version: int) -> bool:
+    return isinstance(value, str) and (value in VALID_RESOLUTIONS or schema_version == 2 and
+                                       re.fullmatch(r"[1-9]\d{0,4}x[1-9]\d{0,4}", value) is not None)
 
 # Языки, на которых конвейер умеет делать контент. Список открытый: добавить
 # язык — значит дописать сюда строку и убедиться, что у выбранной модели речи
@@ -125,6 +132,12 @@ class ProjectError(ValueError):
     pass
 
 
+def unconfigured_models() -> dict:
+    return {"image": {"provider": "wangp", "model": None},
+            "video": {"provider": "wangp", "model": None},
+            "audio": {"tts": {"provider": "voicestudio", "model": None}}}
+
+
 @dataclass
 class Project:
     name: str
@@ -140,6 +153,14 @@ class Project:
     max_rejections: int
     resolution: str
     raw: dict
+
+    @property
+    def schema_version(self) -> int:
+        return self.raw.get("schema_version", 1)
+
+    @property
+    def bypass_permission(self) -> bool:
+        return self.raw.get("autonomy") == "full" and self.raw.get("bypass_permission") is True
 
     @property
     def aspect(self) -> str:
@@ -188,7 +209,7 @@ class Project:
             return int(explicit)
         return VALID_QUALITY[self.quality_mode]
 
-    def _entry(self, key: str) -> tuple[str, str, str | None]:
+    def _entry(self, key: str) -> tuple[str | None, str | None, str | None]:
         """Разобрать models[key] (строка или объект) → (model, provider, tier).
 
         Строка → провайдер по умолчанию из типа контента, tier=None.
@@ -196,12 +217,14 @@ class Project:
         """
         raw = self.models[key]
         default_provider = DEFAULT_PROVIDER_BY_TYPE.get(self.type, "wavespeed")
+        if raw is None and self.schema_version == 2:
+            return (None, "wangp", None)
         if isinstance(raw, dict):
             return (raw["model"], raw.get("provider", default_provider), raw.get("tier"))
         return (raw, default_provider, None)
 
     @property
-    def video_model(self) -> str:
+    def video_model(self) -> str | None:
         return self._entry("video")[0]
 
     @property
@@ -213,7 +236,7 @@ class Project:
         return self._entry("video")[2]
 
     @property
-    def image_model(self) -> str:
+    def image_model(self) -> str | None:
         return self._entry("image")[0]
 
     @property
@@ -306,6 +329,13 @@ def _visual_mode(data: dict, genre: str) -> str:
 
 def load_project(path: Path) -> Project:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ProjectError("project.json: expected an object")
+    version = data.get("schema_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ProjectError(f"unsupported project schema_version: {version!r}")
+    if "bypass_permission" in data and type(data["bypass_permission"]) is not bool:
+        raise ProjectError("bypass_permission must be true or false")
 
     ptype = data.get("type")
     if ptype not in REQUIRED_BY_TYPE:
@@ -335,7 +365,7 @@ def load_project(path: Path) -> Project:
     if resolution is None and isinstance(video_entry, dict):
         resolution = video_entry.get("resolution")
     resolution = resolution or "720p"
-    if resolution not in VALID_RESOLUTIONS:
+    if not valid_resolution(resolution, version):
         raise ProjectError(
             f"unknown resolution: {resolution!r} (allowed: {sorted(VALID_RESOLUTIONS)})")
 
@@ -350,6 +380,12 @@ def load_project(path: Path) -> Project:
         if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
             raise ProjectError(
                 f"segment_seconds must be a positive integer, got {seconds!r}")
+    fps = data.get("fps")
+    if fps is not None and (type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0):
+        raise ProjectError("fps must be a positive number")
+    num_frames = data.get("num_frames")
+    if num_frames is not None and (type(num_frames) is not int or num_frames <= 0):
+        raise ProjectError("num_frames must be a positive integer")
 
     genre, fmt = _genre_and_format(data, ptype)
     visual_mode = _visual_mode(data, genre)

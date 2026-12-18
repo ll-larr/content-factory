@@ -21,10 +21,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from factory.manifest import Manifest, ManifestError
-from factory.preprod import PAID_STAGES, cli_stage, next_stage
+from factory.preprod import PAID_STAGES, cli_stage, next_stage, versioned_project
 from factory.project import ProjectError, load_project
+from factory.safety import is_safe_name
 from factory.webapp import (AWAITING_REVIEW, WebappError, approve_artifact,
-                            project_overview, run_stage, run_text_task)
+                            project_overview, run_stage, run_text_task, start_production)
 
 AUTONOMOUS = "full"
 
@@ -42,8 +43,8 @@ def step(runner, projects_root: Path | str, task: dict, *,
          repo_root: Path | str = Path(".")) -> dict | None:
     """Сделать следующий шаг за человека. None — шага не было, и это нормально.
 
-    Зовётся после КАЖДОЙ завершённой задачи сервера. Останавливается на трёх
-    вещах, и все три означают «дальше нужен человек»:
+    После отдельного запуска сразу возвращается. В подтверждённом автономном
+    прогоне проверяет режим на каждом шаге и останавливается, если
 
     * стадия отказала — гнать следующую по сломанному входу нечего;
     * делать больше нечего;
@@ -52,11 +53,15 @@ def step(runner, projects_root: Path | str, task: dict, *,
       переписывал бы готовое за деньги.
     """
     name = (task or {}).get("project")
-    if not name or task.get("status") != "done":
+    # full разрешает начать прогон. Продолжить можно только задачу из
+    # подтверждённой цепочки, даже если режим переключили во время работы.
+    if not name or task.get("status") != "done" or not task.get("autonomous"):
         return None
 
     projects_root = Path(projects_root)
     project_dir = projects_root / name
+    if versioned_project(project_dir):
+        return None  # Полный прогон версии 2 ведёт один долговечный запуск.
     if autonomy(project_dir) != AUTONOMOUS:
         return None
 
@@ -89,16 +94,17 @@ def step(runner, projects_root: Path | str, task: dict, *,
 
     try:
         if paid:
-            return run_stage(runner, projects_root, name, episode or "", runnable)
+            return run_stage(runner, projects_root, name, episode or "", runnable,
+                             autonomous=True)
         return run_text_task(runner, projects_root, name, runnable,
-                             episode=episode, repo_root=repo_root)
+                             episode=episode, repo_root=repo_root, autonomous=True)
     except WebappError as e:
         _say(task, f"автономно: {stage} не запустить — {e}")
         return None
 
 
 def kick(runner, projects_root: Path | str, project: str, *,
-         repo_root: Path | str = Path(".")) -> dict:
+         repo_root: Path | str = Path("."), confirmation: dict | None = None) -> dict:
     """Начать автономный прогон по просьбе человека («Запустить конвейер»).
 
     Тот же шаг, что делается после каждой задачи, только повода нет — задача
@@ -106,12 +112,23 @@ def kick(runner, projects_root: Path | str, project: str, *,
     ОДОБРЕНИЯ: резолвер молчит, пока артефакт не одобрен, и без первого
     одобрения прогон не начался бы вовсе.
     """
+    if not is_safe_name(project):
+        raise WebappError("недопустимое имя проекта")
+    if runner.is_running():
+        raise WebappError("идёт стадия — дождись её или отмени")
     project_dir = Path(projects_root) / project
     if autonomy(project_dir) != AUTONOMOUS:
         raise WebappError(
             "проект в ручном режиме: включи автономный тумблером или веди "
             "конвейер по шагу")
-    seed = {"project": project, "status": "done", "kind": None,
+    if versioned_project(project_dir):
+        if (not isinstance(confirmation, dict) or type(confirmation.get("bypass_permission")) is not bool
+                or not isinstance(confirmation.get("expected_plans"), dict)
+                or not isinstance(confirmation.get("expected_inputs"), dict)):
+            raise WebappError("Откройте смету и подтвердите параметры полного прогона")
+        response = start_production(runner, project_dir, {**confirmation, "mode": "full"})
+        return {**response, "started": response["task"], "lines": []}
+    seed = {"project": project, "status": "done", "kind": None, "autonomous": True,
             "stage": None, "episode": None, "lines": []}
     started = step(runner, projects_root, seed, repo_root=repo_root)
     return {"started": started, "lines": list(seed["lines"])}

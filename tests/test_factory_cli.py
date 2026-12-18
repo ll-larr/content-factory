@@ -909,6 +909,8 @@ def test_autonomous_mode_says_who_approves(proj, monkeypatch, capsys):
 
     text_stage.main(["--project", str(proj), "--stage", "story"])
 
+    assert "factory.py approve" in capsys.readouterr().out
+    text_stage.main(["--project", str(proj), "--stage", "story", "--autonomous"])
     out = capsys.readouterr().out
     assert "автономный режим" in out.lower()
     assert "factory.py approve" not in out

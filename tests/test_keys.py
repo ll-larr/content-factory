@@ -9,22 +9,41 @@ from pathlib import Path
 import pytest
 
 from factory import keys
+from factory.webapp import keys_state
 
 
-def test_known_providers_cover_all_env_names():
-    """Список провайдеров панели — тот же, что объявлен в `.env.example`.
+MACHINE_SETTINGS = {
+    "CONTENT_FACTORY_WANGP_ROOT",
+    "CONTENT_FACTORY_WANGP_PYTHON",
+    "CONTENT_FACTORY_LORA_DIR",
+    "CONTENT_FACTORY_VOICESTUDIO_URL",
+    "CONTENT_FACTORY_VOICESTUDIO_KEY",
+}
 
-    Сверяемся с файлом, а не со списком имён в самом тесте: раньше здесь стоял
-    литерал, и новый ключ ронял тест вместо того, чтобы поймать настоящую
-    рассинхронизацию. Инвариант же тут один — панель предлагает ровно те
-    переменные, которые конвейер читает из окружения.
-    """
+
+def test_env_example_declares_provider_keys_and_machine_settings():
+    """Шаблон объявляет ровно внешние ключи и поддерживаемые настройки машины."""
     example = (Path(__file__).resolve().parents[1] / ".env.example").read_text(
         encoding="utf-8")
     declared = {line.split("=", 1)[0].strip()
                 for line in example.splitlines()
                 if "=" in line and not line.strip().startswith("#")}
-    assert {p["env"] for p in keys.PROVIDERS.values()} == declared
+    provider_names = {provider["env"] for provider in keys.PROVIDERS.values()}
+    assert provider_names.isdisjoint(MACHINE_SETTINGS)
+    assert declared == provider_names | MACHINE_SETTINGS
+
+
+def test_key_panel_excludes_machine_settings(tmp_path, monkeypatch):
+    for name in MACHINE_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+    baseline = keys_state(tmp_path)
+
+    for name in MACHINE_SETTINGS:
+        monkeypatch.setenv(name, f"local-only-{name}")
+
+    state = keys_state(tmp_path)
+    assert {row["env"] for row in state} == {provider["env"] for provider in keys.PROVIDERS.values()}
+    assert state == baseline
 
 
 def test_unknown_provider_rejected(tmp_path):

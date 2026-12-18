@@ -6,8 +6,8 @@
 ни идея, ни арка, ни правила ремесла до проверяющего не доезжают.
 
 Методика проверки не переписана сюда: она в `.claude/skills/factory-factcheck/
-SKILL.md`, и её тело становится системным промптом. Здесь только доставка —
-два прохода, поиск между ними и запись результата.
+SKILL.md`, и её тело становится системным промптом. Здесь выполняются
+два прохода, поиск, проверка полноты доказательств и запись результата.
 
 Почему два прохода: чтобы искать, нужны запросы, а какие утверждения проверять,
 решает проверяющий, а не код. Первый проход называет утверждения и запросы,
@@ -21,11 +21,18 @@ SKILL.md`, и её тело становится системным промпт
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
-from factory.artifact import ArtifactError, load_artifact, save_artifact
+from publicsuffixlist import PublicSuffixList
+
+from factory.artifact import Artifact, ArtifactError, load_artifact, save_artifact
 from factory.genres import GenreError
 from factory.project import ProjectError, load_project
 from factory.providers import ProviderError, get_search_provider
@@ -63,6 +70,11 @@ _FIX_HALVES = re.compile(
     re.DOTALL | re.IGNORECASE)
 
 VERDICTS = ("passed", "failed")
+MIN_SOURCES = 5
+_SOURCES = re.compile(
+    r"^=== SOURCES: ([1-9][0-9]*) ===[ \t]*\n(.*?)^=== END SOURCES ===[ \t]*$",
+    re.MULTILINE | re.DOTALL)
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 class FactCheckError(ValueError):
@@ -132,7 +144,7 @@ def availability(engine: TextEngine | None = None) -> tuple[bool, str]:
 
 
 def genre_requires_check(project_dir: Path | str,
-                         knowledge_dir: Path | str = "knowledge") -> bool:
+                         knowledge_dir: Path | str | None = None) -> bool:
     """Объявил ли жанр проекта обязательную проверку фактов.
 
     Непрочитанный жанр — не повод требовать проверку: настоящую причину назовут
@@ -141,6 +153,8 @@ def genre_requires_check(project_dir: Path | str,
     """
     try:
         project = load_project(Path(project_dir) / "project.json")
+        if knowledge_dir is None:
+            knowledge_dir = Path(__file__).resolve().parents[3] / "knowledge"
         card = project.genre_card(knowledge_dir)
     except (ProjectError, GenreError, OSError, ValueError):
         return False
@@ -204,13 +218,63 @@ def gather(claims: list[Claim], provider, *, log=print) -> list[Claim]:
 
 # --- проход 2: вердикт ----------------------------------------------------
 
+@lru_cache(maxsize=1)
+def _suffixes() -> PublicSuffixList:
+    # Локальная копия списка в пакете. Поддомены одного сайта считаются вместе.
+    return PublicSuffixList(accept_unknown=False, only_icann=True)
+
+
+def _domain(url: str) -> str | None:
+    if any(c.isspace() or c == "\\" for c in url):
+        return None
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme not in ("http", "https") or not parts.hostname
+                or parts.username is not None or parts.port == 0):
+            return None
+        host = parts.hostname.encode("idna").decode("ascii").lower().removesuffix(".")
+    except ValueError:
+        return None
+    if not all(_HOST_LABEL.fullmatch(label) for label in host.split(".")):
+        return None
+    return _suffixes().privatesuffix(host)
+
+
+def _evidence_problem(body: str, count: int, claims: list[Claim] | None = None) -> str | None:
+    """Минимум проверяемых ссылок для каждого факта. Смысл проверяет модель."""
+    if type(count) is not int or count < 1:
+        return "нет проверенных утверждений и источников"
+    blocks = _SOURCES.findall(body)
+    indexed = dict(blocks)
+    if len(blocks) != count or len(indexed) != count:
+        return "для каждого утверждения нужен отдельный блок источников SOURCES"
+    for i in range(1, count + 1):
+        found = claims[i - 1].sources if claims is not None else None
+        allowed = {r["url"] for r in found} if found is not None else None
+        domains, origins = set(), set()
+        for line in indexed.get(str(i), "").splitlines():
+            url, _, origin = line.partition("|")
+            url = url.strip()
+            origin = " ".join(re.findall(r"\w+", origin.casefold()))
+            if not origin or (allowed is not None and url not in allowed):
+                continue
+            domain = _domain(url)
+            if domain and domain not in domains and origin not in origins:
+                domains.add(domain)
+                origins.add(origin)
+        if len(domains) < MIN_SOURCES:
+            return (f"утверждение {i} — источников с разными доменами и "
+                    f"первоисточниками {len(domains)} из {MIN_SOURCES}")
+    return None
+
+
 def verdict_task(claims: list[Claim], *, searched: bool) -> str:
     """Задание второго прохода: утверждения и то, что по ним известно."""
     parts = ["## Проход 2 из 2: вердикт", ""]
     if not claims:
         parts.append(
-            "В первом проходе проверяемых утверждений не нашлось. Убедись, что "
-            "это правда, и вынеси вердикт по серии.")
+            "В первом проходе проверяемых утверждений не нашлось. "
+            "Верни failed и объясни это в отчёте.")
         return "\n".join(parts)
 
     parts.append(
@@ -222,6 +286,12 @@ def verdict_task(claims: list[Claim], *, searched: bool) -> str:
             "утверждение, и не сокращай список."))
     parts.append("")
 
+    parts.append(
+        "Внутри отчёта дай по блоку === SOURCES: N === … === END SOURCES === "
+        "на каждый номер из списка ниже. В каждой строке URL | первоисточник. "
+        f"Для passed нужно минимум {MIN_SOURCES} разных доменов и независимых "
+        "первоисточников на каждое утверждение." +
+        (" Копируй точные URL из выдачи именно этого утверждения." if searched else ""))
     for i, claim in enumerate(claims, 1):
         parts.append(f"### Утверждение {i}\n")
         parts.append(claim.text)
@@ -306,7 +376,12 @@ def apply_fixes(project_dir: Path | str, episode: str,
     except (ArtifactError, OSError) as e:
         raise FactCheckError(f"сценарий не читается: {e}") from None
 
-    body = art.body
+    art.body = _corrected_body(art.body, fixes)
+    save_artifact(art)
+    return len(fixes)
+
+
+def _corrected_body(body: str, fixes: list[Fix]) -> str:
     for fix in fixes:
         old = fix.old.strip("\n")
         found = body.count(old)
@@ -320,9 +395,7 @@ def apply_fixes(project_dir: Path | str, episode: str,
                 "непонятно, какой править — " + old[:TAIL_CHARS])
         body = body.replace(old, fix.new.strip("\n"), 1)
 
-    art.body = body
-    save_artifact(art)
-    return len(fixes)
+    return body
 
 
 # --- запись результата ----------------------------------------------------
@@ -336,7 +409,7 @@ def script_rel(episode: str) -> str:
 
 
 def stamp_report(project_dir: Path | str, episode: str, *, verdict: str,
-                 claims: int, engine: str, model: str | None) -> str:
+                 claims: int, engine: str, model: str | None, reason: str = "") -> str:
     """Проставить в отчёт машинные поля: вердикт и хеш проверенного сценария.
 
     Хеш обязателен: без него отчёт остаётся годным после правки сценария, и
@@ -362,17 +435,51 @@ def stamp_report(project_dir: Path | str, episode: str, *, verdict: str,
     except (ArtifactError, OSError) as e:
         raise FactCheckError(f"сценарий не читается: {e}") from None
 
-    art.meta["kind"] = "fact-check"
-    art.meta["status"] = "draft"
-    art.meta["verdict"] = verdict
-    art.meta["script_sha"] = script_sha
-    art.meta["claims"] = claims
-    art.meta["engine"] = engine
-    art.meta["model"] = model or ""
-    art.meta["checked_at"] = dt.datetime.now(dt.timezone.utc).isoformat(
-        timespec="seconds")
+    _stamp(art, script_sha, verdict, claims, engine, model, reason)
     save_artifact(art)
     return script_sha
+
+
+def _stamp(art: Artifact, script_sha: str, verdict: str, claims: int, engine: str, model: str | None,
+           reason: str) -> None:
+    art.meta = {"kind": "fact-check", "status": "draft", "verdict": verdict,
+                "script_sha": script_sha, "claims": claims, "engine": engine,
+                "model": model or "", "evidence_sha": art.sha}
+    if reason:
+        art.meta["reason"] = reason
+    art.meta["checked_at"] = dt.datetime.now(dt.timezone.utc).isoformat(
+        timespec="seconds")
+
+
+def _script_context_sha(script: Artifact) -> str:
+    mechanical = {*text_stages._APPROVAL_FIELDS, "status"}
+    author_data = {key: value for key, value in script.meta.items() if key not in mechanical}
+    return hashlib.sha256(json.dumps(author_data, ensure_ascii=False, sort_keys=True,
+                                     default=str).encode("utf-8")).hexdigest()
+
+
+def _commit_report(project_dir: Path, episode: str, expected: dict, original: Artifact, fixes: list[Fix],
+                   report: Artifact, *, run_id: str | None) -> None:
+    from factory.manifest import Manifest, ManifestError
+    from factory.production import stage_text_files
+
+    with TemporaryDirectory() as temp:
+        changes = {}
+        for art in ([original, report] if fixes else [report]):
+            staging = Path(temp) / art.path.name
+            save_artifact(replace(art, path=staging))
+            changes[art.path] = staging.read_bytes()
+        try:
+            with Manifest(project_dir / "manifest.json").edit() as live:
+                text_stages.check_stage_versions(project_dir, expected)
+                if run_id is not None:
+                    stage_text_files(live, run_id, changes, episode=episode, stage=STAGE_ID)
+                else:
+                    for target, payload in changes.items():
+                        old_sha = expected[target.relative_to(project_dir).as_posix()]
+                        live.stage_file(target, payload, expected_previous_sha=old_sha)
+        except (ManifestError, OSError, text_stages.StageError) as exc:
+            raise FactCheckError(str(exc)) from exc
 
 
 def report_problem(project_dir: Path | str, episode: str) -> str | None:
@@ -399,17 +506,24 @@ def report_problem(project_dir: Path | str, episode: str) -> str | None:
 
     verdict = art.meta.get("verdict")
     if verdict != "passed":
+        reason = art.meta.get("reason") or "проверь факты заново"
         return (f"{rel}: проверка фактов не пройдена (verdict: "
-                f"{verdict or 'нет поля'}) — почини сценарий и проверь заново")
+                f"{verdict or 'нет поля'}) — {reason}")
 
     script = project_dir / script_rel(episode)
     try:
-        current = load_artifact(script).sha
+        current = load_artifact(script)
     except (ArtifactError, OSError) as e:
         return f"{script_rel(episode)}: не читается — {e}"
-    if art.meta.get("script_sha") != current:
+    context_sha = art.meta.get("script_context_sha")
+    if art.meta.get("script_sha") != current.sha or (context_sha and context_sha != _script_context_sha(current)):
         return (f"{rel}: проверка относится к другой версии сценария — "
                 "сценарий правили после неё, проверь заново")
+    if art.meta.get("evidence_sha") != art.sha:
+        return f"{rel}: отчёт изменён или создан без проверки источников, проверь заново"
+    problem = _evidence_problem(art.body, art.meta.get("claims"))
+    if problem:
+        return f"{rel}: {problem}"
     return None
 
 
@@ -422,9 +536,7 @@ _LINK = re.compile(r"https?://[^\s)>\]\"']+")
 def report_sources(project_dir: Path | str, episode: str) -> list[str]:
     """Ссылки, найденные в отчёте проверки, по одной и без повторов.
 
-    Отчёт — свободная проза: проверяющему велено дать перечень источников, но
-    формы у него нет. Поэтому здесь честное «ссылки, которые в отчёте есть», а
-    не выдуманная структура, которой модель не обещала.
+    Для показа в панели включаем также ссылки из старых отчётов.
     """
     try:
         body = load_artifact(Path(project_dir) / report_rel(episode)).body
@@ -471,7 +583,7 @@ def report_state(project_dir: Path | str, episode: str) -> dict:
 
 def run(project_dir: Path | str, repo_root: Path | str, episode: str, *,
         engine: TextEngine, model: str | None = None, effort: str | None = None,
-        search=None, log=print) -> dict:
+        search=None, log=print, run_id: str | None = None) -> dict:
     """Провести проверку целиком: два прохода, поиск между ними, запись.
 
     Один вход для CLI и для панели: методика проверки не должна зависеть от
@@ -492,6 +604,21 @@ def run(project_dir: Path | str, repo_root: Path | str, episode: str, *,
     blockers = fact_check_input_problems(project_dir, episode)
     if blockers:
         raise FactCheckBlocked("; ".join(blockers))
+    versioned = load_project(project_dir / "project.json").schema_version == 2
+    expected = text_stages.stage_versions(project_dir, STAGE_ID, episode) if versioned else None
+
+    def check_inputs() -> None:
+        try:
+            if expected is not None:
+                text_stages.check_stage_versions(project_dir, expected)
+            if run_id is not None:
+                from factory.production import check_text_stage
+
+                check_text_stage(project_dir, run_id, STAGE_ID, episode)
+        except (OSError, ValueError) as exc:
+            raise FactCheckBlocked(str(exc)) from exc
+
+    check_inputs()
 
     # Готовый провайдер поиска в аргументе — сам себе доказательство
     # доступности; спрашивать после этого «а есть ли чем искать» незачем.
@@ -507,6 +634,10 @@ def run(project_dir: Path | str, repo_root: Path | str, episode: str, *,
             log(f"поиск кодом недоступен ({e}); ищет сам агент")
             search = None
 
+    script = project_dir / script_rel(episode)
+    original = load_artifact(script)
+    original_sha = original.sha
+
     # --- проход 1
     log("проход 1: какие утверждения проверять")
     try:
@@ -521,15 +652,22 @@ def run(project_dir: Path | str, repo_root: Path | str, episode: str, *,
     except TextEngineError as e:
         raise FactCheckError(str(e)) from None
     claims = parse_claims(answer)
+    if versioned:
+        from factory.production import _redact
+
+        for claim in claims:
+            claim.query = _redact(claim.query)
     log(f"утверждений: {len(claims)}")
 
     # --- поиск
     if search is not None and claims:
+        check_inputs()
         log(f"поиск через {search.name}")
         gather(claims, search, log=log)
 
     # --- проход 2
     log("проход 2: вердикт")
+    check_inputs()
     try:
         second = text_stages.build_prompt(
             STAGE_ID, project_dir, repo_root, episode=episode,
@@ -544,28 +682,47 @@ def run(project_dir: Path | str, repo_root: Path | str, episode: str, *,
         raise FactCheckError(str(e)) from None
 
     verdict = parse_verdict(answer)
+    try:
+        files = text_stages.parse_files(answer)
+    except text_stages.StageError as e:
+        raise FactCheckError(str(e)) from None
+    rel = report_rel(episode)
+    if set(files) != {rel}:
+        raise FactCheckError(f"ждали только {rel}, получены файлы: {list(files)}")
+    if load_artifact(script).sha != original_sha:
+        raise FactCheckError("сценарий изменился во время проверки, проверь заново")
+    reason = _evidence_problem(files[rel], len(claims), claims) if verdict == "passed" else None
+    if reason:
+        verdict = "failed"
+        log(reason)
 
     # Правки идут ПЕРЕД записью отчёта: хеш сценария в отчёте обязан относиться
     # к тексту после правок, иначе «проверено» сразу же устареет.
-    fixes = parse_fixes(answer)
+    fixes = parse_fixes(answer) if verdict == "passed" else []
     if fixes:
         log(f"правок в сценарии: {len(fixes)}")
-        apply_fixes(project_dir, episode, fixes)
-
-    try:
-        files = text_stages.parse_files(answer)
-        written = text_stages.write_files(
-            STAGE_ID, project_dir, files, episode=episode)
-    except text_stages.StageError as e:
-        raise FactCheckError(str(e)) from None
-
-    if report_rel(episode) not in written:
-        raise FactCheckError(
-            f"проверяющий не отдал {report_rel(episode)} — вердикт без отчёта "
-            "не документ")
-
-    script_sha = stamp_report(project_dir, episode, verdict=verdict,
-                              claims=len(claims), engine=engine.name, model=model)
+    if versioned:
+        if fixes:
+            original.body = _corrected_body(original.body, fixes)
+            original.meta["status"] = "draft"
+            for key in text_stages._APPROVAL_FIELDS:
+                original.meta.pop(key, None)
+        script_sha = original.sha
+        report = Artifact(project_dir / rel, {}, files[rel])
+        _stamp(report, script_sha, verdict, len(claims), engine.name, model, reason or "")
+        report.meta["script_context_sha"] = _script_context_sha(original)
+        _commit_report(project_dir, episode, expected, original, fixes, report, run_id=run_id)
+        written = [script_rel(episode), rel] if fixes else [rel]
+    else:
+        if fixes:
+            apply_fixes(project_dir, episode, fixes)
+        try:
+            written = text_stages.write_files(
+                STAGE_ID, project_dir, {rel: "---\nstatus: draft\n---\n" + files[rel]}, episode=episode)
+        except text_stages.StageError as e:
+            raise FactCheckError(str(e)) from None
+        script_sha = stamp_report(project_dir, episode, verdict=verdict,
+                                  claims=len(claims), engine=engine.name, model=model, reason=reason or "")
     return {"verdict": verdict, "claims": len(claims), "written": written,
             "fixes": len(fixes), "script_sha": script_sha, "answer": answer,
             "search": getattr(search, "name", None)}

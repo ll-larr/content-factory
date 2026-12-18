@@ -1,10 +1,8 @@
 /**
  * Кадры под озвучку: эпизод, собранный без единого отрезка.
  *
- * Кадр живёт столько, сколько говорит привязанная к нему реплика, и всё это
- * время медленно наезжает. Минута неподвижных картинок смотрится мёртвой, но и
- * заметное движение отвлекает от смысла, ради которого познавательный кадр
- * нарисован, — отсюда несколько процентов масштаба, а не эффектный пролёт.
+ * Длительность показа учитывает привязанные реплики. Если камера не задана,
+ * сохраняется плавный наезд. Явная неподвижная камера держит масштаб 1.
  *
  * Картинка масштабируется с запасом (`SAFETY`): при наезде края уезжают за
  * пределы кадра, и без запаса по краям появилась бы чёрная полоса.
@@ -25,7 +23,8 @@ const Still: React.FC<{
 	fps: number;
 }> = ({still, settings, fps}) => {
 	const frame = useCurrentFrame();
-	const zoom = stillZoom(frame, still.durationInFrames, settings);
+	const zoom = stillZoom(frame, still.durationInFrames, settings, still.camera);
+	const scale = still.camera?.id === 'static' ? zoom : zoom * SAFETY;
 	const opacity = stillOpacity(frame, still.durationInFrames, settings, fps);
 
 	return (
@@ -36,7 +35,7 @@ const Still: React.FC<{
 					width: '100%',
 					height: '100%',
 					objectFit: 'cover',
-					transform: `scale(${zoom * SAFETY})`,
+					transform: `scale(${scale})`,
 				}}
 			/>
 		</AbsoluteFill>

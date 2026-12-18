@@ -91,6 +91,18 @@ describe('движение и переходы', () => {
 		expect(stillZoom(71, 72, SETTINGS)).toBeCloseTo(1.08);
 	});
 
+	it('static сохраняет масштаб 1 на всём отрезке показа', () => {
+		const [still] = placeStills([{n: 1, file: 'a.png', camera: {id: 'static'}}],
+			[], {}, SETTINGS, 24);
+		for (let frame = 0; frame < still.durationInFrames; frame++) {
+			expect(stillZoom(frame, still.durationInFrames, SETTINGS, still.camera)).toBe(1);
+		}
+	});
+
+	it('явный push_in доезжает до масштаба из раскадровки', () => {
+		expect(stillZoom(71, 72, SETTINGS, {id: 'push_in', zoom: 1.2})).toBeCloseTo(1.2);
+	});
+
 	it('наезд не выходит за границы при странных значениях', () => {
 		expect(stillZoom(999, 72, SETTINGS)).toBeCloseTo(1.08);
 		expect(stillZoom(0, 1, SETTINGS)).toBe(1);

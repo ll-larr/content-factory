@@ -56,6 +56,10 @@ class RunwareProvider(BaseHTTPProvider):
 
     def submit(self, model: str, params: dict) -> str:
         card = self._card(model)
+        if card.get("type") not in {"image", "video"}:
+            raise RunwareError("Runware: этот адаптер принимает только кадры и видео")
+        if params.get("audio") or params.get("video"):
+            raise RunwareError("Runware: этот адаптер не передаёт аудиовход или готовое видео")
         air = self._concrete_id(card, params.get("tier"))  # напр. bytedance:seedance@2.0
         is_image = card.get("type") == "image"
         task_uuid = str(uuid.uuid4())
@@ -100,28 +104,53 @@ class RunwareProvider(BaseHTTPProvider):
                 task["inputs"]["referenceImages"] = [self._media(r) for r in refs]
 
         resp = self._request("POST", _ENDPOINT, json_body=[task])
-        if resp.get("errors"):
-            raise RunwareError(f"submit errors: {resp['errors']!r}")
+        if not isinstance(resp, dict) or resp.get("errors"):
+            raise RunwareError("Runware не подтвердил приём запроса")
+        accepted = resp.get("data")
+        if (not isinstance(accepted, list) or len(accepted) != 1
+                or not isinstance(accepted[0], dict) or accepted[0].get("taskUUID") != task_uuid):
+            raise RunwareError("Runware не подтвердил ID отправленной задачи")
         return task_uuid
 
     def poll(self, job_id: str) -> dict:
-        return self._request("POST", _ENDPOINT,
-                             json_body=[{"taskType": "getResponse", "taskUUID": job_id}])
+        result = self._request("POST", _ENDPOINT, json_body=[{"taskType": "getResponse", "taskUUID": job_id}])
+        if not isinstance(result, dict):
+            return {"status": "unknown"}
+        errors = result.get("errors")
+        if isinstance(errors, list):
+            errors = [error for error in errors if isinstance(error, dict) and error.get("taskUUID") in (None, job_id)]
+        if errors:
+            return {"errors": errors}
+        data = result.get("data")
+        if data == []:
+            return {"data": [], "status": "pending"}
+        if not isinstance(data, list):
+            return {"status": "unknown"}
+        matching = [row for row in data if isinstance(row, dict) and row.get("taskUUID") == job_id]
+        if len(matching) != 1:
+            return {"status": "unknown"}
+        return {"data": matching}
 
     def _item(self, result: dict) -> dict | None:
-        data = result.get("data") or []
-        return data[0] if data else None
+        data = result.get("data") if isinstance(result, dict) else None
+        if isinstance(data, list) and len(data) > 1:
+            raise RunwareError("Runware должен вернуть один однозначный результат")
+        return data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else None
 
     def _status(self, result: dict) -> str:
+        if not isinstance(result, dict):
+            return "unknown"
         if result.get("errors"):
             return "failed"
         item = self._item(result)
         if item is None:
-            return ""
+            status = result.get("status")
+            return status if isinstance(status, str) else "unknown"
         if item.get("videoURL") or item.get("imageURL"):
             return "completed"
-        return item.get("status", "")
+        status = item.get("status", "pending")
+        return status if isinstance(status, str) else "unknown"
 
     def _result_url(self, result: dict) -> str:
         item = self._item(result) or {}
-        return item.get("videoURL") or item.get("imageURL") or ""
+        return self._single_result_url([item[key] for key in ("videoURL", "imageURL") if item.get(key)])

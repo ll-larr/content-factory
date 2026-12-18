@@ -196,6 +196,80 @@ describe('подложка отдельным слоем (правки 2026-09-0
 	});
 });
 
+describe('звук выбранного видео', () => {
+	const media = {...baseMedia, 'segments/003.mp4': facts(5),
+		'music.wav': facts(15), 'voice.wav': facts(2), 'fx.wav': facts(6)};
+	const list: EditList = {
+		...baseList,
+		segments: [...baseList.segments, {n: 3, file: 'segments/003.mp4'}],
+		expected: {...baseList.expected, segments: 3},
+		voice: [{id: 'v1', file: 'voice.wav', segment: 2, offset: 1.5,
+			text: 'Реплика проекта', volume: 1, timing: 'within'}],
+		music: [{id: 'm1', file: 'music.wav', segment: 1, offset: 0,
+			volume: 0.35, envelope: [[0, 0.1], [15, 1]]}],
+		sfx: [{id: 'fx', file: 'fx.wav', segment: 1, offset: 0, volume: 1}],
+	};
+
+	it('выключает все проектные дорожки внутри оригинала и сохраняет позиции справа', () => {
+		const placed = layout({...list, segments: [list.segments[0],
+			{...list.segments[1], sound: {mode: 'original', volume: 1,
+				captions: [{text: 'Оригинальная реплика', offset: 0.5, duration: 1}]}},
+			list.segments[2]]}, media);
+
+		expect(placed.errors).toEqual([]);
+		expect(placed.original).toEqual([{id: '2', file: 'segments/002.mp4',
+			from: 120, durationInFrames: 120, volume: 1}]);
+		expect(placed.voice).toEqual([]);
+		expect(placed.captions).toEqual([{id: 'original-2-0', text: 'Оригинальная реплика',
+			from: 132, durationInFrames: 24}]);
+		expect(placed.music).toMatchObject([
+			{from: 0, durationInFrames: 120, sourceStart: 0},
+			{from: 240, durationInFrames: 120, sourceStart: 240, envelope: [[0, 0.1], [15, 1]]},
+		]);
+		expect(placed.sfx).toMatchObject([{from: 0, durationInFrames: 120, sourceStart: 0}]);
+	});
+
+	it('заменяет только выбранные слои фоном и оставляет одну реплику', () => {
+		const placed = layout({...list, segments: [list.segments[0],
+			{...list.segments[1], sound: {mode: 'background', volume: 0.25, replace: ['sfx']}},
+			list.segments[2]]}, media);
+		expect(placed.original).toEqual([]);
+		expect(placed.background).toMatchObject([{from: 120, durationInFrames: 120, volume: 0.25}]);
+		expect(placed.voice).toMatchObject([{id: 'v1', from: 156, durationInFrames: 48}]);
+		expect(placed.music).toMatchObject([{id: 'm1', from: 0, durationInFrames: 360}]);
+		expect(placed.sfx).toMatchObject([{from: 0, durationInFrames: 120}]);
+	});
+
+	it('проверяет измеренную реплику даже при исключении из микса', () => {
+		const placed = layout({...list, voice: [{...list.voice[0], offset: 3.3, mix: false}]}, media);
+		expect(placed.voice).toEqual([]);
+		expect(placed.errors.join(' ')).toContain('на 0.300 с');
+	});
+
+	it('отмечает расхождение, если ожидаемый аудиопоток не читается', () => {
+		const placed = layout({...list, segments: [list.segments[0],
+			{...list.segments[1], sound: {mode: 'original', volume: 1}}, list.segments[2]]},
+		{...media, 'segments/002.mp4': {...facts(5), hasAudio: false}});
+		expect(placed.original).toEqual([]);
+		expect(placed.errors.join(' ')).toContain('звукового потока');
+	});
+
+	it('границы сцен и фоли определяются длительностью нужного потока, а не контейнера', () => {
+		const placed = layout({...list, schemaVersion: 2, segments: [list.segments[0],
+			{...list.segments[1], sound: {mode: 'original', volume: 1}}, list.segments[2]],
+			foley: [{id: 'f1', file: 'foley.mp4', segment: 3, offset: 0, volume: 0.3}]},
+		{...media, 'segments/002.mp4': {...facts(7), videoDurationInSeconds: 5,
+				 audioDurationInSeconds: 7, hasAudio: true},
+			'foley.mp4': {...facts(7), audioDurationInSeconds: 2}});
+		expect(placed.segments[2].from).toBe(240);
+		expect(placed.durationInFrames).toBe(360);
+		expect(placed.original).toMatchObject([{from: 120, durationInFrames: 120}]);
+		expect(placed.foley).toMatchObject([{from: 240, durationInFrames: 48}]);
+		expect(placed.music).toMatchObject([{from: 0, durationInFrames: 120},
+			{from: 240, durationInFrames: 120, sourceStart: 240}]);
+	});
+});
+
 describe('перечень звуковых файлов', () => {
 	it('покрывает все слои, а не только три первых', async () => {
 		// Слой, забытый в audioFiles, получает нулевую длительность и роняет

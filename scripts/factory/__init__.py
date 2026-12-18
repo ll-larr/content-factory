@@ -16,6 +16,7 @@ from pathlib import Path
 
 try:
     import yaml  # noqa: F401
+    import publicsuffixlist  # noqa: F401
 except ModuleNotFoundError as e:  # pragma: no cover — проверяется живым запуском
     # Консоль Windows по умолчанию не в UTF-8, и подсказка на русском вышла бы
     # мусором ровно в тот момент, когда её надо прочитать. Переключаем ДО того,
@@ -41,4 +42,6 @@ except ModuleNotFoundError as e:  # pragma: no cover — проверяется 
         _hint += ("\nОкружения нет — создай его:\n"
                   "  python -m venv .venv\n"
                   f"  {_python} -m pip install -r requirements.txt\n")
+    if _python.exists():
+        _hint += f"  {_python} -m pip install -r requirements.txt\n"
     raise ModuleNotFoundError(_hint) from None

@@ -20,12 +20,17 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
-from factory.models import estimate_media_cost, find_card
+from factory.models import all_cards, estimate_media_cost, find_card
 
 
 class ProviderError(RuntimeError):
     """Ошибка работы с провайдером генерации (сеть, контракт, конфиг)."""
+
+
+class ProviderJobFailed(ProviderError):
+    """Провайдер подтвердил окончательный отказ по этому идентификатору."""
 
 
 @runtime_checkable
@@ -73,10 +78,10 @@ class KeyedHTTPClient:
 
     # ---- HTTP-обёртка (единственный сетевой шов) ----
     def _request(self, method: str, url: str, *, json_body=None) -> dict:
-        headers = {"Authorization": f"Bearer {self._key()}",
-                   "Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json"}
         data = json.dumps(json_body).encode("utf-8") if json_body is not None else None
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        req.add_unredirected_header("Authorization", f"Bearer {self._key()}")
         try:
             with urllib.request.urlopen(req, timeout=300) as resp:
                 raw = resp.read().decode("utf-8", "replace")
@@ -110,13 +115,18 @@ class BaseHTTPProvider(KeyedHTTPClient):
                 "in_progress", "running", "starting"}
     # Терминальные статусы провала.
     _FAILED = {"failed", "error", "cancelled", "canceled", "expired"}
+    _READY = {"completed", "complete", "success", "succeeded", "done", "ready"}
 
     def __init__(self, knowledge_dir: Path | str = Path("knowledge")):
         self.knowledge_dir = Path(knowledge_dir)
 
     # ---- конфиг / карточки ----
     def _card(self, model: str) -> dict:
-        return find_card(self.knowledge_dir, model)
+        card = find_card(self.knowledge_dir, model)
+        if self.name in (card.get("providers") or {}):
+            return card
+        return next((other for other in all_cards(self.knowledge_dir) if other["id"] == model
+                     and self.name in (other.get("providers") or {})), card)
 
     def _pv(self, card: dict) -> dict:
         pv = (card.get("providers") or {}).get(self.name)
@@ -133,10 +143,12 @@ class BaseHTTPProvider(KeyedHTTPClient):
             if chosen not in pv["tiers"]:
                 raise ProviderError(
                     f"{card.get('id')}: неизвестный tier {chosen!r} для {self.name}")
-            return pv["tiers"][chosen]["id"]
-        if "id" not in pv:
+            selected = pv["tiers"][chosen].get("id")
+        else:
+            selected = pv.get("id")
+        if not isinstance(selected, str) or not selected.strip():
             raise ProviderError(f"{card.get('id')}: нет id для провайдера {self.name}")
-        return pv["id"]
+        return selected
 
     @staticmethod
     def _media(value: str) -> str:
@@ -219,6 +231,14 @@ class BaseHTTPProvider(KeyedHTTPClient):
     def _result_url(self, result: dict) -> str:
         raise NotImplementedError
 
+    @staticmethod
+    def _single_result_url(urls) -> str:
+        if urls is None or urls == []:
+            return ""
+        if not isinstance(urls, list) or len(urls) != 1 or not isinstance(urls[0], str):
+            raise ProviderError("Исполнитель должен вернуть один однозначный результат")
+        return urls[0]
+
     def submit(self, model: str, params: dict) -> str:
         raise NotImplementedError
 
@@ -230,7 +250,7 @@ class BaseHTTPProvider(KeyedHTTPClient):
         deadline = time.monotonic() + timeout_sec
         while True:
             result = self.poll(job_id)
-            if self._status(result) not in self._POLLING:
+            if self._status(result).lower() not in self._POLLING:
                 return result
             if time.monotonic() >= deadline:
                 raise ProviderError(
@@ -240,15 +260,24 @@ class BaseHTTPProvider(KeyedHTTPClient):
     def download(self, job_id: str, dest: Path) -> Path:
         dest = Path(dest)
         result = self.poll(job_id)
-        status = self._status(result)
+        status = self._status(result).lower()
         if status in self._FAILED:
-            raise ProviderError(
+            raise ProviderJobFailed(
                 f"{self.name}: задача {job_id!r} завершилась статусом {status!r} — "
                 "требуется перегенерация")
+        if status not in self._READY:
+            raise ProviderError(f"{self.name}: исполнитель не подтвердил готовность результата")
         url = self._result_url(result)
         if not url:
             raise ProviderError(
                 f"{self.name}: задача {job_id!r} без результата (status={status!r})")
+        try:
+            location = urlsplit(url)
+            if (location.scheme not in {"https", "http"} or not location.hostname
+                    or location.username is not None or location.password is not None):
+                raise ValueError
+        except ValueError:
+            raise ProviderError(f"{self.name}: недопустимый адрес результата") from None
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(dest.suffix + ".tmp")
         try:

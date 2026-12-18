@@ -1029,6 +1029,112 @@ def test_wavespeed_audio_card_without_fields_raises(audio_kdir, monkeypatch):
         p.submit("bad_audio", {"text": "x"})
 
 
+def test_wavespeed_quote_rejects_an_unmapped_role_input_before_sending(audio_kdir, monkeypatch):
+    p = WaveSpeedProvider(audio_kdir)
+    monkeypatch.setenv("WAVESPEED_API_KEY", "fake")
+    monkeypatch.setattr(p, "_request", lambda *args, **kwargs: pytest.fail("Запрос не должен отправляться"))
+    params = {"text": "x", "voice": "Kore", "audio": "data:audio/wav;base64,YQ=="}
+    assert any("audio" in problem for problem in p.preflight_problems("tts_probe", params))
+    with pytest.raises(ProviderError, match="audio"):
+        p.submit("tts_probe", params)
+
+
+@pytest.mark.parametrize("name,result", [
+    ("wavespeed", {"data": {"status": "completed", "outputs": ["http://cdn/a.mp4", "http://cdn/b.mp4"]}}),
+    ("openrouter", {"status": "completed", "unsigned_urls": ["http://cdn/a.mp4", "http://cdn/b.mp4"]}),
+    ("runware", {"data": [{"taskUUID": "J", "videoURL": "http://cdn/a.mp4"},
+                          {"taskUUID": "J", "videoURL": "http://cdn/b.mp4"}]}),
+])
+def test_rest_adapter_refuses_ambiguous_provider_result(kdir, monkeypatch, tmp_path, name, result):
+    provider = make(name, kdir)
+    monkeypatch.setattr(provider, "poll", lambda _id: result)
+    monkeypatch.setattr(provider, "_download_file", lambda *args: pytest.fail("Скачивание не согласовано"))
+    with pytest.raises(ProviderError, match="один|неоднознач"):
+        provider.download("J", tmp_path / "out.mp4")
+
+
+def test_runware_does_not_count_another_tasks_receipt(kdir, monkeypatch):
+    p = make("runware", kdir)
+    monkeypatch.setattr(p, "_request", lambda *args, **kwargs: {"data": [
+        {"taskUUID": "other", "videoURL": "http://cdn/wrong.mp4", "cost": 1.0}]})
+    wire = p.poll("expected")
+    assert p._status(wire) == "unknown"
+    assert p._result_url(wire) == ""
+    assert not wire.get("data")
+    with pytest.raises(ProviderError, match="ID|номер"):
+        p.submit("seedance_2_0", {"prompt": "m", "start_frame": "http://x/a.png"})
+
+
+def test_openrouter_does_not_send_its_key_to_a_result_cdn(kdir, monkeypatch, tmp_path):
+    import urllib.request
+
+    p = make("openrouter", kdir)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-key")
+    requests = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b"video"
+
+    def fake_open(req, **kwargs):
+        requests.append(req)
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open)
+    p._download_file("https://cdn.example.test/video.mp4", str(tmp_path / "video.mp4"))
+    assert not requests[0].has_header("Authorization")
+
+
+@pytest.mark.parametrize("multipart", [False, True])
+def test_wavespeed_key_is_sent_only_on_the_original_request(kdir, monkeypatch, multipart):
+    import urllib.request
+
+    p = make("wavespeed", kdir)
+    monkeypatch.setenv("WAVESPEED_API_KEY", "fixture-key")
+    requests = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"data":{"id":"fixture"}}'
+
+    def fake_open(req, **kwargs):
+        requests.append(req)
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open)
+    if multipart:
+        p._post_multipart("https://api.wavespeed.ai/api/v1/fixture/job", {"prompt": "m"}, {})
+    else:
+        p._request("GET", "https://api.wavespeed.ai/api/v3/fixture/job")
+    first, = requests
+    assert first.get_header("Authorization") == "Bearer fixture-key"
+    assert "Authorization" not in first.headers
+    redirected = urllib.request.HTTPRedirectHandler().redirect_request(
+        first, None, 302, "redirect", {}, "https://cdn.example.test/job")
+    assert not redirected.has_header("Authorization")
+
+
+@pytest.mark.parametrize("url", ["file:///tmp/other.mp4", "out.mp4"])
+def test_adapter_rejects_non_http_result_location(kdir, monkeypatch, tmp_path, url):
+    p = make("wavespeed", kdir)
+    monkeypatch.setattr(p, "poll", lambda _id: {"data": {"status": "completed", "outputs": [url]}})
+    monkeypatch.setattr(p, "_download_file", lambda *args: pytest.fail("Результат не является HTTP-ответом"))
+    with pytest.raises(ProviderError, match="адрес"):
+        p.download("fixture", tmp_path / "video.mp4")
+
+
 # --- баланс: панель показывает деньги там, где провайдер их отдаёт ---
 
 def test_only_wavespeed_supports_balance(kdir):

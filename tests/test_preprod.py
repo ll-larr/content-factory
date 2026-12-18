@@ -277,7 +277,7 @@ def test_next_stage_walks_all_episodes_in_order(tmp_path):
     # ядро задачи. Закрываем разрыв: доводим ep01 до конца и проверяем, что
     # резолвер продолжает со script следующего эпизода, а не останавливается.
     write(p / "bible" / "characters" / "Мурзик.md", "character", CHAR_BODY, status="approved")
-    assert next_stage(p) == ("characters", "ep01"), "референс ещё не принят"
+    assert next_stage(p) == ("characters_generate", "ep01"), "нужна съёмка референса"
     _accept_ref(p, "Мурзик")
     assert next_stage(p) == ("storyboard", "ep01")
 
@@ -523,7 +523,8 @@ def test_next_stage_stays_on_characters_until_refs_accepted(tmp_path):
           status="approved", characters=["Мурзик"])
     write(p / "bible" / "characters" / "Мурзик.md", "character", CHAR_BODY,
           status="approved")
-    assert next_stage(p) == ("characters", "ep01")
+    assert next_stage(p) == ("characters_generate", "ep01")
+    assert stage_gate(p, "characters_generate", "ep01") == []
 
     m = Manifest(p / "manifest.json")
     m.add("bible/characters/Мурзик", kind="character_ref")
@@ -607,9 +608,8 @@ def test_next_stage_does_not_freeze_season_on_ref_awaiting_review(tmp_path):
         "ep01 ждёт человека — сценарий ep02 писать можно уже сейчас"
 
 
-def test_next_stage_returns_to_waiting_episode_when_nothing_else_left(tmp_path):
-    """Пропуск — не забывание: когда актуальной работы больше нет, резолвер обязан
-    вернуться к серии, которая ждёт ревью, а не сказать «всё закрыто»."""
+def test_waiting_ref_does_not_restart_the_text_stage(tmp_path):
+    """Референс на приёмке блокирует обе серии до общего одобрения."""
     p = make_project(tmp_path, episodes=2)
     _closed_story(p)
     for ep in ("ep01", "ep02"):
@@ -618,7 +618,11 @@ def test_next_stage_returns_to_waiting_episode_when_nothing_else_left(tmp_path):
     write(p / "bible" / "characters" / "Мурзик.md", "character", CHAR_BODY,
           status="approved")
     _generated_ref(p, "Мурзик")
-    assert next_stage(p) == ("characters", "ep01")
+    assert next_stage(p) is None
+    m = Manifest(p / "manifest.json")
+    m.set_status("bible/characters/Мурзик", "done")
+    m.save()
+    assert next_stage(p) == ("storyboard", "ep01")
 
 
 def test_next_stage_does_not_skip_episode_the_driver_can_still_act_on(tmp_path):
@@ -632,7 +636,7 @@ def test_next_stage_does_not_skip_episode_the_driver_can_still_act_on(tmp_path):
           characters=["Мурзик"])
     write(p / "bible" / "characters" / "Мурзик.md", "character", CHAR_BODY,
           status="approved")
-    assert next_stage(p) == ("characters", "ep01")
+    assert next_stage(p) == ("characters_generate", "ep01")
 
 
 # --- U-11: stage_problems делит stage_gate на блокеры и работу самого этапа ---
@@ -814,6 +818,46 @@ def test_next_stage_none_when_episode_is_rendered(tmp_path):
     assert next_stage(p) is None
 
 
+@pytest.mark.parametrize("filename,content", [
+    ("ep01.mp4", b""), ("ep02.mp4", b"video"), ("ep01-9x16.mp4", b"video")])
+def test_wrong_or_empty_final_does_not_finish_episode(tmp_path, filename, content):
+    p = _ready_project(tmp_path, SHOTS_1)
+    m = Manifest(p / "manifest.json")
+    _done(m, "ep01/storyboard/001", "frame")
+    _done(m, "ep01/segments/001", "segment")
+    m.save()
+    final = p / "episodes/ep01/final"
+    final.mkdir()
+    (final / filename).write_bytes(content)
+    assert next_stage(p) == ("render", "ep01")
+
+
+@pytest.mark.parametrize("waiting", ["audio", "foley", "lipsync"])
+def test_next_stage_waits_for_all_sound_and_lipsync_reviews(tmp_path, waiting):
+    audio = {"voice_lines": [{"id": "v1", "speaker": "a", "voice": "Kore",
+                              "text": "x", "segment": 1, "offset": 0,
+                              "lipsync": True}],
+             "foley": [{"id": "f1", "segment": 1, "prompt": "boots"}]}
+    p = _ready_project(tmp_path, SHOTS_1, audio)
+    m = Manifest(p / "manifest.json")
+    _done(m, "ep01/storyboard/001", "frame")
+    _done(m, "ep01/segments/001", "segment")
+    for stage, name, kind in (("audio", "v1", "voice"), ("foley", "f1", "foley"),
+                              ("lipsync", "001", "lipsync")):
+        key = f"ep01/{stage}/{name}"
+        if stage == waiting:
+            m.add(key, kind=kind)
+            m.set_status(key, "generating")
+            m.set_status(key, "generated")
+            m.save()
+            assert next_stage(p) is None
+            m.set_status(key, "done")
+        else:
+            _done(m, key, kind)
+    m.save()
+    assert next_stage(p) == ("render", "ep01")
+
+
 def test_next_stage_waits_for_human_on_generated_frames(tmp_path):
     # Кадры сгенерированы и ждут приёмки: машине делать нечего, но и отрезки
     # запускать нельзя — они строятся на ПРИНЯТЫХ кадрах.
@@ -899,9 +943,17 @@ def test_research_stays_optional_for_narrative_genres(tmp_path):
     assert stage != "research"
 
 
-def test_next_stage_skips_characters_for_educational(tmp_path):
+def test_legacy_approved_script_without_evidence_needs_new_check(tmp_path):
+    proj = _educational(tmp_path)
+    assert next_stage(proj) == ("factcheck", "ep01")
+    blockers, _ = stage_problems(proj, "segments", "ep01")
+    assert any("проверки фактов" in problem for problem in blockers)
+
+
+def test_next_stage_skips_characters_for_educational(tmp_path, monkeypatch):
     """У познавательного нет персонажей — стадии про них не существует."""
     proj = _educational(tmp_path)
+    monkeypatch.setattr("factory.preprod.fact_check_problem", lambda *_: None)
     stage, _ = next_stage(proj)
     assert stage == "storyboard", "characters не должен появляться у этого жанра"
 

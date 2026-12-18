@@ -217,7 +217,7 @@ def test_absolute_id_rejected(tmp_path):
 
 def test_backslash_id_rejected(tmp_path):
     data = json.loads(json.dumps(VALID))
-    data["music_cues"][0]["id"] = "..\..\pwned"
+    data["music_cues"][0]["id"] = r"..\..\pwned"
     with pytest.raises(AudioPlanError, match="id"):
         load_audio_plan(write_plan(tmp_path, data), SHOTS)
 

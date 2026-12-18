@@ -20,7 +20,9 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -31,6 +33,7 @@ from factory.manifest import Manifest, ManifestError
 from factory.models import ModelError, find_card, load_card
 from factory.providers import get_provider
 from factory.project import ProjectError, load_project
+from factory.safety import inside
 KNOWLEDGE_DIR = Path("knowledge")  # относительный путь — запуск из корня репо
 
 from factory.preprod import (FEEDBACK_STATES, artifact_state,
@@ -96,8 +99,13 @@ def cmd_check(project_dir: Path, stage: str, episode: str | None) -> int:
     return 0
 
 
-def cmd_approve(project_dir: Path, rel: str, *, auto: bool = False) -> int:
+def cmd_approve(project_dir: Path, rel: str, *, auto: bool = False, run_id: str | None = None) -> int:
+    if run_id is not None and not auto:
+        raise ValueError("автоматическое решение прогона требует --auto")
     path = project_dir / rel
+    if Path(rel).is_absolute() or not inside(project_dir, path):
+        print("Артефакт должен находиться внутри проекта")
+        return 1
     if not path.exists():
         print(f"нет файла {rel}")
         return 1
@@ -174,7 +182,22 @@ def cmd_approve(project_dir: Path, rel: str, *, auto: bool = False) -> int:
         return 1
     if deps:
         art.meta["depends_on"] = deps
-    save_artifact(art)
+    if run_id is None:
+        for field in ("approved_run_id", "approved_mode", "approval_reason"):
+            art.meta.pop(field, None)
+        save_artifact(art)
+    else:
+        from factory import production
+
+        episode = Path(rel).parts[1] if Path(rel).parts[0] == "episodes" else None
+        art.meta.update(approved_run_id=run_id, approved_mode="full",
+                        approval_reason="Текст прошёл проверки приёмки")
+        with TemporaryDirectory() as temp:
+            encoded = Path(temp) / "approval.md"
+            save_artifact(replace(art, path=encoded))
+            with Manifest(project_dir / "manifest.json").edit() as live:
+                production.stage_text_files(live, run_id, {path: encoded.read_bytes()}, episode=episode,
+                                            stage="approve", decision=True)
     print(f"одобрено: {rel}")
     return 0
 
@@ -289,6 +312,28 @@ def _card_price(card: dict) -> str:
 
 def cmd_models(project_dir: Path, set_expr: str | None) -> int:
     """Показать доступные модели с ценами или записать выбор в project.json."""
+    from factory.preprod import versioned_project
+    from factory.webapp import model_roles, set_project_models
+
+    if versioned_project(project_dir):
+        if set_expr:
+            role, eq, pair = set_expr.partition("=")
+            provider, sep, model = pair.partition("/")
+            if not eq or not sep or not role.strip() or not provider.strip():
+                raise ValueError("Укажите модель как роль=провайдер/модель")
+            set_project_models(project_dir, {role.strip(): {"provider": provider.strip(), "model": model.strip() or None}},
+                               KNOWLEDGE_DIR)
+            print(f"{role.strip()} = {provider.strip()}/{model.strip() or '—'}")
+        else:
+            for role in model_roles(project_dir, KNOWLEDGE_DIR):
+                current = role["current"]
+                print(f"\n{role['role']}: {current.get('provider') or '—'}/{current.get('model') or '—'}")
+                for row in role["candidates"]:
+                    reason = f" · {row['reason']}" if row.get("reason") else ""
+                    price = f" · ${row['price']:.4f} / {row['price_unit']}" if row.get("price") is not None else ""
+                    print(f"  {row.get('provider') or '—'}/{row['model']}{price}{reason}")
+        return 0
+
     project_file = project_dir / "project.json"
     data = json.loads(project_file.read_text(encoding="utf-8"))
 
@@ -371,11 +416,11 @@ def cmd_estimate(project_dir: Path, episode: str) -> int:
     Считает `factory.estimate`, здесь только печать: те же числа показывает
     панель, и две слегка разные сметы однажды разошлись бы в ответе.
     """
-    from factory.estimate import EstimateError, episode_estimate
+    from factory.webapp import WebappError, episode_estimate
 
     try:
         data = episode_estimate(project_dir, episode, KNOWLEDGE_DIR)
-    except EstimateError as e:
+    except WebappError as e:
         print(e)
         return 1
 
@@ -384,17 +429,88 @@ def cmd_estimate(project_dir: Path, episode: str) -> int:
 
     print(f"СМЕТА ОСТАТКА {episode} ({project_dir.name}):")
     for row in data["rows"]:
-        print(f"  {row['stage']:12s} {row['count']:3d} шт  ${row['cost']:.4f}")
+        amount = "без оплаты внешнему API" if row.get("execution") == "local" else f"${row['cost']:.4f}"
+        route = f" {row['provider']}/{row['model']}" if row.get("provider") and row.get("model") else ""
+        print(f"  {row['stage']:12s} {row['count']:3d} шт  {amount}{route}")
     if not data["rows"]:
-        print("  всё сделано — платить не за что")
-    print(f"  {'ИТОГО':12s}      ${data['total']:.4f}")
+        if data.get("production") or data["problems"]:
+            print("  нет готовых к расчёту операций")
+        else:
+            print("  всё сделано — платить не за что")
+    unknown = sum(row.get("unknown_price", 0) for row in data["rows"])
+    label = "ИЗВЕСТНАЯ СУММА" if unknown else "ИТОГО"
+    print(f"  {label:12s}      ${data['total']:.4f}")
+    if unknown:
+        print(f"  Неизвестная цена у {unknown} операций.")
+    if data.get("production"):
+        volume = data["local_volume"]
+        print(f"  Локально {volume['frames']} кадр(ов), {volume['seconds']:g} с видео, "
+              f"{volume['voice_lines']} реплик(а) без оплаты внешнему API.")
+        print("  Текстовые стадии и поиск в смету медиа не входят.")
 
     budget = data["budget"]
-    if budget is not None:
+    if data.get("production") and budget:
+        print(f"  Учтено ${budget['spent']:.4f}, резерв ${budget['reserved']:.4f}, "
+              f"оценённая сумма до сверки ${budget['estimated']:.4f}.")
+    if budget is not None and budget.get("limit") is not None:
         print(f"  потрачено ${budget['spent']:.4f} из ${budget['limit']:.4f}; "
               f"после этой сметы останется "
               f"${budget['left'] - data['total']:.4f}")
     return 0
+
+
+def cmd_run(project_dir: Path, args) -> int:
+    from factory import production
+    from factory.preprod import PAID_STAGES
+    from factory.run_pipeline import drive
+
+    episodes = args.episode or episode_ids(project_dir)
+    grants = [json.loads(value) for value in args.grant]
+    mode = args.mode or "checkpoints"
+    if args.run_id and (grants or args.limit_usd is not None or args.mode is not None or args.plan_sha
+                        or args.approval_sha or args.bypass_permission is not None):
+        raise ValueError("пределы действующего прогона хранятся на диске и не изменяются флагами")
+    if args.dry_run:
+        if args.run_id:
+            print(json.dumps(production.get_run(project_dir, args.run_id), ensure_ascii=False))
+        else:
+            project = load_project(project_dir / "project.json")
+            bypass = mode == "full" and project.bypass_permission and args.bypass_permission is not False
+            print(json.dumps({"project": project_dir.name, "mode": mode, "bypass_permission": bypass,
+                              "review_policy": "Первые образ и голос, планы и материалы принимает автопилот"
+                              if bypass else "Первый образ и голос утверждает автор" if mode == "full"
+                              else "Материалы принимает автор на каждом шаге",
+                              "stage": args.stage, "item_id": args.item, "grants": grants, "limit_usd": args.limit_usd,
+                              "episodes": [production.preview(project_dir, ep) for ep in episodes]},
+                             ensure_ascii=False))
+        return 0
+    stage = {"storyboard": "storyboard_generate", "characters": "characters_generate"}.get(args.stage, args.stage)
+    if stage and stage not in PAID_STAGES:
+        raise ValueError(f"Неизвестная производственная стадия {args.stage!r}")
+    run_id = args.run_id
+    if run_id is None:
+        if mode == "checkpoints" and len(episodes) != 1:
+            raise ValueError("Для отдельного шага укажите одну серию через --episode")
+        if (mode == "full" and args.bypass_permission is None
+                and load_project(project_dir / "project.json").bypass_permission):
+            raise ValueError("При активном тумблере выберите --bypass-permission для автоматической приёмки "
+                             "первых образов и голосов или --no-bypass-permission для приёмки автором")
+        if (grants or mode == "full") and (not args.plan_sha or not args.approval_sha):
+            raise ValueError("Перед полным или внешним запуском проверьте --dry-run и укажите "
+                             "актуальные --plan-sha и --approval-sha для каждой серии")
+        versions = dict(value.split("=", 1) for value in args.plan_sha) or None
+        inputs = dict(value.split("=", 1) for value in args.approval_sha) or None
+        run = production.start_run(project_dir, episodes, mode=mode, grants=grants, limit_usd=args.limit_usd,
+                                   expected_plans=versions, expected_inputs=inputs, stage=stage, item_id=args.item,
+                                   bypass_permission=args.bypass_permission is True)
+        run_id = run["run_id"]
+    stored = production.get_run(project_dir, run_id)
+    episode = args.episode[0] if args.episode and stored["mode"] == "checkpoints" else None
+    result = drive(project_dir, run_id, stage=stage, item_id=args.item, episode=episode)
+    print(f"Прогон {run_id} · {result['status']}")
+    if result.get("reason"):
+        print(result["reason"])
+    return 0 if result["status"] == "finished" else 3
 
 
 def main(argv=None) -> int:
@@ -409,6 +525,7 @@ def main(argv=None) -> int:
     approve = sub.add_parser("approve")
     approve.add_argument("--project", required=True)
     approve.add_argument("artifact")
+    approve.add_argument("--run-id", help="ID полного прогона при автоматическом решении")
     approve.add_argument(
         "--auto", action="store_true",
         help="одобрение принял драйвер, а не человек (autonomy: auto_approve/full)")
@@ -428,7 +545,20 @@ def main(argv=None) -> int:
     md = sub.add_parser("models")
     md.add_argument("--project", required=True)
     md.add_argument("--set", dest="set_expr",
-                    help="записать выбор: роль=модель (напр. image=seedream_v5_pro)")
+                    help="роль=провайдер/модель в версии 2, роль=модель в старом проекте")
+    run = sub.add_parser("run")
+    run.add_argument("--project", required=True)
+    run.add_argument("--run-id")
+    run.add_argument("--episode", action="append")
+    run.add_argument("--stage")
+    run.add_argument("--item")
+    run.add_argument("--mode", choices=("checkpoints", "full"))
+    run.add_argument("--bypass-permission", action=argparse.BooleanOptionalAction, default=None)
+    run.add_argument("--dry-run", action="store_true")
+    run.add_argument("--grant", action="append", default=[], help="JSON разрешения для внешней пары")
+    run.add_argument("--limit-usd")
+    run.add_argument("--plan-sha", action="append", default=[], metavar="EPISODE=SHA")
+    run.add_argument("--approval-sha", action="append", default=[], metavar="EPISODE=SHA")
 
     args = ap.parse_args(argv)
     # Ключи из .env рядом с корнем: на чужой машине это единственный способ
@@ -459,11 +589,15 @@ def main(argv=None) -> int:
             return cmd_estimate(project_dir, args.episode)
         if args.cmd == "models":
             return cmd_models(project_dir, args.set_expr)
+        if args.cmd == "run":
+            return cmd_run(project_dir, args)
         if args.cmd == "budget":
             return cmd_budget(project_dir, args.estimate)
-        return cmd_approve(project_dir, args.artifact, auto=args.auto)
-    except ProjectError as e:
-        print(f"{project_dir / 'project.json'}: {e}")
+        return cmd_approve(project_dir, args.artifact, auto=args.auto, run_id=args.run_id)
+    except (ProjectError, ManifestError, ValueError) as e:
+        from factory.production import _safe
+
+        print(f"{project_dir.name or 'Проект'} · project.json: {_safe(e)}")
         return 1
 
 

@@ -10,7 +10,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const money = (v) => "$" + Number(v).toFixed(2);
+const money = (v) => "$" + Number(v).toFixed(4).replace(/(\.\d\d)00$/, "$1");
 
 const state = {
   text: null,          // движки, модели и текстовые стадии проекта
@@ -24,10 +24,14 @@ const state = {
   poll: null,
 };
 
+const productionPanel = () => state.data?.schema_version === 2 &&
+  typeof FactoryProduction !== "undefined" ? FactoryProduction : null;
+
 // Платные стадии в порядке конвейера. Названия человеческие, id — те, что
 // понимает CLI. Какие из них показывать, решает жанр проекта: у познавательного
 // нет липсинка, а в режиме кадров нечего снимать отрезками.
 const ALL_STAGES = [
+  { id: "characters", label: "Референсы" },
   { id: "storyboard", label: "Кадры" },
   { id: "segments", label: "Отрезки" },
   { id: "audio", label: "Звук" },
@@ -40,6 +44,7 @@ function stagesForProject() {
   const d = state.data;
   if (!d) return ALL_STAGES;
   return ALL_STAGES.filter((s) => {
+    if (s.id === "characters") return d.genre.has_characters;
     if (s.id === "lipsync") return d.genre.lipsync;
     if (s.id === "segments") return d.visual_mode !== "stills";
     return true;
@@ -60,6 +65,7 @@ const post = (path, body) => api(path, {
 });
 
 function toast(message, isError = false) {
+  if (productionPanel()) $$(".toast").forEach((el) => el.remove());
   const el = document.createElement("div");
   el.className = "toast" + (isError ? " err" : "");
   el.textContent = message;
@@ -71,7 +77,9 @@ function toast(message, isError = false) {
 const veil = $("#veil");
 const veilBody = $("#veil-body");
 
-function openDialog(html, wide = false) {
+function openDialog(html, wide = false, production = false) {
+  veil.classList.toggle("prod-veil", production);
+  if (productionPanel() || production) $$(".toast").forEach((el) => el.remove());
   veilBody.innerHTML = `<div class="dlg${wide ? " wide" : ""}">
     <button class="closex" data-close aria-label="Закрыть">×</button>${html}</div>`;
   veil.hidden = false;
@@ -90,7 +98,7 @@ async function loadProjects() {
   $("#projects").innerHTML = projects.length
     ? projects.map((name) => `<button class="proj" data-project="${esc(name)}"
         aria-current="${name === state.project}">
-        <span class="pn"><i class="dot"></i>${esc(name)}</span></button>`).join("")
+        <span class="pn"><i class="dot"></i><span class="project-name" title="${esc(name)}">${esc(name)}</span></span></button>`).join("")
     : `<div class="muted hint-inline">Проектов ещё нет.</div>`;
   $("#projects").innerHTML +=
     `<button class="proj new" id="new-project">+ Новый проект</button>`;
@@ -107,7 +115,11 @@ async function loadProjects() {
 
 function renderLadder() {
   const d = state.data;
-  const next = d.next ? d.next.stage : null;
+  if (productionPanel()) {
+    $("#ladder").innerHTML = productionPanel().navigation();
+    return;
+  }
+  const next = d.next?.kind === "paid" ? d.next.run : null;
   const counts = {};
   const ep = currentEpisode();
   (ep ? ep.items : []).forEach((item) => {
@@ -119,7 +131,7 @@ function renderLadder() {
   });
 
   const rows = stagesForProject().map((s) => {
-    const c = counts[s.id === "storyboard" ? "storyboard" : s.id] || null;
+    const c = counts[s.id] || null;
     let cls = "";
     let amt = "—";
     if (c) {
@@ -184,6 +196,11 @@ function renderEpisodes() {
 }
 
 function renderPipe() {
+  if (productionPanel()) {
+    productionPanel().mount(state.project, state.episode, state.data);
+    return;
+  }
+  if (typeof FactoryProduction !== "undefined") FactoryProduction.unmount();
   const d = state.data;
   const ep = currentEpisode();
   const waiting = ep ? ep.items.filter((i) => i.status === "generated") : [];
@@ -220,7 +237,7 @@ function renderPipe() {
         видео ${esc(d.models.video?.model || d.models.video)}</p>
     </div>
     <div class="go">
-      ${d.next || (auto && (d.awaiting_text || []).length)
+      ${d.next || (auto && (d.awaiting_text?.length || d.episodes.some(e => e.awaiting)))
         ? `<button class="btn primary" id="run-pipeline"
              title="${esc(auto
                ? "идёт по шагам сам, пока не упрётся в человека или в потолок бюджета"
@@ -306,6 +323,8 @@ function renderPipe() {
     <div class="setting">
       <span class="eyebrow">Проект</span>
       <button class="btn sm danger ghost" id="delete-project">Удалить проект</button>
+      ${typeof FactoryProduction !== "undefined"
+        ? '<button class="btn sm ghost" data-prod="migrate">Перенести дубли в формат 2</button>' : ""}
       <span class="hint-inline muted">удаляет всё дерево вместе с оплаченными
         генерациями; спросит имя целиком</span>
     </div>
@@ -352,7 +371,7 @@ function renderPipe() {
     </tr>`).join("")}</tbody></table></div>`;
 
   const finals = ep && ep.final.length
-    ? `<h2 class="sec">Готовое</h2><div class="cards">${ep.final.map((f) =>
+    ? `<h2 class="sec">Файлы монтажа</h2><div class="cards">${ep.final.map((f) =>
         `<div class="card"><video src="/media/${encodeURIComponent(state.project)}/${f}"
           controls preload="metadata"></video>
           <div class="meta"><span class="id">${esc(f)}</span></div></div>`).join("")}</div>`
@@ -527,7 +546,10 @@ function renderTask() {
   const box = $("#task-box");
   if (!box) return;
   const t = state.task;
-  if (!t) { box.innerHTML = ""; return; }
+  if (!t || ["production", "audio_preview"].includes(t.kind)) {
+    box.innerHTML = "";
+    return;
+  }
 
   const running = t.status === "running";
   const label = { running: "идёт", done: "готово", failed: "не получилось",
@@ -550,9 +572,10 @@ function renderTask() {
 async function pollTask() {
   try {
     const { task } = await api("/api/task");
-    const wasRunning = state.task && state.task.status === "running";
+    const wasRunning = state.task?.status === "running" && state.task.id === task?.id;
     state.task = task;
     renderTask();
+    if (task && ["production", "audio_preview"].includes(task.kind)) return;
     if (task && task.status === "running") {
       state.poll = setTimeout(pollTask, 1000);
     } else if (wasRunning) {
@@ -583,11 +606,11 @@ async function pollTask() {
 
    Ответ ждём обещанием: диалог живёт до нажатия, а решение человека нужно
    раньше, чем уйдёт первый платный запрос. */
-function confirmAutonomous() {
+function confirmAutonomous(project) {
   return new Promise(async (resolve) => {
     let est;
     try {
-      est = await api(`/api/estimate?project=${encodeURIComponent(state.project)}`);
+      est = await api(`/api/estimate?project=${encodeURIComponent(project)}`);
     } catch (e) {
       toast("смету не посчитать: " + e.message, true);
       resolve(false);
@@ -613,15 +636,16 @@ function confirmAutonomous() {
           esc(est.forecast.assumptions.join("; "))}. Музыка, эффекты и фоли в
          него не входят — их в плане может не быть вовсе.</p>`
       : "";
+    const total = est.total + (est.forecast?.total ?? 0);
     const budget = est.budget
       ? `<p class="note">Потолок ${money(est.budget.limit)}, потрачено
          ${money(est.budget.spent)}; после этой сметы останется
-         ${money(est.budget.left - est.total)}. Стадия, вылезающая за потолок,
+         ${money(est.budget.left - total)}. Стадия, вылезающая за потолок,
          остановится сама.</p>`
       : `<p class="note">Потолок бюджета не задан — режим остановится только
          сам: когда работы кончатся, стадия откажет или понадобится человек.</p>`;
 
-    openDialog(`<h3>Запустить конвейер автономно?</h3>
+    openDialog(`<h3>Запустить проект «${esc(project)}» автономно?</h3>
       <p class="lead">Шаги пойдут подряд без подтверждений: панель будет
         одобрять чекпоинты сама (в файле останется <span class="mono">approved_by:
         auto</span>) и запускать платные стадии без сметы по каждой. Ниже —
@@ -633,7 +657,7 @@ function confirmAutonomous() {
         <tfoot><tr><td>Итого</td><td class="muted">тексты платятся токенами движка
           и в сумму не входят</td>
           <td class="mono right">${est.forecast ? "от ~" : ""}${
-            money(est.total + (est.forecast ? est.forecast.total : 0))}</td></tr></tfoot>
+            money(total)}</td></tr></tfoot>
       </table></div>${assumptions}${problems}${budget}
       <div class="actions">
         <button class="btn ghost" data-close id="auto-cancel">Отмена</button>
@@ -662,9 +686,11 @@ function confirmAutonomous() {
 /* Попросить сервер начать автономный прогон. Смета показана и подтверждена
    здесь же; дальше вопросов не будет — в этом и смысл режима. */
 async function startAutonomous() {
-  if (!(await confirmAutonomous())) return;
+  if (productionPanel()) { await productionPanel().launch({mode: "full"}); return; }
+  const project = state.project;
+  if (!(await confirmAutonomous(project))) return;
   try {
-    const result = await post("/api/autopilot", { project: state.project });
+    const result = await post("/api/autopilot", { project });
     (result.lines || []).forEach((line) => toast(line));
     if (result.started) {
       state.task = result.started;
@@ -679,16 +705,18 @@ async function startAutonomous() {
   } catch (e) { toast(e.message, true); }
 }
 
-async function runStage(stage) {
+async function runStage(stage, episode = state.episode) {
+  if (productionPanel()) { await productionPanel().launch({mode: "checkpoints", stage}, episode); return; }
+  const project = state.project;
   // Смета — до траты. Монтаж ничего не тратит, его спрашивать незачем.
   if (stage === "render") {
-    await startStage(stage);
+    await startStage(project, episode, stage);
     return;
   }
   let est;
   try {
-    est = await api(`/api/estimate?project=${encodeURIComponent(state.project)}` +
-                    `&episode=${encodeURIComponent(state.episode)}`);
+    est = await api(`/api/estimate?project=${encodeURIComponent(project)}` +
+                    `&episode=${encodeURIComponent(episode)}`);
   } catch (e) {
     toast("смету не посчитать: " + e.message, true);
     return;
@@ -705,7 +733,7 @@ async function runStage(stage) {
     ? `<p class="note err">${est.problems.map(esc).join("<br>")}</p>` : "";
 
   openDialog(`
-    <h3>Смета остатка · ${esc(state.episode)}</h3>
+    <h3>Смета остатка · ${esc(project)} · ${esc(episode)}</h3>
     <p class="lead">Считается по фактическим ценам карточек; уже снятое и принятое
       не считается. Запускается стадия <b>${esc(stage)}</b> — она возьмёт из этого
       остатка свою часть.</p>
@@ -722,14 +750,15 @@ async function runStage(stage) {
 
   $("#confirm-run").addEventListener("click", async () => {
     closeDialog();
-    await startStage(stage);
+    await startStage(project, episode, stage);
   });
 }
 
-async function startStage(stage) {
+async function startStage(project, episode, stage) {
+  if (productionPanel()) return;
   try {
     const { task } = await post("/api/run", {
-      project: state.project, episode: state.episode, stage,
+      project, episode, stage,
     });
     state.task = task;
     renderTask();
@@ -910,19 +939,29 @@ async function loadEnvironment() {
 }
 
 /* ── Загрузка состояния ────────────────────────────── */
+let projectRequest = 0;
+
 async function loadProject() {
   if (!state.project) return;
+  const project = state.project;
+  const request = ++projectRequest;
   try {
-    state.data = await api(`/api/project/${encodeURIComponent(state.project)}`);
+    const data = await api(`/api/project/${encodeURIComponent(project)}`);
+    if (state.project !== project || request !== projectRequest) return;
+    state.data = data;
     renderEpisodes();
     renderLadder();
     renderBudget();
     renderPipe();
+    if (state.tab === "models") await renderModels();
+    if (state.tab === "voices") await renderVoices();
+    if (state.tab === "mixer") await renderMixer();
     await loadText();
     $$(".proj").forEach((b) =>
       b.setAttribute("aria-current", String(b.dataset.project === state.project)));
   } catch (e) {
-    $("#tab-pipe").innerHTML = `<div class="empty err">${esc(e.message)}</div>`;
+    if (state.project === project && request === projectRequest)
+      $("#tab-pipe").innerHTML = `<div class="empty err">${esc(e.message)}</div>`;
   }
 }
 
@@ -977,6 +1016,7 @@ function textModelsBlock(text) {
 }
 
 async function renderModels() {
+  if (productionPanel()) { await productionPanel().models(); return; }
   if (!state.project) {
     $("#tab-models").innerHTML = `<div class="empty">Сначала выбери проект.</div>`;
     return;
@@ -1016,6 +1056,7 @@ async function renderModels() {
       <h2 class="sec">${esc(r.label)}<span>${esc(r.note)}</span></h2>
       <div class="mrole">
         <select data-role="${esc(r.role)}">
+          ${r.current.model ? "" : '<option value="" selected disabled>Выберите модель</option>'}
           ${r.candidates.map((c) => `<option value="${esc(key(c))}"
             ${c.selectable ? "" : "disabled"}
             ${c.model === r.current.model && c.provider === r.current.provider
@@ -1181,6 +1222,7 @@ let voiceLang = "ru";
 // оказался негодным. Поэтому вкладка — про прослушивание, а не про список имён:
 // дерево «модель → пол → голос», у каждого голоса маркеры и кнопка «играть».
 async function renderVoices() {
+  if (productionPanel()) { await productionPanel().voices(); return; }
   let data;
   try {
     data = await api(`/api/voices?language=${encodeURIComponent(voiceLang)}`);
@@ -1396,13 +1438,26 @@ document.addEventListener("click", async (e) => {
 
   const proj = e.target.closest("[data-project]");
   if (proj) {
+    if (state.project === proj.dataset.project && state.data) return;
     state.project = proj.dataset.project;
     state.episode = null;
+    state.data = null;
+    closeDialog();
+    if (typeof FactoryProduction !== "undefined") FactoryProduction.unmount();
+    for (const id of ["pipe", "models", "voices", "mixer"])
+      $(`#tab-${id}`).innerHTML = '<div class="empty">Загружаем проект…</div>';
     await loadProject();
     return;
   }
   const ep = e.target.closest("[data-episode]");
-  if (ep) { state.episode = ep.dataset.episode; renderEpisodes(); renderLadder(); renderPipe(); return; }
+  if (ep) {
+    if (state.episode !== ep.dataset.episode) closeDialog();
+    state.episode = ep.dataset.episode;
+    renderEpisodes();
+    renderLadder();
+    renderPipe();
+    return;
+  }
 
   const tab = e.target.closest(".tab");
   if (tab) {
@@ -1429,12 +1484,12 @@ document.addEventListener("click", async (e) => {
   if (play) { playVoice(play.dataset.play, play); return; }
   const genOne = e.target.closest("[data-voice-gen]");
   if (genOne) {
-    await generateVoices([genOne.dataset.voiceGen], genOne.dataset.voiceModel);
+    if (!productionPanel()) await generateVoices([genOne.dataset.voiceGen], genOne.dataset.voiceModel);
     return;
   }
   const genModel = e.target.closest("[data-voice-gen-model]");
-  if (genModel) { await generateVoices(null, genModel.dataset.voiceGenModel); return; }
-  if (e.target.closest("#voice-gen-all")) { await generateVoices(null); return; }
+  if (genModel) { if (!productionPanel()) await generateVoices(null, genModel.dataset.voiceGenModel); return; }
+  if (e.target.closest("#voice-gen-all")) { if (!productionPanel()) await generateVoices(null); return; }
 
   const engBtn = e.target.closest("[data-engine]");
   if (engBtn && !engBtn.disabled) {
@@ -1497,7 +1552,7 @@ document.addEventListener("click", async (e) => {
     if (auto) { await startAutonomous(); return; }
     const next = state.data?.next;
     if (!next) { toast("Делать нечего: всё закрыто или ждёт приёмки"); return; }
-    if (next.kind === "paid") await runStage(next.run || next.stage);
+    if (next.kind === "paid") await runStage(next.run || next.stage, next.episode);
     else if (next.kind === "text") {
       if (next.episode) state.episode = next.episode;
       await runTextStage(next.run || next.stage, "", next.episode);
@@ -1518,11 +1573,11 @@ document.addEventListener("click", async (e) => {
     return;
   }
 
-  if (e.target.closest("#accept-all")) { await acceptAll(); return; }
-  if (e.target.closest("#reject-all")) { await rejectAll(); return; }
+  if (e.target.closest("#accept-all")) { if (!productionPanel()) await acceptAll(); return; }
+  if (e.target.closest("#reject-all")) { if (!productionPanel()) await rejectAll(); return; }
 
   const review = e.target.closest("[data-review]");
-  if (review) { await doReview(review.dataset.review, review.dataset.item); return; }
+  if (review) { if (!productionPanel()) await doReview(review.dataset.review, review.dataset.item); return; }
 
   const approve = e.target.closest("[data-approve]");
   if (approve) {
@@ -1563,6 +1618,7 @@ async function deleteProject() {
     state.project = null;
     state.episode = null;
     state.data = null;
+    if (typeof FactoryProduction !== "undefined") FactoryProduction.unmount();
     await loadProjects();
     if (state.project) await loadProject();
     toast(`Проект ${name} удалён`);
@@ -1680,7 +1736,7 @@ document.addEventListener("change", async (e) => {
     await saveSettings({ episode_duration_sec: seconds });
   }
   if (e.target.id === "budget-limit") {
-    // Пустое поле — снять потолок; сервер откажет, если режим автономный.
+    // Пустое поле снимает потолок в обоих режимах.
     const raw = e.target.value.trim();
     await saveSettings({ budget_usd: raw === "" ? null : Number(raw) });
   }

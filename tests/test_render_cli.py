@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import render
+from factory import takes
 from factory.manifest import Manifest
 from test_montage import AUDIO, PROJECT, SHOTS, _accept  # noqa: F401
 
@@ -41,12 +42,16 @@ def proj(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def spy(monkeypatch):
+def spy(monkeypatch, make_tone):
     """Подменяет запуск Node: тест смотрит на команду, а не рендерит."""
     calls = []
 
     def fake(cmd, **kwargs):
         calls.append(cmd)
+        if "--codec=aac" in cmd:
+            make_tone(Path(cmd[3]), 0.3)
+        elif cmd[1] == "render":
+            Path(cmd[3]).write_bytes(b"rendered")
         return 0
 
     monkeypatch.setattr(render, "run_node", fake)
@@ -95,7 +100,47 @@ def test_render_invokes_composition_with_props_and_public_dir(proj, spy):
     assert "Episode16x9" in cmd
     assert "--props=" in cmd
     assert "--public-dir=" in cmd
-    assert str(proj / "episodes" / "ep01" / "final" / "ep01.mp4") in cmd
+    assert (proj / "episodes/ep01/final/ep01.mp4").read_bytes() == b"rendered"
+
+
+def test_render_detects_changes_to_inputs_without_invalidating_for_budget(proj, spy, monkeypatch):
+    from factory.preprod import _paid_stage
+    monkeypatch.setattr(render, "_master", lambda *_: 0)
+    ep = proj / "episodes/ep01"
+    manifest = Manifest(proj / "manifest.json")
+    for frame in SHOTS["frames"]:
+        _accept(manifest, f"ep01/storyboard/{frame['n']:03d}", "frame")
+    manifest.save()
+    brief = proj / "project.json"
+    data = json.loads(brief.read_text(encoding="utf-8"))
+    assert run(proj) == 0
+    data["budget_usd"] = 20
+    brief.write_text(json.dumps(data), encoding="utf-8")
+    assert _paid_stage(proj, "ep01") is None
+    data["mix"] = {"muted": ["music"]}
+    brief.write_text(json.dumps(data), encoding="utf-8")
+    assert _paid_stage(proj, "ep01") == "render"
+    assert run(proj) == 0
+    assert _paid_stage(proj, "ep01") is None
+    (ep / "script.md").write_text("---\nstatus: approved\n---\nновый текст", encoding="utf-8")
+    assert _paid_stage(proj, "ep01") == "render"
+    assert run(proj) == 0
+    (ep / "segments/001.mp4").write_bytes(b"replacement")
+    assert _paid_stage(proj, "ep01") == "render"
+
+
+def test_failed_rerender_keeps_previous_video(proj, monkeypatch):
+    final = proj / "episodes/ep01/final/ep01.mp4"
+    final.parent.mkdir()
+    final.write_bytes(b"previous")
+
+    def fail(cmd):
+        Path(cmd[3]).write_bytes(b"partial")
+        return 7
+
+    monkeypatch.setattr(render, "run_node", fail)
+    assert run(proj) == 1
+    assert final.read_bytes() == b"previous"
 
 
 def test_shorts_format_picks_other_composition_and_filename(proj, spy):
@@ -109,7 +154,23 @@ def test_audio_only_renders_mix_next_to_episode(proj, spy):
     assert run(proj, "--audio-only") == 0
     cmd = " ".join(spy[0])
     assert "--codec=aac" in cmd
-    assert str(proj / "episodes" / "ep01" / "audio" / "mix.m4a") in cmd
+    assert Path(spy[0][3]).name == "mix.aac"
+    published = proj / "episodes" / "ep01" / "audio" / "mix.m4a"
+    assert takes.inspect_media(published, "audio_preview")["audio_codec"] == "aac"
+
+
+@pytest.mark.parametrize("code", [0, 7])
+def test_audio_preview_failure_preserves_previous_mix(proj, monkeypatch, code):
+    mix = proj / "episodes" / "ep01" / "audio" / "mix.m4a"
+    mix.write_bytes(b"previous")
+
+    def fail(cmd):
+        Path(cmd[3]).write_bytes(b"partial")
+        return code
+
+    monkeypatch.setattr(render, "run_node", fail)
+    assert run(proj, "--audio-only") == 1
+    assert mix.read_bytes() == b"previous"
 
 
 def test_studio_starts_studio_and_renders_nothing(proj, spy):
@@ -173,13 +234,12 @@ def test_master_failure_keeps_rendered_file(monkeypatch, capsys, tmp_path):
     assert "ВНИМАНИЕ" in capsys.readouterr().out
 
 
-def test_render_calls_master_with_project_target(proj, monkeypatch):
+def test_render_calls_master_with_project_target(proj, monkeypatch, spy):
     # target_lufs берётся из project.json, а не из константы кода.
     pj = json.loads((proj / "project.json").read_text(encoding="utf-8"))
     pj["target_lufs"] = -16.0
     (proj / "project.json").write_text(json.dumps(pj, ensure_ascii=False),
                                        encoding="utf-8")
-    monkeypatch.setattr(render, "run_node", lambda cmd, **kw: 0)
     seen = {}
     monkeypatch.setattr(render, "_master",
                         lambda dest, target: seen.update(dest=dest, target=target) or 0)
@@ -188,26 +248,25 @@ def test_render_calls_master_with_project_target(proj, monkeypatch):
     assert str(seen["dest"]).endswith("ep01.mp4")
 
 
-def test_render_master_disabled_by_null(proj, monkeypatch):
+def test_render_master_disabled_by_null(proj, monkeypatch, spy):
     pj = json.loads((proj / "project.json").read_text(encoding="utf-8"))
     pj["target_lufs"] = None
     (proj / "project.json").write_text(json.dumps(pj, ensure_ascii=False),
                                        encoding="utf-8")
-    monkeypatch.setattr(render, "run_node", lambda cmd, **kw: 0)
     called = []
     monkeypatch.setattr(render, "_master", lambda *a: called.append(a) or 0)
     assert render.main(["--project", str(proj), "--episode", "ep01"]) == 0
     assert called == []
 
 
-def test_render_audio_only_is_not_mastered(proj, monkeypatch):
+def test_render_audio_only_is_not_mastered(proj, spy, monkeypatch):
     # Предпрослушка — рабочий инструмент, а не то, что уходит зрителю.
-    monkeypatch.setattr(render, "run_node", lambda cmd, **kw: 0)
     called = []
     monkeypatch.setattr(render, "_master", lambda *a: called.append(a) or 0)
     assert render.main(["--project", str(proj), "--episode", "ep01",
                         "--audio-only"]) == 0
     assert called == []
+    assert len(spy) == 1
 
 
 # --- формат берётся из проекта ---------------------------------------------

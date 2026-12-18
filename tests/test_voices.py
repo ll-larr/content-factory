@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import voices, webapp
+from factory import keys, voices, webapp
 
 REPO = Path(__file__).resolve().parents[1]
 KNOWLEDGE = REPO / "knowledge"
@@ -222,11 +222,18 @@ def test_generation_refuses_an_unknown_language():
 
 # --- балансы ---------------------------------------------------------------
 
-def test_search_provider_shows_a_reason_not_a_traceback(monkeypatch):
+def test_search_provider_shows_a_reason_not_a_traceback(monkeypatch, capsys):
     """Tavily не генерирует медиа: `get_provider` на нём падает, и показывать
     человеку «unknown provider» вместо причины прочерка — врать о причине."""
+    for spec in keys.PROVIDERS.values():
+        monkeypatch.delenv(spec["env"], raising=False)
+    test_key = "fixture-tavily-key-for-balance-test"
+    monkeypatch.setenv(keys.PROVIDERS["Tavily"]["env"], test_key)
     rows = {row["provider"]: row for row in webapp.balances(KNOWLEDGE)}
+    output = capsys.readouterr()
 
+    exposed = any(test_key in value for value in (repr(rows), output.out, output.err))
+    assert not exposed, "Ключ поискового провайдера попал в ответ или журнал"
     assert rows["Tavily"]["balance"] is None
     assert "unknown provider" not in rows["Tavily"]["reason"]
     assert "кредит" in rows["Tavily"]["reason"]

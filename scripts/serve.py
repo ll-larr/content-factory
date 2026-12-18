@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from factory import autopilot, environment, webapp                         # noqa: E402
 from factory.env import load_env                              # noqa: E402
+from factory.manifest import ManifestConflict, ManifestError  # noqa: E402
 from factory.tasks import TaskRunner                          # noqa: E402
 from factory.webapp import WebappError                        # noqa: E402
 
@@ -35,6 +36,8 @@ HOST = "127.0.0.1"
 PROJECTS_ROOT = Path("projects")
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
+POST_MAX_BYTES = 1024 * 1024
+IMPORT_MAX_BYTES = 64 * 1024 * 1024
 
 # Один реестр задач на сервер: задача принадлежит ему, а не вкладке браузера.
 RUNNER = TaskRunner()
@@ -67,7 +70,9 @@ class Handler(BaseHTTPRequestHandler):
                    "application/json; charset=utf-8")
 
     def _error(self, code: int, message: str) -> None:
-        self._json({"error": message}, code)
+        from factory.production import _redact
+
+        self._json({"error": _redact(message)}, code)
 
     # --- маршруты ---
     def do_GET(self) -> None:                       # noqa: N802 (имя из stdlib)
@@ -79,7 +84,7 @@ class Handler(BaseHTTPRequestHandler):
             # Статика панели: строго перечисленные файлы, а не любой путь под
             # WEB_DIR. Список короткий, и перечислить его дешевле, чем городить
             # ещё одну проверку выхода за каталог.
-            if path.lstrip("/") in ("app.css", "app.js", "favicon.svg"):
+            if path.lstrip("/") in ("app.css", "app.js", "favicon.svg", "production.js", "production.css"):
                 return self._file(WEB_DIR / path.lstrip("/"))
             # Браузер просит /favicon.ico сам, без ссылки в разметке, и 404 на
             # него сыпался в консоль при каждой загрузке панели.
@@ -93,6 +98,19 @@ class Handler(BaseHTTPRequestHandler):
                     webapp.project_overview(self._project_dir(name)))
             if path == "/api/task":
                 return self._json({"task": RUNNER.current()})
+            if path.startswith("/api/production/"):
+                query = {key: values[0] for key, values in parse_qs(url.query).items()}
+                action = path.removeprefix("/api/production/")
+                if action in ("plan", "catalog", "run"):
+                    project = self._project_dir(query.get("project", ""))
+                    if action == "plan":
+                        return self._json(webapp.production_plan_view(project, query.get("episode", "")))
+                    if action == "catalog":
+                        return self._json(webapp.production_catalog(project))
+                    from factory.production import get_run
+                    return self._json({"run": get_run(project, query["run_id"]) if query.get("run_id") else
+                                       webapp.latest_production_run(project)})
+                return self._production_extension(action, query)
             if path == "/api/keys":
                 return self._json({"keys": webapp.keys_state(ROOT)})
             if path == "/api/text":
@@ -148,19 +166,58 @@ class Handler(BaseHTTPRequestHandler):
                     webapp.media_path(self._project_dir(name), rel))
         except WebappError as e:
             return self._error(400, str(e))
+        except ManifestConflict as e:
+            return self._error(409, str(e))
+        except (ManifestError, ValueError) as e:
+            return self._error(400, str(e))
         except OSError as e:
             return self._error(404, str(e))
         self._error(404, f"нет маршрута {path}")
 
     def do_POST(self) -> None:                      # noqa: N802
         url = urlparse(self.path)
-        length = int(self.headers.get("Content-Length") or 0)
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            try:
+                source = urlparse(origin)
+            except ValueError:
+                return self._error(403, "Некорректный источник запроса")
+            if source.scheme not in {"http", "https"} or source.netloc.casefold() != self.headers.get("Host", "").casefold():
+                return self._error(403, "Запрос должен исходить из открытой локальной панели")
+        if self.headers.get_content_type() != "application/json":
+            return self._error(415, "Для этого действия нужен Content-Type: application/json")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._error(400, "Некорректная длина запроса")
+        if length < 0:
+            return self._error(400, "Некорректная длина запроса")
+        limit = IMPORT_MAX_BYTES if url.path == "/api/production/import" else POST_MAX_BYTES
+        if length > limit:
+            return self._error(413, "Тело запроса превышает допустимый размер")
         raw = self.rfile.read(length) if length else b"{}"
+        if length and len(raw) != length:
+            return self._error(400, "Тело запроса неполное")
         try:
             payload = json.loads(raw.decode("utf-8") or "{}")
         except (ValueError, UnicodeDecodeError):
             return self._error(400, "тело запроса не разбирается как JSON")
+        if not isinstance(payload, dict):
+            return self._error(400, "тело запроса должно быть объектом JSON")
         try:
+            if url.path.startswith("/api/production/"):
+                action = unquote(url.path.removeprefix("/api/production/"))
+                if action == "run":
+                    project = self._project_dir(payload.get("project", ""))
+                    return self._json(webapp.start_production(RUNNER, project, payload))
+                if action == "cancel":
+                    project = self._project_dir(payload.get("project", ""))
+                    return self._json(webapp.cancel_production(RUNNER, project, payload.get("run_id", "")))
+                if action == "audio-preview":
+                    project = self._project_dir(payload.get("project", ""))
+                    return self._json(webapp.start_audio_preview(
+                        RUNNER, project, payload.get("episode", ""), payload.get("format")))
+                return self._production_extension(action, payload, post=True)
             if url.path == "/api/review":
                 item = webapp.review_action(
                     self._project_dir(payload.get("project", "")),
@@ -197,14 +254,24 @@ class Handler(BaseHTTPRequestHandler):
                 # Начать автономный прогон: дальше сервер ведёт его сам, и
                 # закрытая вкладка этому не мешает.
                 try:
+                    name = payload.get("project", "")
+                    project = self._project_dir(name)
+                    if webapp.versioned_project(project):
+                        confirmation = payload.get("confirmation")
+                        if not isinstance(confirmation, dict) or confirmation.get("mode") != "full":
+                            raise WebappError("Обновите смету и подтвердите полный прогон")
+                        return self._json(webapp.start_production(RUNNER, project, confirmation))
                     return self._json(autopilot.kick(
-                        RUNNER, PROJECTS_ROOT, payload.get("project", ""),
-                        repo_root=ROOT))
+                        RUNNER, PROJECTS_ROOT, name, repo_root=ROOT))
                 except WebappError as e:
                     if RUNNER.is_running():
                         return self._error(409, str(e))
                     raise
             if url.path == "/api/cancel":
+                current = RUNNER.current()
+                if current and current.get("status") == "running" and current.get("run_id"):
+                    return self._json(webapp.cancel_production(
+                        RUNNER, self._project_dir(current["project"]), current["run_id"]))
                 return self._json({"cancelled": RUNNER.cancel(),
                                    "task": RUNNER.current()})
             if url.path == "/api/text":
@@ -270,7 +337,27 @@ class Handler(BaseHTTPRequestHandler):
                     ROOT, payload.get("provider", ""), payload.get("value", ""))})
         except WebappError as e:
             return self._error(400, str(e))
+        except ManifestConflict as e:
+            return self._error(409, str(e))
+        except (ManifestError, ValueError) as e:
+            return self._error(400, str(e))
         self._error(404, f"нет маршрута {url.path}")
+
+    def _production_extension(self, action: str, values: dict, *, post: bool = False) -> None:
+        from factory.safety import is_safe_name
+
+        if not is_safe_name(action):
+            return self._error(404, "Нет такого действия производства")
+        try:
+            from factory import production_web
+        except ImportError:
+            return self._error(404, "Нет такого действия производства")
+        handler = production_web.post if post else production_web.get
+        try:
+            return self._json(handler(PROJECTS_ROOT, action, values))
+        except (ManifestError, ValueError, OSError) as exc:
+            from factory.production import _safe
+            return self._error(409 if isinstance(exc, ManifestConflict) else 400, _safe(exc))
 
     # --- вспомогательное ---
     def _project_dir(self, name: str) -> Path:
@@ -280,11 +367,11 @@ class Handler(BaseHTTPRequestHandler):
         `/api/project/../../` читал бы что угодно (тот же класс ошибки, что
         закрыт в audio.json и shots.json ревью безопасности 2026-09-05).
         """
-        from factory.safety import is_safe_name
-        if not is_safe_name(name):
+        from factory.safety import inside, is_safe_name
+        if not isinstance(name, str) or not is_safe_name(name):
             raise WebappError(f"негодное имя проекта: {name!r}")
         directory = PROJECTS_ROOT / name
-        if not (directory / "project.json").exists():
+        if not inside(PROJECTS_ROOT, directory / "project.json") or not (directory / "project.json").is_file():
             raise WebappError(f"нет проекта {name!r}")
         return directory
 

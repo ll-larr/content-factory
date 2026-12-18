@@ -20,11 +20,14 @@ shots.json непригоден или промпт кадра не прошёл
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from factory import production, takes
 from factory.artifact import ArtifactError, canonical_block, load_artifact
 from factory.audio_plan import (AudioPlanError, audio_unit_path, is_empty,
                                 lipsync_path, load_audio_plan)
@@ -32,28 +35,20 @@ from factory.env import load_env
 from factory.ffmpeg_tools import (FfmpegError, apply_voice_process,
                                   ensure_png)
 from factory.manifest import Manifest, ManifestError
-from factory.models import (duration_problem, find_card, validate_audio_model,
+from factory.models import (ModelError, duration_problem, find_card, validate_audio_model,
                             validate_image_model,
                             validate_video_model)
-from factory.preprod import episode_cast, stage_gate
+from factory.preprod import episode_cast, fact_check_problem, stage_gate
 from factory.project import ProjectError, load_project
 from factory.prompts import (PLACEHOLDER_ANY, PromptError, expand_prompt,
                              prompt_problems)
 from factory.providers import get_provider
-from factory.providers.base import ProviderError
+from factory.providers.base import ProviderError, ProviderJobFailed
 from factory.shots import ShotsError, frame_path, load_shots, segment_path
 
 KNOWLEDGE_DIR = Path("knowledge")  # относительный путь — запуск из корня репо
 
-# Стадии звука и роли моделей, которые каждая из них использует. Стадия audio
-# делает три вида единиц сразу, потому что все три зависят только от плана и ни
-# от чего больше; foley и lipsync вынесены отдельно — им нужны готовые отрезки,
-# а lipsync ещё и готовый голос.
-AUDIO_STAGES = {
-    "audio": ("tts", "music", "sfx"),
-    "foley": ("foley",),
-    "lipsync": ("lipsync",),
-}
+AUDIO_STAGES = ("audio", "foley", "lipsync")
 _ROLE_BY_LIST = {"voice_lines": "tts", "music_cues": "music", "sfx": "sfx"}
 
 
@@ -194,7 +189,7 @@ def build_jobs(stage: str, shots: dict | None, project, episode_dir: Path,
             raise PromptError(
                 f"style-guide.md: в canonical:style остались плейсхолдеры "
                 f"{stray_style!r} — они уехали бы провайдеру буквально")
-        for name in episode_cast(project_dir, episode_dir.name):
+        for name in dict.fromkeys(episode_cast(project_dir, episode_dir.name)):
             card = project_dir / "bible" / "characters" / f"{name}.md"
             appearance = canonical_block(card, "appearance")
             # В отличие от кадров раскадровки, appearance здесь не проходит
@@ -271,6 +266,102 @@ def build_jobs(stage: str, shots: dict | None, project, episode_dir: Path,
     return jobs
 
 
+def _cloud_grants(values: list[str]) -> list[dict]:
+    grants = []
+    for value in values:
+        provider, slash, pair = value.partition("/")
+        model, colon, role = pair.rpartition(":")
+        if not (provider and slash and model and colon and role in production.ROLES):
+            raise production.ProductionError("--allow-external ожидает ПРОВАЙДЕР/МОДЕЛЬ:РОЛЬ")
+        grants.append({"provider": provider, "model": model, "roles": [role]})
+    return grants
+
+
+def _versioned_main(project_dir: Path, args) -> int:
+    owned_run = None
+    outcome = "stopped"
+    reason = None
+    try:
+        if args.run_id and (args.allow_external or args.limit_usd is not None):
+            raise production.ProductionError("пределы существующего прогона изменить нельзя")
+        grants = _cloud_grants(args.allow_external)
+        preview = production.preview(project_dir, args.episode)
+        roles = production.STAGE_ROLES[args.stage]
+        items = [item for item in preview["items"] if item["role"] in roles and item["required"]
+                 and (not args.item_id or item["item_id"] == args.item_id)]
+        if args.item_id and not items:
+            raise production.ProductionError(f"{args.item_id}: единица отсутствует на этой стадии")
+        if args.dry_run:
+            ready_items = [item for item in items if item["status"] == "ready"]
+            print(json.dumps({**preview, "project": project_dir.name, "mode": "checkpoints", "items": items,
+                              "stage": args.stage, "limit_usd": args.limit_usd, "grants": grants,
+                              "total_usd": sum(item["estimate_usd"] or 0 for item in ready_items),
+                              "local_count": sum(item["execution"] == "local" for item in ready_items),
+                              "unknown_price_count": sum(item["execution"] == "external" and item["estimate_usd"] is None
+                                                         for item in ready_items)}, ensure_ascii=False, indent=2))
+            return 0
+        ready = [item["item_id"] for item in items if item["status"] == "ready"]
+        waiting = [item for item in items if item["status"] in
+                   {"blocked", "waiting", "queued", "running", "unknown", "cancel_requested"}]
+        if not ready:
+            for item in waiting:
+                print(f"{item['item_id']} — {item['status']}: " + "; ".join(item["problems"]))
+            for problem in preview["problems"]:
+                print(problem)
+            if not (waiting or preview["problems"]):
+                print("Нет единиц к отправке. Готовые кандидаты доступны в приёмке.")
+            return 3 if waiting or preview["problems"] else 0
+        for item in items:
+            if item["item_id"] not in ready:
+                continue
+            cost = item["estimate_usd"]
+            label = ("без оплаты внешнему API" if item["execution"] == "local" else
+                     "цена неизвестна" if cost is None else f"~{cost:.4f} USD")
+            print(f"{item['item_id']} — {item['provider']}/{item['model']}, {label}")
+            if item["execution"] == "external":
+                for entry in item["inputs"]:
+                    display = entry.get("text") if entry["kind"] == "text" else entry.get("file")
+                    print(f"  {entry['field']}: {display}")
+        run_id = args.run_id
+        if run_id is None:
+            if not args.yes and input("Запустить? [y/N] ").strip().lower() != "y":
+                print("Отменено.")
+                return 1
+            run = production.start_run(
+                project_dir, [args.episode], grants=grants, limit_usd=args.limit_usd,
+                expected_plans={args.episode: preview["plan_sha"]},
+                expected_inputs={args.episode: preview["approval_sha"]}, item_id=args.item_id,
+                stage={"storyboard": "storyboard_generate", "characters": "characters_generate"}.get(args.stage, args.stage))
+            run_id = owned_run = run["run_id"]
+        results = production.execute_batch(project_dir, args.episode, ready, run_id)
+        for result in results:
+            line = f"{result['item_id']} — {result['status']}"
+            if result.get("problem"):
+                line += f" ({result['problem']})"
+            print(line)
+        reason = ". ".join(f"{row['item_id']}: {row.get('problem') or row['status']}"
+                           for row in results if row["status"] != "published")
+        if any(result["status"] in {"failed", "unknown", "copy_failed", "cancelled", "cancel_requested"}
+               for result in results):
+            return 1
+        if any(result["status"] == "blocked" for result in results):
+            return 3
+        if all(result["status"] == "published" for result in results):
+            outcome = "finished"
+            return 0
+        return 3
+    except (ManifestError, ProviderError, ModelError, OSError, ValueError) as exc:
+        reason = production._safe(exc)
+        return _validation_gate([reason])
+    except KeyboardInterrupt:
+        if run_id := (owned_run or args.run_id):
+            production.cancel_run(project_dir, run_id)
+        return 1
+    finally:
+        if owned_run:
+            production.finish_run(project_dir, owned_run, status=outcome, reason=reason)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--project", required=True)
@@ -280,6 +371,12 @@ def main(argv=None) -> int:
                              "audio", "foley", "lipsync"])
     ap.add_argument("--yes", action="store_true",
                     help="не спрашивать подтверждение сметы")
+    ap.add_argument("--run-id", help="ID согласованного прогона v0.2")
+    ap.add_argument("--allow-external", action="append", default=[], metavar="ПРОВАЙДЕР/МОДЕЛЬ:РОЛЬ",
+                    help="явно разрешить внешнюю пару на роль в этом прогоне")
+    ap.add_argument("--limit-usd", help="предел внешних трат на прогон в USD")
+    ap.add_argument("--item-id", help="обработать одну единицу стадии v0.2")
+    ap.add_argument("--dry-run", action="store_true", help="вывести смету v0.2")
     args = ap.parse_args(argv)
     # Ключи из .env рядом с корнем: на чужой машине это единственный способ
     # задать их, не воюя с системными переменными окружения.
@@ -296,6 +393,10 @@ def main(argv=None) -> int:
         return _validation_gate([f"project.json: {e}"])
     episode_dir = project_dir / "episodes" / args.episode
     manifest = Manifest(project_dir / "manifest.json")
+    if takes.is_versioned(manifest):
+        return _versioned_main(project_dir, args)
+    if args.run_id or args.allow_external or args.limit_usd is not None or args.item_id or args.dry_run:
+        return _validation_gate(["параметры прогона требуют проекта версии 0.2"])
 
     aspect = project.aspect
 
@@ -309,11 +410,14 @@ def main(argv=None) -> int:
     # принятость референсов.
     if args.stage in ("characters", "storyboard"):
         problems = stage_gate(project_dir, args.stage, args.episode)
-        if problems:
-            print(f"ГЕЙТ ЗАКРЫТ — стадия {args.stage} недоступна:")
-            for p in problems:
-                print(f"  - {p}")
-            return 3
+    else:
+        problem = fact_check_problem(project_dir, args.episode)
+        problems = [problem] if problem else []
+    if problems:
+        print(f"ГЕЙТ ЗАКРЫТ — стадия {args.stage} недоступна:")
+        for p in problems:
+            print(f"  - {p}")
+        return 3
 
     # shots.json грузим только там, где он нужен: этап characters (спека §8)
     # предшествует этапу storyboard, который его производит, — на момент запуска
@@ -353,18 +457,26 @@ def main(argv=None) -> int:
         # Роли этой стадии должны жить у ОДНОГО провайдера: цикл генерации ниже
         # работает с одним клиентом, и молча взять первого попавшегося значило бы
         # слать запросы одной модели по адресу другой.
-        roles = AUDIO_STAGES[args.stage]
+        if args.stage == "audio":
+            roles = [role for key, role in _ROLE_BY_LIST.items() if plan[key]]
+        elif args.stage == "foley":
+            roles = ["foley"] if plan["foley"] else []
+        else:
+            roles = ["lipsync"] if any(v["lipsync"] for v in plan["voice_lines"]) else []
+        if not roles:
+            print(f"Для стадии {args.stage} нет заданий в плане звука.")
+            return 0
         problems = []
         providers_used = set()
         for role in roles:
             try:
-                model, provider_name, tier = project._audio_entry(role)
-            except ProjectError as e:
+                model, provider_name, _ = project._audio_entry(role)
+                card = find_card(KNOWLEDGE_DIR, model)
+            except (ProjectError, ModelError) as e:
                 problems.append(str(e))
                 continue
             providers_used.add(provider_name)
-            problems += validate_audio_model(
-                find_card(KNOWLEDGE_DIR, model), provider_name, audio_kind=role)
+            problems += validate_audio_model(card, provider_name, audio_kind=role)
         if problems:
             return _validation_gate(problems)
         if len(providers_used) > 1:
@@ -407,9 +519,25 @@ def main(argv=None) -> int:
                 for uid in missing:
                     print(f"  - {uid}: нет файла голоса (сначала стадия audio)")
                 return 3
+            for entry in plan["voice_lines"]:
+                if not entry.get("lipsync"):
+                    continue
+                key = f"{args.episode}/audio/{entry['id']}"
+                try:
+                    reviewed = manifest.get(key)["status"] in accepted
+                except ManifestError:
+                    reviewed = False
+                if not reviewed:
+                    print(f"РЕПЛИКА НЕ ПРИНЯТА РЕВЬЮ — lipsync заблокирован: {key}")
+                    return 3
 
         provider = get_provider(provider_name, KNOWLEDGE_DIR)
         jobs = build_audio_jobs(args.stage, plan, shots, project, episode_dir)
+        problems = list(dict.fromkeys(
+            problem for job in jobs
+            for problem in provider.preflight_problems(job["model"], job["params"])))
+        if problems:
+            return _validation_gate(problems)
         for j in jobs:
             j["dest"].parent.mkdir(parents=True, exist_ok=True)
         return _run_jobs(jobs, manifest, provider, provider_name, project, args)
@@ -538,6 +666,21 @@ def main(argv=None) -> int:
     return _run_jobs(jobs, manifest, provider, provider_name, project, args)
 
 
+def _request_sha(job: dict, provider_name: str) -> str:
+    """Не присваиваем старый результат другому заказу с тем же item_id."""
+    params = job["params"]
+    paths = list(params.get("refs", []))
+    paths.extend(params[k] for k in ("video", "audio", "start_frame", "end_frame")
+                 if params.get(k))
+    files = {}
+    for path in paths:
+        if Path(path).is_file():
+            stat = Path(path).stat()
+            files[str(path)] = (stat.st_size, stat.st_mtime_ns)
+    request = [provider_name, job["model"], params, files]
+    return hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+
+
 def _run_jobs(jobs: list[dict], manifest, provider, provider_name: str,
               project, args) -> int:
     """Общий цикл выполнения заданий: манифест, цикл ревью, смета, генерация.
@@ -650,12 +793,21 @@ def _run_jobs(jobs: list[dict], manifest, provider, provider_name: str,
     ok = fail = 0
     for j in todo:
         item = manifest.get(j["item_id"])
-        manifest.set_status(j["item_id"], "generating")
-        item["attempts"] += 1
+        signature = _request_sha(j, provider_name)
+        job_id = item.get("job_id") if item.get("request_sha") == signature else None
+        manifest.set_status(j["item_id"], "generating", job_id=job_id,
+                            request_sha=signature)
+        if not job_id:
+            item["attempts"] += 1
         manifest.save()
-        job_id = None
         try:
-            job_id = provider.submit(j["model"], j["params"])
+            if not job_id:
+                job_id = provider.submit(j["model"], j["params"])
+                # Сохраняем номер до первого ожидания и скачивания.
+                item["job_id"] = job_id
+                manifest.save()
+            else:
+                print(f"  {j['item_id']}: продолжаем ранее отправленный заказ")
             provider.wait(job_id)
             provider.download(job_id, j["dest"])
             if j.get("process"):
@@ -687,7 +839,7 @@ def _run_jobs(jobs: list[dict], manifest, provider, provider_name: str,
                      if j["kind"] == "character_ref" else {})
             manifest.set_status(
                 j["item_id"], "generated", file=str(j["dest"]), job_id=job_id,
-                prompt_sent=j["params"].get("prompt"),
+                prompt_sent=j["params"].get("prompt"), request_sha=None,
                 credits_spent=item["credits_spent"] + estimates[j["item_id"]],
                 **extra)
             ok += 1
@@ -695,8 +847,9 @@ def _run_jobs(jobs: list[dict], manifest, provider, provider_name: str,
             # технический сбой (провайдер или конвертация ensure_png) -> вернуть
             # в очередь (спека §13); если job_id известен — сохраняем для
             # соотнесения с логами провайдера
-            extra = {"job_id": job_id} if job_id is not None else {}
-            manifest.set_status(j["item_id"], "pending", **extra)
+            retry = job_id and not isinstance(e, ProviderJobFailed)
+            manifest.set_status(j["item_id"], "pending", job_id=job_id,
+                                request_sha=signature if retry else None)
             print(f"  ! {j['item_id']}: {e}")
             fail += 1
         manifest.save()

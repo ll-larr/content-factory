@@ -12,10 +12,12 @@ poll/result — общий: GET api/v3/predictions/<id>/result → data.status +
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 
 from factory.providers.base import BaseHTTPProvider, ProviderError
 
@@ -43,6 +45,9 @@ class WaveSpeedProvider(BaseHTTPProvider):
         card = self._card(model)
         pv = self._pv(card)
         path = self._concrete_id(card, params.get("tier"))
+        problems = self._contract_problems(card, pv, path, params)
+        if problems:
+            raise WaveSpeedError("; ".join(problems))
         media = pv.get("media") or {}
         start_field = media.get("start", "image")
         end_field = media.get("end", "end_image")
@@ -54,10 +59,7 @@ class WaveSpeedProvider(BaseHTTPProvider):
             # знать их должен один источник — карточка, а не ветвление по id.
             body = self._audio_payload(card, pv, params)
             resp = self._request("POST", f"{_API}/{path}", json_body=body)
-            job_id = (resp.get("data") or {}).get("id")
-            if not job_id:
-                raise WaveSpeedError(f"submit без data.id: {resp!r}")
-            return str(job_id)
+            return self._accepted_id(resp)
 
         if pv.get("api") == "v1_multipart":
             return self._submit_multipart(path, params, start_field, end_field)
@@ -65,13 +67,25 @@ class WaveSpeedProvider(BaseHTTPProvider):
         body = self._payload(card, params, start_field, end_field)
         self._apply_resolution_style(pv, body)
         resp = self._request("POST", f"{_API}/{path}", json_body=body)
-        job_id = (resp.get("data") or {}).get("id")
-        if not job_id:
-            raise WaveSpeedError(f"submit без data.id: {resp!r}")
-        return str(job_id)
+        return self._accepted_id(resp)
 
     def poll(self, job_id: str) -> dict:
-        return self._request("GET", f"{_API}/predictions/{job_id}/result")
+        result = self._request("GET", f"{_API}/predictions/{quote(job_id, safe='')}/result")
+        data = self._data(result)
+        if data.get("id") not in (None, job_id):
+            return {"data": {"status": "unknown"}}
+        return result if data else {"data": {"status": "unknown"}}
+
+    @staticmethod
+    def _data(result) -> dict:
+        data = result.get("data") if isinstance(result, dict) else None
+        return data if isinstance(data, dict) else {}
+
+    def _accepted_id(self, response) -> str:
+        job_id = self._data(response).get("id")
+        if not isinstance(job_id, str) or not job_id or job_id != job_id.strip():
+            raise WaveSpeedError("WaveSpeed не подтвердил ID задания")
+        return job_id
 
     # Стили разрешения (живые схемы /api/v3/models, 2026-07-08):
     # size-модели (flux/seedream/z_image) знают только size "W*H" — aspect_ratio и
@@ -149,24 +163,39 @@ class WaveSpeedProvider(BaseHTTPProvider):
             # и он уже сказан выше. Дублировать его своими словами значит
             # объяснять одну беду дважды.
             return []
-        style = pv.get("resolution_style")
-        resolution = params.get("resolution")
-        if not resolution or style in (None, "omit"):
+        try:
+            path = self._concrete_id(card, params.get("tier"))
+            return self._contract_problems(card, pv, path, params)
+        except ProviderError as exc:
+            return [str(exc)]
+
+    def _contract_problems(self, card: dict, pv: dict, path: str, params: dict) -> list[str]:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+", path) or any(
+                piece in {".", ".."} for piece in path.split("/")):
+            return ["WaveSpeed: в карточке требуется точный путь модели"]
+        api = pv.get("api", "v3_json")
+        if api not in {"v3_json", "v1_multipart"}:
+            return ["WaveSpeed: в карточке не подтверждён вариант API"]
+        if card.get("type") == "audio":
+            fields = pv.get("fields")
+            if not isinstance(fields, dict) or not fields or any(
+                    not isinstance(name, str) or not name.strip() for name in fields.values()) or (
+                    len(fields.values()) != len(set(fields.values()))):
+                return ["WaveSpeed: требуется неповторяющаяся карта полей providers.wavespeed.fields"]
+            return [f"WaveSpeed: поле {key} отсутствует в контракте выбранной модели"
+                    for key in ("video", "audio", "reference_audio", "refs", "start_frame", "end_frame",
+                                "input", "instructions", "negative_prompt", "voice", "ambience")
+                    if params.get(key) is not None and key not in fields]
+        if params.get("audio") or params.get("video") or card.get("type") == "video" and params.get("refs"):
+            return ["WaveSpeed: этот режим не передаёт дополнительные медиа выбранной роли"]
+        if api == "v1_multipart":
             return []
-        if style == "size":
-            aspect = params.get("aspect_ratio") or "16:9"
-            if (resolution, aspect) not in self._SIZE_TABLE:
-                return [f"WaveSpeed: нет размера для ({resolution!r}, {aspect!r}); "
-                        f"замаплены {sorted(self._SIZE_TABLE)}"]
-        elif style == "k":
-            if resolution not in self._K_NATIVE and resolution not in self._K_TABLE:
-                return [f"WaveSpeed: неизвестное разрешение {resolution!r}; "
-                        f"жду {sorted(self._K_NATIVE | set(self._K_TABLE))}"]
-        elif style == "map":
-            table = pv.get("resolution_map") or {}
-            if resolution not in table:
-                return [f"WaveSpeed: в карточке {card['id']} нет соответствия "
-                        f"для разрешения {resolution!r}; объявлены {sorted(table)}"]
+        if params.get("resolution") or pv.get("resolution_style") not in {None, "size", "omit", "map", "k"}:
+            try:
+                body = {key: params[key] for key in ("resolution", "aspect_ratio") if key in params}
+                self._apply_resolution_style(pv, body)
+            except (ProviderError, TypeError) as exc:
+                return [str(exc)]
         return []
 
     # ---- аудио (v3 JSON, поля из карточки) ----
@@ -227,10 +256,7 @@ class WaveSpeedProvider(BaseHTTPProvider):
         if params.get("end_frame"):
             files[end_field] = self._file_part(params["end_frame"])
         resp = self._post_multipart(f"{_API_V1}/{path}", fields, files)
-        job_id = (resp.get("data") or {}).get("id")
-        if not job_id:
-            raise WaveSpeedError(f"multipart submit без data.id: {resp!r}")
-        return str(job_id)
+        return self._accepted_id(resp)
 
     @staticmethod
     def _file_part(value: str) -> tuple[str, bytes]:
@@ -258,9 +284,9 @@ class WaveSpeedProvider(BaseHTTPProvider):
 
     def _post_multipart(self, url: str, fields: dict, files: dict) -> dict:
         content_type, body = self._encode_multipart(fields, files)
-        headers = {"Authorization": f"Bearer {self._key()}",
-                   "Content-Type": content_type}
+        headers = {"Content-Type": content_type}
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        req.add_unredirected_header("Authorization", f"Bearer {self._key()}")
         try:
             with urllib.request.urlopen(req, timeout=300) as resp:
                 raw = resp.read().decode("utf-8", "replace")
@@ -277,8 +303,8 @@ class WaveSpeedProvider(BaseHTTPProvider):
 
     # ---- общий результат ----
     def _status(self, result: dict) -> str:
-        return (result.get("data") or {}).get("status", "")
+        status = self._data(result).get("status")
+        return status if isinstance(status, str) else "unknown"
 
     def _result_url(self, result: dict) -> str:
-        outs = (result.get("data") or {}).get("outputs") or []
-        return outs[0] if outs else ""
+        return self._single_result_url(self._data(result).get("outputs"))

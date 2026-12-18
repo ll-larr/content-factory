@@ -43,14 +43,13 @@ def test_options_come_from_genre_cards(tmp_path):
     assert {lang["id"] for lang in options["languages"]} >= {"ru", "en"}
 
 
-def test_default_models_are_verified_cards(tmp_path):
-    """Молчаливый дефолт тратит деньги человека: он обязан быть проверенным."""
-    from factory.models import find_card
-
-    for entry in webapp.DEFAULT_MODELS.values():
-        card = find_card(KNOWLEDGE, entry["model"])
-        assert str(card["status"]).startswith("verified"), entry
-        assert entry["provider"] in card["providers"], entry
+def test_new_project_has_empty_local_visual_roles(root):
+    _make(root)
+    project = load_project(root / "маяк/project.json")
+    assert project.schema_version == 2
+    assert project.image_provider == project.video_provider == "wangp"
+    assert project.image_model is None and project.video_model is None
+    assert not project.bypass_permission
 
 
 # --- дерево проекта --------------------------------------------------------
@@ -67,6 +66,15 @@ def test_creates_a_readable_project(root):
     project = load_project(pdir / "project.json")
     assert project.genre == "animation" and project.format == "wide_16x9"
     assert "project.json" in result["created"]
+
+
+def test_new_project_reserves_voice_for_explicit_profiles(root):
+    _make(root)
+    project = load_project(root / "маяк/project.json")
+    assert project.models["audio"] == {"tts": {"provider": "voicestudio", "model": None}}
+    assert project.raw["voice_profiles"] == project.raw["character_profiles"] == {}
+    assert project.raw["voice_queue"] == []
+    assert webapp.project_forecast(root / "маяк", KNOWLEDGE)["rows"] == []
 
 
 def test_legacy_type_is_derived_not_asked(root):
@@ -117,7 +125,7 @@ def test_manifest_is_created_empty_right_away(root):
     """«Проект есть, памяти нет» — состояние, в котором панель ничего не покажет."""
     _make(root)
     assert json.loads(
-        (root / "маяк" / "manifest.json").read_text("utf-8")) == {"items": {}}
+        (root / "маяк" / "manifest.json").read_text("utf-8")) == {"items": {}, "schema_version": 2}
 
 
 # --- отказы ----------------------------------------------------------------

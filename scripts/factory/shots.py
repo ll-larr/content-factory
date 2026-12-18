@@ -25,11 +25,47 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from factory.safety import inside
+from factory.safety import inside, is_safe_name
 
 
 class ShotsError(ValueError):
     pass
+
+
+def is_plan_id(value) -> bool:
+    return (isinstance(value, str) and is_safe_name(value)
+            and value == value.strip() and not value.endswith(".")
+            and not any(c in value for c in ':<>"|?*')
+            and not any(ord(c) < 32 for c in value))
+
+
+def entry_id(entry: dict) -> str:
+    """Постоянный ID записи. Старые планы адресуются прежним номером файла."""
+    return entry["id"] if "id" in entry else f"{entry['n']:03d}"
+
+
+def _validate_entries(entries, label: str) -> set[int | str]:
+    if not isinstance(entries, list):
+        raise ShotsError(f"{label}: expected a list")
+    numbers, ids = set(), set()
+    for entry in entries:
+        if not isinstance(entry, dict) or "n" not in entry:
+            raise ShotsError(f"{label} entry missing required key: 'n'")
+        number = entry["n"]
+        if type(number) is not int or number in numbers:
+            raise ShotsError(f"{label} numbers must be 1..N without gaps or duplicates")
+        numbers.add(number)
+        item = entry_id(entry)
+        if not is_plan_id(item):
+            raise ShotsError(f"{label} {number}: invalid id {item!r}")
+        if item in ids:
+            raise ShotsError(f"{label}: duplicate id {item!r}")
+        ids.add(item)
+        if not isinstance(entry.get("prompt"), str) or not entry["prompt"].strip():
+            raise ShotsError(f"{label} {number}: empty prompt")
+    if numbers != set(range(1, len(entries) + 1)):
+        raise ShotsError(f"{label} numbers must be 1..N without gaps")
+    return numbers | ids
 
 
 # Единая конвенция путей файлов эпизода (раньше дублировалась в generate_batch.py,
@@ -58,7 +94,8 @@ def stills_mode(shots: dict) -> bool:
     return not (shots.get("segments") or [])
 
 
-def load_shots(path: Path, project_dir: Path, episode: str | None = None) -> dict:
+def load_shots(path: Path, project_dir: Path, episode: str | None = None,
+               *, check_ref_files: bool = True) -> dict:
     """Загрузить и проверить план съёмки эпизода.
 
     Всё, что мешает загрузить план, поднимается своим типом ошибки: вызывающий
@@ -95,14 +132,10 @@ def load_shots(path: Path, project_dir: Path, episode: str | None = None) -> dic
             "проверь, не скопирован ли он из другой серии")
 
     frames = data.get("frames", [])
-    try:
-        frame_numbers = {f["n"] for f in frames}
-    except (KeyError, TypeError) as e:
-        raise ShotsError(f"frame entry missing required key: {e}") from None
+    frame_keys = _validate_entries(frames, "frame")
     if not frames:
         raise ShotsError("shots.json has no frames")
-    if frame_numbers != set(range(1, len(frames) + 1)):
-        raise ShotsError("frame numbers must be 1..N without gaps")
+    frame_numbers = {entry_id(frame): frame["n"] for frame in frames}
 
     # Отсутствующие референсы собираются РАЗОМ, а не роняют загрузку на первом же:
     # на серии из тринадцати кадров чинить по одному — против устоявшегося в репо
@@ -110,9 +143,10 @@ def load_shots(path: Path, project_dir: Path, episode: str | None = None) -> dic
     # разделены переводом строки: вызывающий печатает их по одной под своей шапкой.
     missing_refs = []
     for f in frames:
-        if not f.get("prompt"):
-            raise ShotsError(f"frame {f['n']}: empty prompt")
-        for ref in f.get("refs", []):
+        refs = f.get("refs", [])
+        if not isinstance(refs, list) or not all(isinstance(ref, str) and ref for ref in refs):
+            raise ShotsError(f"frame {f['n']}: refs must be a list of paths")
+        for ref in refs:
             # Существование файла НЕ означает права его читать: refs уезжают
             # провайдеру — _media читает файл и base64-кодирует его в тело
             # запроса. Ссылка ../../secrets существует и проходила проверку
@@ -123,41 +157,32 @@ def load_shots(path: Path, project_dir: Path, episode: str | None = None) -> dic
                 missing_refs.append(
                     f"frame {f['n']}: ref вне проекта: {ref}")
                 continue
-            if not (Path(project_dir) / ref).exists():
+            if check_ref_files and not (Path(project_dir) / ref).exists():
                 missing_refs.append(f"frame {f['n']}: missing ref {ref}")
     if missing_refs:
         raise ShotsError("\n".join(missing_refs))
 
     segments = data.get("segments", [])
 
-    # Проверка нумерации отрезков 1..M без пропусков
-    if segments:
-        try:
-            seg_numbers = {s["n"] for s in segments}
-        except (KeyError, TypeError) as e:
-            raise ShotsError(f"segment entry missing required key: {e}") from None
-        if seg_numbers != set(range(1, len(segments) + 1)):
-            raise ShotsError("segment numbers must be 1..M without gaps")
+    _validate_entries(segments, "segment")
 
     for s in segments:
-        try:
-            n = s["n"]
-            sf = s["start_frame"]
-        except KeyError as e:
-            raise ShotsError(f"segment entry missing required key: {e}") from None
-        if sf not in frame_numbers:
-            raise ShotsError(
-                f"segment {n}: start_frame {sf} references missing frame")
-        # end_frame необязателен: его отсутствие — это «двигайся внутри плана».
-        # Проверяем только заданный, иначе отрезок без стыка планов был бы
-        # невыразим и пришлось бы снова склеивать разные локации одной моделью.
-        if "end_frame" in s:
-            ef = s["end_frame"]
-            if ef not in frame_numbers:
-                raise ShotsError(
-                    f"segment {n}: end_frame {ef} references missing frame")
-        if not s.get("prompt"):
-            raise ShotsError(f"segment {n}: empty prompt")
+        for field in ("start_frame", "end_frame"):
+            alias = f"{field}_id"
+            if alias not in s and field not in s:
+                if field == "start_frame":
+                    raise ShotsError("segment entry missing required key: 'start_frame'")
+                continue
+            ref = s.get(alias, s.get(field))
+            if type(ref) not in (int, str) or ref not in frame_keys:
+                raise ShotsError(f"segment {s['n']}: {field} {ref} references missing frame")
+            if alias in s and not isinstance(ref, str):
+                raise ShotsError(f"segment {s['n']}: {alias} must be a stable frame ID")
+            if isinstance(ref, str):
+                if isinstance(s.get(field), str) and s[field] != ref:
+                    raise ShotsError(f"segment {s['n']}: conflicting stable frame IDs in {field} and {alias}")
+                # После перестановки постоянная ссылка определяет видимый номер.
+                s[alias], s[field] = ref, frame_numbers[ref]
 
     # Ключи нормализуются здесь, а не у каждого потребителя: смета, генерация и
     # монтаж читают `shots["segments"]` напрямую, и в режиме кадров отсутствие

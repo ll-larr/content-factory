@@ -12,18 +12,21 @@ HTTP здесь нет — сервер (`scripts/serve.py`) остаётся т
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import sys
 from pathlib import Path
+from threading import Lock
 
 from factory import estimate, keys
 from factory.manifest import Manifest, ManifestError
 from factory.preprod import (FACT_CHECK_STAGE, STAGE_LABELS, artifact_state,
                              artifact_written, effective_feedback, episode_ids,
-                             next_stage, project_artifacts, stage_problems)
-from factory.project import (FORMAT_LABELS, LANGUAGES, TEXT_ENGINES,
-                             ProjectError, load_project)
+                             episode_ref_ids, next_stage, project_artifacts,
+                             stage_problems, unit_stage, versioned_project)
+from factory.project import (FORMAT_LABELS, LANGUAGES, TEXT_ENGINES, ProjectError,
+                             load_project, unconfigured_models, valid_resolution)
 from factory.project import TEXT_EFFORTS as project_text_efforts
 from factory.project import TEXT_MODEL_ALIASES as project_text_aliases
 from factory.providers import get_provider
@@ -44,12 +47,14 @@ AWAITING_APPROVAL = ("draft", "stale_self", "stale_deps")
 # и `generate_batch` (потолок трат при `full`): второе имя для той же вещи
 # означало бы, что панель и код спорят о том, кто сейчас за рулём.
 AUTONOMY_MODES = ("checkpoints", "full")
+_ACTIVE_PRODUCTION = {"active", "cancelling", "cancel_requested"}
+_PRODUCTION_START = Lock()
 
 # Что панель правит в брифе. Список ОДИН и живёт здесь: у сервера был свой, и
 # новая настройка молча пропадала по дороге — панель говорила «Сохранено»,
 # а в project.json не попадало ничего.
 SETTABLE_FIELDS = ("language", "visual_mode", "autonomy", "segment_seconds",
-                   "budget_usd", "episode_duration_sec")
+                   "budget_usd", "episode_duration_sec", "bypass_permission", "fps", "num_frames", "resolution")
 
 
 class WebappError(ValueError):
@@ -86,9 +91,11 @@ def project_overview(project_dir: Path,
     manifest_path = project_dir / "manifest.json"
     manifest = Manifest(manifest_path)
     items = manifest.data.get("items", {})
+    versioned = versioned_project(project_dir)
 
     episodes = []
     for ep in episode_ids(project_dir):
+        refs = episode_ref_ids(project_dir, ep)
         ep_items = [
             {"id": item_id,
              "kind": item.get("kind"),
@@ -97,10 +104,10 @@ def project_overview(project_dir: Path,
              "reject_reason": item.get("reject_reason"),
              "attempts": item.get("attempts", 0)}
             for item_id, item in sorted(items.items())
-            if item_id.startswith(f"{ep}/")
+            if item_id.startswith(f"{ep}/") or item_id in refs
         ]
         final = project_dir / "episodes" / ep / "final"
-        episodes.append({
+        summary = {
             "id": ep,
             "items": ep_items,
             # Проверка фактов — состояние СЕРИИ, а не проекта, поэтому лежит
@@ -112,13 +119,25 @@ def project_overview(project_dir: Path,
                             if i["status"] == AWAITING_REVIEW),
             "final": sorted(
                 f.relative_to(project_dir).as_posix()
-                for f in (final.glob("*.mp4") if final.exists() else [])),
-        })
+                for f in final.glob("*.mp4")
+                if f.stem in (ep, f"{ep}-9x16") and f.is_file() and f.stat().st_size),
+        }
+        if versioned:
+            from factory.production_plan import build_plan
+
+            plan = build_plan(project_dir, ep)
+            summary["production"] = {key: plan[key] for key in (
+                "plan_sha", "mode", "audio_plan_exists", "shots_plan_exists", "problems", "assembly")}
+            summary["production"]["statuses"] = {
+                unit["item_id"]: unit["status"] for unit in plan["units"] if unit["required"]}
+            summary["awaiting"] = sum(unit["status"] == "review" for unit in plan["units"] if unit["required"])
+        episodes.append(summary)
 
     stage = next_stage(project_dir)
     budget = project.raw.get("budget_usd")
-    return {
+    result = {
         "name": project.name,
+        "schema_version": 2 if versioned else 1,
         "type": project.type,
         "genre": genre_summary(project, knowledge_dir),
         "format": project.format,
@@ -135,14 +154,17 @@ def project_overview(project_dir: Path,
             "visual_mode", genre_summary(project, knowledge_dir)["default_visual_mode"]),
         "visual_modes": genre_summary(project, knowledge_dir)["visual_modes"],
         "segment_seconds": project.segment_seconds,
+        "fps": project.raw.get("fps"),
+        "num_frames": project.raw.get("num_frames"),
+        "resolution": project.resolution,
         # Сетка длительностей у выбранной видеомодели: свободный ввод обещал бы
         # человеку число, которое гейт модели тут же отобьёт (D-3). Пустой
         # список — сетка неизвестна, тогда панель принимает любое целое.
         "segment_options": segment_options(project, knowledge_dir),
         # Режим работы кнопки конвейера. `checkpoints` — шаг за шагом с
-        # подтверждением сметы, `full` — без остановок. Поле то же, что читает
-        # `generate_batch` (потолок трат), а не второе имя для той же вещи.
+        # подтверждением сметы, `full` — одно согласие на весь прогон.
         "autonomy": project.raw.get("autonomy", "checkpoints"),
+        "bypass_permission": project.bypass_permission,
         # Чем пишутся тексты — такой же факт о проекте, как модель кадров.
         # Молчать о нём значит оставить человека гадать, кто написал сценарий.
         "text": project.text_choice,
@@ -154,8 +176,7 @@ def project_overview(project_dir: Path,
         "awaiting_text": [a for a in _artifacts(project_dir)
                           if a["written"] and a["state"] in AWAITING_APPROVAL],
         "episodes": episodes,
-        # Референсы персонажей живут вне эпизодов — показываем отдельно, иначе
-        # человек не увидит того, что ждёт его приёмки прямо сейчас.
+        # Общий список по проекту дополняет очередь приёмки конкретной серии.
         "character_refs": [
             {"id": item_id, "status": item.get("status"),
              "file": _relative_file(project_dir, item.get("file"))}
@@ -163,6 +184,7 @@ def project_overview(project_dir: Path,
             if item_id.startswith("bible/characters/")
         ],
         "next": _next_step(stage, project_dir, knowledge_dir),
+        "production_run": latest_production_run(project_dir) if versioned else None,
         # Во сколько обойдётся готовое видео — вопрос, который задают ДО
         # раскадровки, и ответ на него у панели есть: длительность из брифа и
         # выбранные модели. Непосчитанный прогноз — не ошибка проекта: в брифе
@@ -171,6 +193,11 @@ def project_overview(project_dir: Path,
         "budget": {"limit": float(budget) if budget is not None else None,
                    "spent": manifest.credits_total()},
     }
+    if versioned:
+        from factory.production_web import _safe_data
+
+        return _safe_data(result)
+    return result
 
 
 def segment_options(project, knowledge_dir: Path | str = Path("knowledge")) -> list[int]:
@@ -183,6 +210,10 @@ def segment_options(project, knowledge_dir: Path | str = Path("knowledge")) -> l
     """
     from factory.models import ModelError, find_card
 
+    if project.video_provider == "wangp":
+        spec = project.models["video"] or {}
+        caps = spec.get("capabilities", {}) if isinstance(spec, dict) else {}
+        return sorted(caps.get("allowed_durations") or [])
     try:
         card = find_card(Path(knowledge_dir), project.video_model)
     except (ModelError, ProjectError, OSError, ValueError):
@@ -258,8 +289,17 @@ def _next_step(stage: tuple[str, str | None] | None,
     # без числа подпись «раскадровка» во второй раз читается как «всё заново».
     remaining = None
     if kind == "paid" and project_dir is not None and episode:
-        from factory.estimate import remaining_units
-        remaining = remaining_units(project_dir, episode, run, knowledge_dir)
+        if versioned_project(project_dir):
+            from factory.production_plan import build_plan
+
+            plan = build_plan(project_dir, episode)
+            remaining = sum(unit["required"] and unit_stage(unit) == name and unit["status"] == "ready"
+                            for unit in plan["units"])
+        else:
+            from factory.estimate import remaining_units
+            remaining = remaining_units(project_dir, episode, run, knowledge_dir)
+    elif name in {"production_review", "production_blocked"}:
+        kind = "waiting"
     return {"stage": name, "episode": episode, "kind": kind, "run": run,
             "remaining": remaining,
             "label": STAGE_LABELS.get(name, name)}
@@ -336,6 +376,8 @@ REVIEW_ACTIONS = {"accept": "done", "accept-notes": "accepted_with_notes",
 def review_action(project_dir: Path, item_id: str, action: str,
                   reason: str | None) -> dict:
     """Провести единицу манифеста через приёмку. Возвращает новое состояние."""
+    if versioned_project(project_dir):
+        raise WebappError("Для приёмки версии 2 укажите ID дубля и ревизию выбора")
     if action not in REVIEW_ACTIONS:
         raise WebappError(
             f"неизвестное действие {action!r}; известны {sorted(REVIEW_ACTIONS)}")
@@ -383,6 +425,8 @@ def review_all(project_dir: Path, episode: str, action: str,
     Серия названа явно: чужая серия не должна уехать заодно, а «всё» на экране
     одной серии значит «всё здесь».
     """
+    if versioned_project(project_dir):
+        raise WebappError("Для приёмки версии 2 укажите дубли и ревизии выбора")
     if action not in REVIEW_ACTIONS:
         raise WebappError(
             f"неизвестное действие {action!r}; известны {sorted(REVIEW_ACTIONS)}")
@@ -391,9 +435,12 @@ def review_all(project_dir: Path, episode: str, action: str,
 
     project_dir = Path(project_dir)
     manifest = Manifest(project_dir / "manifest.json")
+    if not is_safe_name(episode):
+        raise WebappError("недопустимое имя серии")
+    refs = episode_ref_ids(project_dir, episode)
     waiting = [item_id for item_id, item in sorted(manifest.data.get("items", {}).items())
                if item.get("status") == AWAITING_REVIEW
-               and item_id.startswith(f"{episode}/")]
+               and (item_id.startswith(f"{episode}/") or item_id in refs)]
 
     fields = {"reject_reason": reason.strip()} if action == "reject" else {}
     done: list[str] = []
@@ -439,7 +486,7 @@ def approve_artifact(project_dir: Path, rel: str, *, auto: bool = False) -> dict
 # Стадии, которые панель имеет право запустить. Список закрытый: имя приходит из
 # браузера и становится аргументом командной строки, а «что угодно» в аргументах
 # команды — это не свобода, а дыра.
-PAID_RUNNABLE = ("storyboard", "segments", "audio", "foley", "lipsync")
+PAID_RUNNABLE = ("characters", "storyboard", "segments", "audio", "foley", "lipsync")
 RUNNABLE_STAGES = PAID_RUNNABLE + ("render",)
 
 # Текстовые стадии: бесплатны для провайдеров видео, но платны по токенам, если
@@ -450,7 +497,7 @@ TEXT_RUNNABLE = ("pitch", "research", "story", "script", "characters",
 
 
 def run_stage(runner, projects_root: Path, project: str, episode: str,
-              stage: str) -> dict:
+              stage: str, *, autonomous: bool = False) -> dict:
     """Запустить стадию тем же CLI, каким её запускает человек в терминале.
 
     Смету панель показывает ДО этого вызова, поэтому платные стадии идут с
@@ -465,6 +512,8 @@ def run_stage(runner, projects_root: Path, project: str, episode: str,
     project_dir = Path(projects_root) / project
     if not (project_dir / "project.json").is_file():
         raise WebappError(f"нет {project_dir / 'project.json'}")
+    if versioned_project(project_dir):
+        return start_production(runner, project_dir, {"episode": episode, "stage": stage})["task"]
 
     scripts_dir = Path(__file__).resolve().parent.parent
     if stage == "render":
@@ -479,6 +528,7 @@ def run_stage(runner, projects_root: Path, project: str, episode: str,
 
     try:
         return runner.start(cmd, {"kind": kind, "project": project,
+                                  "autonomous": autonomous,
                                   "episode": episode, "stage": stage})
     except TaskBusyError as e:
         raise WebappError(str(e)) from None
@@ -488,12 +538,25 @@ def episode_estimate(project_dir: Path, episode: str,
                      knowledge_dir: Path | str = Path("knowledge")) -> dict:
     """Смета остатка эпизода — та же, что печатает `factory.py estimate`."""
     try:
+        if versioned_project(project_dir):
+            from factory.production import preview
+
+            return _production_estimate_view(preview(project_dir, episode))
         return estimate.episode_estimate(project_dir, episode, knowledge_dir)
-    except estimate.EstimateError as e:
+    except (estimate.EstimateError, ManifestError) as e:
         raise WebappError(str(e)) from None
 
 
+def _production_estimate_view(value: dict) -> dict:
+    rows = [{"stage": item["role"], "count": 1, "cost": item["estimate_usd"],
+             "provider": item["provider"], "model": item["model"], "item_id": item["item_id"]}
+            for item in value["items"] if item["status"] == "ready" and item["estimate_usd"] is not None]
+    return {**value, "rows": rows, "total": value["total_usd"]}
+
+
 def _forecast_or_none(project_dir: Path, knowledge_dir) -> dict | None:
+    if versioned_project(project_dir):
+        return None
     try:
         return estimate.forecast(project_dir, knowledge_dir)
     except estimate.EstimateError:
@@ -509,6 +572,9 @@ def project_forecast(project_dir: Path,
     она отвечала «станет известно после раскадровки», имея на руках и
     длительность серии, и выбранные модели.
     """
+    if versioned_project(project_dir):
+        return {"total": 0.0, "rows": [], "episodes": len(episode_ids(project_dir)), "assumptions": [],
+                "problems": ["Планирование внешних затрат начинается после выбора моделей и описания работ"]}
     try:
         return estimate.forecast(project_dir, knowledge_dir)
     except estimate.EstimateError as e:
@@ -531,9 +597,18 @@ def project_estimate(project_dir: Path,
     хуже, чем честно сказать про это в панели.
     """
     project_dir = Path(project_dir)
+    if versioned_project(project_dir):
+        rows = [episode_estimate(project_dir, ep, knowledge_dir) for ep in episode_ids(project_dir)]
+        if rows:
+            unique = {item["item_id"]: item["cost"] for row in rows for item in row["rows"]}
+            return {"episodes": rows, "total": sum(unique.values()),
+                    "problems": [f"{row['episode']}: {p}" for row in rows for p in row["problems"]],
+                    "budget": rows[0]["budget"], "forecast": None}
+        return {"episodes": [], "total": 0.0, "problems": [], "budget": None, "forecast": None}
     episodes: list[dict] = []
     problems: list[str] = []
     unplanned: list[str] = []
+    counted_refs: set[str] = set()
     total = 0.0
     for ep in episode_ids(project_dir):
         if not (project_dir / "episodes" / ep / "shots.json").exists():
@@ -545,14 +620,17 @@ def project_estimate(project_dir: Path,
             # проект): «станет известно после раскадровки» было отказом
             # отвечать на вопрос, ответ на который у панели есть.
             unplanned.append(ep)
-            continue
+            if not episode_ref_ids(project_dir, ep) - counted_refs:
+                continue
         try:
-            one = estimate.episode_estimate(project_dir, ep, knowledge_dir)
+            one = estimate.episode_estimate(project_dir, ep, knowledge_dir,
+                                            counted_refs=counted_refs)
         except estimate.EstimateError as e:
             problems.append(f"{ep}: {e}")
             continue
-        episodes.append({"episode": ep, "rows": one["rows"],
-                         "total": one["total"]})
+        if one["rows"] or ep not in unplanned:
+            episodes.append({"episode": ep, "rows": one["rows"],
+                             "total": one["total"]})
         problems += [f"{ep}: {p}" for p in one["problems"]]
         total += one["total"]
 
@@ -565,13 +643,12 @@ def project_estimate(project_dir: Path,
         spent = Manifest(project_dir / "manifest.json").credits_total()
         budget = {"limit": float(limit), "spent": spent,
                   "left": float(limit) - spent}
-    # Прогноз по брифу: он нужен ровно там, где плана ещё нет. Считается по
-    # всему проекту, поэтому серии без плана называются отдельно — иначе
-    # человек не поймёт, к чему относится вторая сумма.
+    # Серии с готовой раскадровкой уже вошли в total.
     forecast = None
     if unplanned:
         try:
-            forecast = estimate.forecast(project_dir, knowledge_dir)
+            forecast = estimate.forecast(project_dir, knowledge_dir,
+                                         episode_count=len(unplanned))
             forecast["episodes_without_plan"] = unplanned
             # Что прогноз посчитать НЕ смог (ненастроенная роль звука,
             # непрочитанная карточка), человек обязан увидеть рядом с суммой:
@@ -582,6 +659,197 @@ def project_estimate(project_dir: Path,
 
     return {"episodes": episodes, "total": total, "problems": problems,
             "budget": budget, "forecast": forecast}
+
+
+def production_plan_view(project_dir: Path, episode: str) -> dict:
+    from factory import production, takes
+    from factory.production_plan import build_plan
+    from factory.production_web import _safe_data
+
+    if episode not in episode_ids(project_dir):
+        raise WebappError("Укажите существующую серию проекта")
+    root = Path(project_dir).resolve()
+    manifest = Manifest(root / "manifest.json")
+    project = load_project(root / "project.json")
+    episode_project = takes.load_episode_project(root, episode, manifest)
+    plan = build_plan(root, episode, project_override=episode_project, manifest=manifest)
+    preview = _production_estimate_view(production._preview(root, plan, project, manifest))
+    for unit in plan["units"]:
+        selected = unit.get("selected")
+        if selected:
+            keys = ("take_id", "status", "sha256", "legacy", "input_sha", "properties", "selection_revision")
+            unit["selected"] = {key: selected.get(key) for key in keys}
+            unit["selected"]["file"] = _relative_file(root, selected["file"])
+        params = unit["params"]
+        for key in params.keys() & {"start_frame", "end_frame", "video", "audio"}:
+            params[key] = _relative_file(root, params[key])
+        if "refs" in params:
+            params["refs"] = [_relative_file(root, path) for path in params["refs"]]
+    models = episode_project.models
+    audio_models = models["audio"] if isinstance(models.get("audio"), dict) else {}
+    visual_pairs = {role: {"provider": getattr(episode_project, f"{role}_provider"),
+                           "model": getattr(episode_project, f"{role}_model")}
+                    for role in ("image", "video")}
+    audio_pairs = {role: {"provider": episode_project.audio_provider(role),
+                          "model": episode_project.audio_model(role)}
+                   for role, value in audio_models.items() if not isinstance(value, dict) or "model" in value}
+    launch = {"autonomy": project.raw.get("autonomy", "checkpoints"), "bypass_permission": project.bypass_permission,
+              "visual_mode": episode_project.visual_mode,
+              "genre": genre_summary(episode_project, production.KNOWLEDGE_DIR),
+              "models": {**visual_pairs, "audio": audio_pairs}}
+    recent = _latest_production_record(manifest)
+    launch["active_run"] = recent["run_id"] if recent and recent["status"] in _ACTIVE_PRODUCTION else None
+    plan.pop("archive_assets", None)
+    return _safe_data({"plan": plan, "preview": preview, "launch": launch})
+
+
+def production_catalog(project_dir: Path) -> dict:
+    from factory.providers.base import ProviderError
+    from factory.production_web import _safe_data
+
+    voices = {"engines": [], "profiles": []}
+    workers = {}
+    try:
+        from factory.providers.voicestudio import catalog
+        voices = catalog()
+    except (ImportError, OSError, ProviderError, ValueError):
+        pass
+    try:
+        from factory.providers.wangp import worker_status
+        workers["wangp"] = worker_status()
+    except (ImportError, OSError, ProviderError, ValueError):
+        workers["wangp"] = {"status": "unavailable"}
+    return _safe_data({"roles": model_roles(project_dir), "text": text_choice(project_dir),
+                       "voices": voices, "workers": workers, "run": latest_production_run(project_dir)})
+
+
+def _latest_production_record(manifest: Manifest) -> dict | None:
+    runs = manifest.data.get("runs", {}).values()
+    return max(runs, key=lambda run: (run["status"] in _ACTIVE_PRODUCTION, run["started_at"]), default=None)
+
+
+def latest_production_run(project_dir: Path) -> dict | None:
+    from factory.production import get_run
+
+    recent = _latest_production_record(Manifest(project_dir / "manifest.json"))
+    return get_run(project_dir, recent["run_id"]) if recent else None
+
+
+def start_production(runner, project_dir: Path, payload: dict) -> dict:
+    with _PRODUCTION_START:
+        return _start_production(runner, project_dir, payload)
+
+
+def _start_production(runner, project_dir: Path, payload: dict) -> dict:
+    from factory import production
+    from factory.preprod import PAID_STAGES
+
+    if runner.is_running():
+        raise WebappError("Дождитесь окончания текущей задачи или остановите её")
+    if not versioned_project(project_dir):
+        raise WebappError("Для этого маршрута нужен проект формата 2")
+    latest = _latest_production_record(Manifest(project_dir / "manifest.json"))
+    if latest and latest["status"] in _ACTIVE_PRODUCTION:
+        raise WebappError("У проекта уже есть активный прогон. Откройте его статус")
+    mode = payload.get("mode", "checkpoints")
+    if mode not in ("checkpoints", "full"):
+        raise WebappError("Для прогона выберите checkpoints или full")
+    bypass = payload.get("bypass_permission", False)
+    if type(bypass) is not bool or (bypass and mode != "full"):
+        raise WebappError("byPass permission подтверждается только для полного прогона")
+    episodes = payload.get("episodes")
+    if episodes is None:
+        episodes = [payload["episode"]] if payload.get("episode") else episode_ids(project_dir)
+    known = episode_ids(project_dir)
+    if not isinstance(episodes, list) or not episodes or any(not isinstance(ep, str) or ep not in known for ep in episodes):
+        raise WebappError("Укажите существующие серии проекта")
+    if len(episodes) != len(set(episodes)):
+        raise WebappError("Серия повторяется в списке прогона")
+    if mode == "checkpoints" and len(episodes) != 1:
+        raise WebappError("Для отдельного шага выберите одну серию")
+    item_id, stage = payload.get("item_id"), payload.get("stage")
+    alias = {"storyboard": "storyboard_generate", "characters": "characters_generate"}
+    if stage is not None:
+        if not isinstance(stage, str) or alias.get(stage, stage) not in PAID_STAGES:
+            raise WebappError("Укажите известную производственную стадию")
+        stage = alias.get(stage, stage)
+    if item_id is not None and (not isinstance(item_id, str) or not item_id):
+        raise WebappError("Укажите ID единицы из плана")
+    if mode == "full" and (stage or item_id):
+        raise WebappError("Для полного прогона укажите серии без ограничения одной операции")
+    grants = payload.get("grants", [])
+    if not isinstance(grants, list):
+        raise WebappError("Перечислите внешние разрешения списком")
+    expected_plans, expected_inputs = payload.get("expected_plans"), payload.get("expected_inputs")
+    if (mode == "full" or grants) and (expected_plans is None or expected_inputs is None):
+        raise WebappError("Обновите смету и подтвердите версию плана и входов")
+    for selection in (expected_plans, expected_inputs):
+        if selection is not None and (not isinstance(selection, dict) or set(selection) != set(episodes)
+                                      or not all(isinstance(value, str) and value for value in selection.values())):
+            raise WebappError("Обновите смету для каждой выбранной серии")
+
+    try:
+        run = production.start_run(project_dir, episodes, mode=mode, grants=grants,
+                                   limit_usd=payload.get("limit_usd"), expected_plans=expected_plans,
+                                   expected_inputs=expected_inputs, bypass_permission=bypass,
+                                   stage=stage, item_id=item_id)
+    except production.ProductionConflict as exc:
+        raise production.ProductionConflict(production._safe(exc)) from None
+    except (ManifestError, ValueError, OSError) as exc:
+        raise WebappError(production._safe(exc)) from None
+    scripts = Path(__file__).resolve().parents[1]
+    cmd = [sys.executable, str(scripts / "factory.py"), "run", "--project", str(project_dir),
+           "--run-id", run["run_id"]]
+    if mode == "checkpoints":
+        cmd += ["--episode", episodes[0]]
+    if item_id:
+        cmd += ["--item", item_id]
+    if stage:
+        cmd += ["--stage", stage]
+    try:
+        task = runner.start(cmd, {"kind": "production", "project": project_dir.name,
+                                  "episode": episodes[0] if len(episodes) == 1 else None,
+                                  "stage": stage or mode, "run_id": run["run_id"]})
+    except (OSError, TaskBusyError) as exc:
+        production.finish_run(project_dir, run["run_id"], status="stopped", reason=production._safe(exc))
+        raise WebappError(production._safe(exc)) from None
+    return {"task": task, "run": run}
+
+
+def cancel_production(runner, project_dir: Path, run_id: str) -> dict:
+    from factory import production
+
+    run = production.cancel_run(project_dir, run_id)
+    task = runner.current()
+    if task and task.get("project") == project_dir.name and task.get("run_id") == run_id:
+        runner.cancel(terminate=False)
+        task = runner.current()
+    return {"run": run, "task": task, "cancelled": run["status"] == "cancelled"}
+
+
+def start_audio_preview(runner, project_dir: Path, episode: str, fmt: str | None = None) -> dict:
+    from factory.montage import FORMATS
+    from factory.preprod import production_gate
+
+    if runner.is_running():
+        raise WebappError("Дождитесь окончания текущей задачи или остановите её")
+    if episode not in episode_ids(project_dir):
+        raise WebappError("Укажите существующую серию проекта")
+    if fmt is not None and (not isinstance(fmt, str) or fmt not in FORMATS):
+        raise WebappError("Укажите формат 16x9 или 9x16")
+    if versioned_project(project_dir) and (issues := production_gate(project_dir, "render", episode)):
+        raise WebappError(". ".join(issues))
+    scripts = Path(__file__).resolve().parents[1]
+    cmd = [sys.executable, str(scripts / "render.py"), "--project", str(project_dir),
+           "--episode", episode, "--audio-only"]
+    if fmt:
+        cmd += ["--format", fmt]
+    try:
+        task = runner.start(cmd, {"project": project_dir.name, "episode": episode,
+                                  "kind": "audio_preview", "stage": "audio_preview"})
+    except (OSError, TaskBusyError) as exc:
+        raise WebappError(str(exc)) from None
+    return {"task": task, "file": f"episodes/{episode}/audio/mix.m4a"}
 
 
 def keys_state(root: Path | str = Path(".")) -> list[dict]:
@@ -672,6 +940,25 @@ def genre_summary(project, knowledge_dir: Path | str = Path("knowledge")) -> dic
 
 def set_project_settings(project_dir: Path, changes: dict,
                          knowledge_dir: Path | str = Path("knowledge")) -> dict:
+    root = Path(project_dir)
+    try:
+        with Manifest(root / "manifest.json").edit() as live:
+            data = _apply_settings(root / "project.json", changes, knowledge_dir)
+            live.stage_file(root / "project.json", _brief_bytes(data))
+    except (OSError, ManifestError, ProjectError) as exc:
+        raise WebappError(str(exc)) from None
+    return {"language": data.get("language"), "visual_mode": data.get("visual_mode"),
+            "autonomy": data.get("autonomy", "checkpoints"), "segment_seconds": data.get("segment_seconds"),
+            "budget_usd": data.get("budget_usd"), "bypass_permission": data.get("bypass_permission", False),
+            "fps": data.get("fps"), "num_frames": data.get("num_frames"), "resolution": data.get("resolution"),
+            "warnings": _mode_warnings(root, changes.get("visual_mode"))}
+
+
+def _brief_bytes(data: dict) -> bytes:
+    return (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def _apply_settings(path: Path, changes: dict, knowledge_dir) -> dict:
     """Записать в бриф язык и режим кадров.
 
     Правится ТОЧЕЧНО, поверх прочитанного файла: в project.json лежат тема,
@@ -685,7 +972,6 @@ def set_project_settings(project_dir: Path, changes: dict,
         raise WebappError(
             f"панель не настраивает {unknown}; известны: {list(SETTABLE_FIELDS)}")
 
-    path = Path(project_dir) / "project.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
@@ -717,15 +1003,41 @@ def set_project_settings(project_dir: Path, changes: dict,
         if mode not in AUTONOMY_MODES:
             raise WebappError(
                 f"неизвестный режим {mode!r}; известны: {list(AUTONOMY_MODES)}")
-        # Потолка автономный режим НЕ требует (решение пользователя
-        # 2026-09-09): человек подтверждает прогон один раз, увидев смету всего
-        # остатка (`project_estimate`). Заданный потолок при этом работает —
-        # его проверяет `generate_batch` перед каждой тратой.
         data["autonomy"] = mode
+        if mode == "checkpoints" and "bypass_permission" in data:
+            data["bypass_permission"] = False
+
+    if "bypass_permission" in changes:
+        value = changes["bypass_permission"]
+        if type(value) is not bool:
+            raise WebappError("byPass permission должен быть true или false")
+        if value and data.get("autonomy") != "full":
+            raise WebappError("byPass permission доступен только в режиме full")
+        data["bypass_permission"] = value
 
     if "segment_seconds" in changes:
         data["segment_seconds"] = _checked_segment_seconds(
             data, changes["segment_seconds"], knowledge_dir)
+
+    if "resolution" in changes:
+        value = changes["resolution"]
+        version = data.get("schema_version", 1)
+        if not valid_resolution(value, version):
+            suffix = " или точный размер ШИРИНАxВЫСОТА" if version == 2 else ""
+            raise WebappError(f"Укажите разрешение 720p, 1080p{suffix}")
+        data["resolution"] = value
+    for key in ("fps", "num_frames"):
+        if key not in changes:
+            continue
+        if data.get("schema_version", 1) != 2:
+            raise WebappError(f"{key} доступен в проекте формата 2")
+        value = changes[key]
+        if value is None:
+            data.pop(key, None)
+            continue
+        if type(value) not in ((int, float) if key == "fps" else (int,)) or not math.isfinite(value) or value <= 0:
+            raise WebappError(f"{key}: укажите положительное {'число' if key == 'fps' else 'целое число'}")
+        data[key] = value
 
     if "episode_duration_sec" in changes:
         # Та же проверка, что в мастере нового проекта: длительность —
@@ -740,23 +1052,14 @@ def set_project_settings(project_dir: Path, changes: dict,
         if limit is None or limit == "":
             data.pop("budget_usd", None)
         else:
-            if isinstance(limit, bool) or not isinstance(limit, (int, float)):
+            if type(limit) not in (int, float) or not math.isfinite(limit):
                 raise WebappError(
                     f"потолок бюджета — число долларов, получено {limit!r}")
-            if limit <= 0:
+            if limit < 0 or limit == 0 and data.get("schema_version", 1) == 1:
                 raise WebappError("потолок бюджета должен быть больше нуля")
             data["budget_usd"] = float(limit)
 
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
-    return {"language": data.get("language"),
-            "visual_mode": data.get("visual_mode"),
-            "autonomy": data.get("autonomy", "checkpoints"),
-            "segment_seconds": data.get("segment_seconds"),
-            "budget_usd": data.get("budget_usd"),
-            "warnings": _mode_warnings(Path(project_dir),
-                                       changes.get("visual_mode"))}
+    return data
 
 
 def _checked_segment_seconds(data: dict, value, knowledge_dir) -> int:
@@ -777,6 +1080,13 @@ def _checked_segment_seconds(data: dict, value, knowledge_dir) -> int:
     probe["segment_seconds"] = value
     try:
         project = _project_from_data(probe)
+        if project.schema_version == 2 and (not project.video_model or project.video_provider == "wangp"):
+            entry = project.models["video"] or {}
+            caps = entry.get("capabilities", {}) if isinstance(entry, dict) else {}
+            allowed = caps.get("allowed_durations") or []
+            if allowed and value not in allowed:
+                raise WebappError(f"видеомодель поддерживает длительности {allowed}")
+            return value
         card = find_card(Path(knowledge_dir), project.video_model)
     except (ModelError, ProjectError, OSError, ValueError) as e:
         raise WebappError(str(e)) from None
@@ -835,15 +1145,8 @@ def _mode_warnings(project_dir: Path, mode: str | None) -> list[str]:
 
 # --- создание проекта ------------------------------------------------------
 
-# Модели нового проекта. Оба выбора — самые дешёвые из ПОДТВЕРЖДЁННЫХ живой
-# генерацией, и оба на одном провайдере: заводя первый проект, человек ставит
-# один ключ, а не два. Менять модели человек будет в панели (задача C бэклога);
-# до тех пор это правка project.json, и молчаливый дефолт обязан быть дешёвым и
-# рабочим, а не «каким-нибудь».
-DEFAULT_MODELS = {
-    "image": {"model": "flux_2_klein", "provider": "runware"},
-    "video": {"model": "vidu_q2_turbo", "provider": "runware"},
-}
+def _default_models() -> dict:
+    return unconfigured_models()
 
 # Что мастер спрашивает и в каких границах. Числа — не вкус, а защита от опечатки
 # в поле ввода: сезон из тысячи серий и ролик на сутки заказывают не мышкой.
@@ -880,7 +1183,7 @@ def new_project_options(knowledge_dir: Path | str = Path("knowledge")) -> dict:
                     for fid, label in FORMAT_LABELS.items()],
         "languages": [{"id": code, "label": label}
                       for code, label in LANGUAGES.items()],
-        "models": DEFAULT_MODELS,
+        "models": _default_models(),
     }
 
 
@@ -985,8 +1288,9 @@ def create_project(projects_root: Path | str, data: dict,
     ptype = type_for(card, fmt)
     brief: dict = {
         "name": name, "type": ptype, "genre": genre_id, "format": fmt,
-        "theme": theme, "language": language,
-        "models": {k: dict(v) for k, v in DEFAULT_MODELS.items()},
+        "theme": theme, "language": language, "schema_version": 2,
+        "models": _default_models(), "autonomy": "checkpoints", "bypass_permission": False,
+        "character_profiles": {}, "voice_profiles": {}, "voice_queue": [],
     }
 
     # Обязательные поля брифа зависят от типа, и спрашивать их надо здесь, а не
@@ -1036,7 +1340,7 @@ def create_project(projects_root: Path | str, data: dict,
     # стадия создавала бы его молча, и «проект есть, памяти нет» было бы
     # состоянием, в котором панель ничего не показывает.
     (project_dir / "manifest.json").write_text(
-        json.dumps({"items": {}}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps({"schema_version": 2, "items": {}}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8")
 
     # Бриф должен разбираться СРАЗУ: непригодный project.json, созданный самой
@@ -1140,14 +1444,49 @@ def _role_current(project, role: str) -> dict:
     try:
         if role.startswith("audio."):
             kind = role.split(".", 1)[1]
-            return {"model": project.audio_model(kind),
-                    "provider": project.audio_provider(kind),
-                    "tier": project.audio_tier(kind)}
-        return {"model": getattr(project, f"{role}_model"),
-                "provider": getattr(project, f"{role}_provider"),
-                "tier": getattr(project, f"{role}_tier")}
+            raw = (project.models.get("audio") or {}).get(kind)
+            current = {"model": project.audio_model(kind), "provider": project.audio_provider(kind),
+                       "tier": project.audio_tier(kind)}
+        else:
+            raw = project.models.get(role)
+            current = {"model": getattr(project, f"{role}_model"), "provider": getattr(project, f"{role}_provider"),
+                       "tier": getattr(project, f"{role}_tier")}
+        if isinstance(raw, dict):
+            current.update({key: raw[key] for key in ("version", "capabilities") if key in raw})
+        return current
     except (ProjectError, KeyError, AttributeError):
         return {"model": None, "provider": None, "tier": None}
+
+
+def _installed_wangp() -> list[dict]:
+    from factory.providers.base import ProviderError
+
+    try:
+        from factory.providers.wangp import list_models
+        return list_models()
+    except (ImportError, OSError, ProviderError, ValueError):
+        return []
+
+
+def _local_candidates(models: list[dict], role: str, project) -> list[dict]:
+    catalog_role = role.removeprefix("audio.")
+    result = []
+    for model in models:
+        if catalog_role not in model.get("roles", []):
+            continue
+        caps = model.get("capabilities") or {}
+        durations = caps.get("allowed_durations") or []
+        reasons = []
+        if model.get("available") is False:
+            reasons.append("Локальная модель недоступна")
+        if role == "video" and durations and project.segment_seconds not in durations:
+            reasons.append(f"Допустимые длительности {durations}")
+        result.append({"model": model["model"], "provider": "wangp", "name": model.get("name"),
+                       "version": model.get("version"), "capabilities": caps,
+                       "status": "local", "execution": "local", "selectable": not reasons,
+                       "price": 0.0, "price_unit": "запрос", "reason": ". ".join(reasons),
+                       "start_end": caps.get("supports_end_frame"), "refs": caps.get("supports_refs")})
+    return result
 
 
 def _card_price(card: dict, provider: str, project) -> tuple[float | None, str]:
@@ -1262,6 +1601,7 @@ def model_roles(project_dir: Path,
         raise WebappError(str(e)) from None
 
     cards = all_cards(Path(knowledge_dir))
+    installed = _installed_wangp() if project.schema_version == 2 else []
     rows = []
     for role, spec in MODEL_ROLES.items():
         if role == "audio.lipsync" and not stage_allowed(card_of_genre, "lipsync"):
@@ -1323,10 +1663,20 @@ def model_roles(project_dir: Path,
                 })
 
         current = _role_current(project, role)
+        if project.schema_version == 2:
+            candidates.extend(_local_candidates(installed, role, project))
+            key = (current["model"], current["provider"])
+            if (current["model"] and current["provider"] in {"wangp", "voicestudio"}
+                    and not any((c["model"], c["provider"]) == key for c in candidates)):
+                candidates.append({**current, "status": "local", "execution": "local", "price": 0.0,
+                                   "price_unit": "запрос", "selectable": False,
+                                   "reason": "Нет подтверждения этой версии в локальном каталоге"})
+        else:
+            candidates = _one_row_per_model(candidates, current)
         rows.append({
             "role": role, "label": spec["label"], "note": spec["note"],
             "current": current,
-            "candidates": sorted(_one_row_per_model(candidates, current),
+            "candidates": sorted(candidates,
                                  key=lambda c: (c["model"], c["provider"] or "")),
         })
     return rows
@@ -1341,24 +1691,34 @@ def set_project_models(project_dir: Path, changes: dict,
     Записать негодную модель значит отложить отказ до момента, когда человек уже
     нажал «снимать».
     """
-    from factory.models import (ModelError, find_card, validate_audio_model,
-                                validate_image_model, validate_video_model)
-
     project_dir = Path(project_dir)
     path = project_dir / "project.json"
     try:
-        project = load_project(path)
-    except (ProjectError, OSError, ValueError) as e:
-        raise WebappError(str(e)) from None
+        with Manifest(project_dir / "manifest.json").edit() as live:
+            project = load_project(path)
+            data = _apply_models(project, changes, knowledge_dir)
+            _project_from_data(data)
+            live.stage_file(path, _brief_bytes(data))
+    except (OSError, ManifestError, ProjectError) as exc:
+        raise WebappError(str(exc)) from None
+    return {"models": data["models"]}
 
-    data = json.loads(path.read_text(encoding="utf-8"))
+
+def _apply_models(project, changes: dict, knowledge_dir) -> dict:
+    from factory.models import all_cards
+
+    data = project.raw
     models = data.setdefault("models", {})
-
-    text = changes.pop("text", None)
+    text = changes.get("text")
     if text is not None:
         models["text"] = _checked_text_choice(text)
+    installed = _installed_wangp() if any(isinstance(c, dict) and c.get("provider") == "wangp"
+                                         and c.get("model") for c in changes.values()) else []
+    cards = all_cards(Path(knowledge_dir)) if any(role != "text" for role in changes) else []
 
     for role, choice in changes.items():
+        if role == "text":
+            continue
         if role not in MODEL_ROLES:
             raise WebappError(
                 f"неизвестная роль {role!r}; известны {sorted(MODEL_ROLES)}")
@@ -1367,19 +1727,22 @@ def set_project_models(project_dir: Path, changes: dict,
         model = str(choice.get("model") or "").strip()
         provider = str(choice.get("provider") or "").strip()
         tier = choice.get("tier") or None
-        if not model or not provider:
+        if not provider or not model and project.schema_version == 1:
             raise WebappError(f"{role}: нужны и model, и provider")
-
-        try:
-            card = find_card(Path(knowledge_dir), model)
-        except (ModelError, OSError) as e:
-            raise WebappError(str(e)) from None
-
-        problems = _role_problems(card, MODEL_ROLES[role], provider, project)
-        if problems:
-            raise WebappError(f"{role}: " + "; ".join(problems))
-
-        entry: dict = {"model": model, "provider": provider}
+        entry: dict = {"model": model or None, "provider": provider}
+        if model and provider == "wangp":
+            candidate = next((row for row in _local_candidates(installed, role, project) if row["model"] == model), None)
+            if candidate is None or not candidate["selectable"]:
+                raise WebappError(f"{role}: {candidate['reason'] if candidate else 'модели нет в локальном каталоге WanGP'}")
+            entry.update(version=candidate["version"], capabilities=candidate["capabilities"])
+        elif model and provider == "voicestudio":
+            raise WebappError("Движок VoiceStudio выбирается отдельно в профиле говорящего")
+        elif model:
+            card = next((card for card in cards if card["id"] == model and provider in (card.get("providers") or {})), None)
+            if card is None:
+                raise WebappError(f"{role}: нет выбранной пары {provider}/{model}")
+            if problems := _role_problems(card, MODEL_ROLES[role], provider, project):
+                raise WebappError(f"{role}: " + "; ".join(problems))
         if tier:
             entry["tier"] = str(tier)
         if role.startswith("audio."):
@@ -1387,16 +1750,7 @@ def set_project_models(project_dir: Path, changes: dict,
         else:
             models[role] = entry
 
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                   encoding="utf-8")
-    try:
-        load_project(tmp)
-    except (ProjectError, OSError, ValueError) as e:
-        tmp.unlink(missing_ok=True)
-        raise WebappError(f"бриф после правки не читается: {e}") from None
-    tmp.replace(path)
-    return {"models": data["models"]}
+    return data
 
 
 # --- окружение -------------------------------------------------------------
@@ -1740,6 +2094,7 @@ def run_text_stage(project_dir: Path, stage_id: str, *, request: str = "",
 def run_text_task(runner, projects_root: Path, project: str, stage_id: str, *,
                   request: str = "", episode: str | None = None,
                   model: str | None = None, engine: str | None = None,
+                  autonomous: bool = False,
                   repo_root: Path | str = Path(".")) -> dict:
     """Текстовая стадия как долгая задача сервера.
 
@@ -1769,9 +2124,12 @@ def run_text_task(runner, projects_root: Path, project: str, stage_id: str, *,
         cmd += ["--engine", engine]
     if request.strip():
         cmd += ["--request", request.strip()]
+    if autonomous:
+        cmd.append("--autonomous")
 
     try:
         return runner.start(cmd, {"kind": "text", "project": project,
+                                  "autonomous": autonomous,
                                   "episode": episode, "stage": stage_id})
     except TaskBusyError as e:
         raise WebappError(str(e)) from None

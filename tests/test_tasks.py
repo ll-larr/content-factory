@@ -4,6 +4,7 @@
 а не вкладке браузера: закрытая вкладка не должна обрывать оплаченную генерацию.
 """
 import sys
+import threading
 import time
 
 import pytest
@@ -33,6 +34,47 @@ def wait_finished(runner, timeout=10.0):
 
 def test_no_task_at_start(runner):
     assert runner.current() is None
+
+
+def test_autonomy_belongs_to_a_single_subprocess(runner):
+    cmd = [sys.executable, "-c", "pass"]
+    runner.start(cmd, {"autonomous": True})
+    assert wait_finished(runner).get("autonomous")
+    runner.start(cmd)
+    assert not wait_finished(runner).get("autonomous")
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_autonomous_transition_stays_busy_and_can_be_cancelled(runner, cancel):
+    entered, proceed, finished = threading.Event(), threading.Event(), threading.Event()
+    cmd = [sys.executable, "-c", "pass"]
+
+    def continue_run(task):
+        if task.get("stage") != "first":
+            return
+        entered.set()
+        try:
+            proceed.wait(5)
+            runner.start(cmd, {"stage": "second", "autonomous": True})
+        finally:
+            finished.set()
+
+    runner.on_finished = continue_run
+    runner.start(cmd, {"stage": "first", "autonomous": True})
+    try:
+        assert entered.wait(5)
+        assert runner.is_running()
+        assert runner.current()["status"] == "running"
+        with pytest.raises(TaskBusyError):
+            runner.start(cmd)
+        if cancel:
+            assert runner.cancel()
+    finally:
+        proceed.set()
+    assert finished.wait(5)
+    last = wait_finished(runner)
+    assert last["stage"] == ("first" if cancel else "second")
+    assert last["status"] == ("cancelled" if cancel else "done")
 
 
 def test_start_returns_running_snapshot(runner):
