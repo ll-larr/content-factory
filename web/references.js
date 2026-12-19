@@ -55,6 +55,7 @@ const FactoryReferences = (() => {
   const requestUrl = (store) => `/api/references?${new URLSearchParams({project: store.project})}`;
   const isRunning = (store, record) => Boolean(record && state.task?.kind === "references" && state.task.project === store.project &&
     state.task.reference_id === record.id && state.task.status === "running");
+  const projectLocked = store => Boolean(productionPanel() && projectBusy(store.project));
 
   function updateCount() {
     const count = state.project ? projects.get(state.project)?.records.filter(active).length ?? 0 : 0;
@@ -99,7 +100,6 @@ const FactoryReferences = (() => {
 
   function analysisDestination(choice) {
     const {engine, model, modelId, effort} = choice;
-    const saved = state.data?.text;
     if (engine === "openrouter") {
       return {title: ["OpenRouter", model?.label || model?.id].filter(Boolean).join(" · "),
         limits: model ? textModelInfo(model) : TEXT_ENGINE_INFO.openrouter.limits,
@@ -112,7 +112,7 @@ const FactoryReferences = (() => {
         problem: model?.supports_images === false ? "Выберите в Codex модель с поддержкой изображений." : ""};
     }
     if (engine === "claude-code") {
-      return {title: ["Claude Code", (saved?.engine === engine && saved.model) || "модель по настройкам CLI"].join(" · "),
+      return {title: ["Claude Code", modelId || "модель по настройкам CLI"].join(" · "),
         limits: TEXT_ENGINE_INFO[engine].limits, problem: ""};
     }
     return {title: "Движок разбора", limits: "", problem: "Выберите доступный движок для разбора референсов."};
@@ -140,11 +140,12 @@ const FactoryReferences = (() => {
     const request = $("#prompt").value?.trim();
     const instructions = draft.instructions ?? record?.instructions ?? "";
     const running = isRunning(store, record);
-    const locked = store.busy || running ? " disabled" : "";
+    const locked = store.busy || running || projectLocked(store) ? " disabled" : "";
     const choice = textSelection();
     const destination = analysisDestination(choice);
     const engineProblem = textSelectionProblem(choice) || destination.problem;
-    const problem = engineProblem || (state.task?.status === "running" && !running ? "Сначала завершите текущую задачу." : "");
+    const problem = engineProblem || ((projectLocked(store) || state.task?.status === "running") && !running
+      ? "Сначала завершите текущую задачу." : "");
     const frames = files.reduce((total, file) => total + file.frames.length, 0);
     const hint = frames ? `${frames} ${plural(frames, "кадр", "кадра", "кадров")}` : "Кадры из набора";
     const message = store.message;
@@ -202,7 +203,7 @@ ${esc(prompt)}</textarea>
           <div><strong>${esc(destination.title)}</strong><p>В запрос войдут ${esc(hint.toLowerCase())} и подсказка. Если поле пустое, модель сама предложит приёмы с учётом формата ${esc(state.data?.aspect || "проекта")}.</p>
             <p>В проекте сохраняются подготовленные кадры. Из видео берутся до 6 кадров без звука.</p>
             ${destination.limits ? `<p>${esc(destination.limits)}</p>` : ""}</div>
-          ${state.text?.engines?.length ? '<button class="linkish" type="button" data-ref-action="engine">Изменить выбор</button>' : ""}
+          ${state.text?.engines?.length ? '<button class="linkish" type="button" data-ref-action="engine">Выбрать модель</button>' : ""}
         </div>
         ${problem ? `<p class="reference-problem" id="references-problem">${esc(problem)}</p>` : ""}
         <div class="reference-actions reference-footer">
@@ -302,38 +303,47 @@ ${esc(prompt)}</textarea>
   }
 
   async function upload(store, files) {
-    if (shown !== store || store.busy) return;
+    if (shown !== store || store.busy || projectLocked(store)) return;
     let record = recordFor(store);
     if (!isDraft(record) || isRunning(store, record)) return;
     const {valid, errors} = checkedFiles(files, maxFiles - (record?.files.length || 0));
+    const versioned = Boolean(productionPanel());
+    const release = versioned && valid.length ? beginProjectAction(store.project) : null;
+    if (versioned && valid.length && !release) return;
     store.message = null;
-    for (const [index, file] of valid.entries()) {
-      startWrite(store, `Загружаем ${index + 1} из ${valid.length} · ${file.name}`);
-      const query = new URLSearchParams({project: store.project, name: file.name});
-      if (record) { query.set("id", record.id); query.set("revision", record.revision); }
-      try {
-        const {reference} = await api(`/api/references/upload?${query}`, {
-          method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: file,
-        });
-        if (!record && store.drafts.has(store.selection)) {
-          store.drafts.set(reference.id, store.drafts.get(store.selection));
-          clearDraft(store, store.selection);
+    try {
+      for (const [index, file] of valid.entries()) {
+        startWrite(store, `Загружаем ${index + 1} из ${valid.length} · ${file.name}`);
+        const query = new URLSearchParams({project: store.project, name: file.name});
+        if (record) { query.set("id", record.id); query.set("revision", record.revision); }
+        try {
+          const {reference} = await api(`/api/references/upload?${query}`, {
+            method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: file,
+          });
+          if (!record && store.drafts.has(store.selection)) {
+            store.drafts.set(reference.id, store.drafts.get(store.selection));
+            clearDraft(store, store.selection);
+          }
+          writeRecord(store, reference);
+          store.selection = reference.id;
+          record = reference;
+        } catch (error) {
+          errors.push(`${file.name} · ${error.message}`);
+          break;
         }
-        writeRecord(store, reference);
-        store.selection = reference.id;
-        record = reference;
-      } catch (error) {
-        errors.push(`${file.name} · ${error.message}`);
-        break;
       }
-    }
-    if (errors.length) store.message = {text: errors.join(". "), error: true};
-    finishWrite(store, errors.length > 0 && valid.length > 0);
+      if (errors.length) store.message = {text: errors.join(". "), error: true};
+      finishWrite(store, errors.length > 0 && valid.length > 0);
+    } finally { release?.(); }
   }
 
   async function changeRecord(store, action, changes = {}) {
     const record = recordFor(store);
-    if (!record || store.busy || isRunning(store, record)) return;
+    if (!record || store.busy || isRunning(store, record) || projectLocked(store)) return;
+    const versioned = Boolean(productionPanel());
+    const release = versioned ? beginProjectAction(store.project, action === "analyze"
+      ? {kind: "references", episode: record.episode} : {}) : null;
+    if (versioned && !release) return;
     store.message = null;
     if (action === "analyze") store.task = null;
     startWrite(store, action === "analyze" ? "Запускаем разбор…" : "Сохраняем изменения…");
@@ -356,6 +366,7 @@ ${esc(prompt)}</textarea>
       store.message = {text: error.message, error: true};
     } finally {
       finishWrite(store, Boolean(store.message?.error));
+      release?.();
     }
   }
 
@@ -404,7 +415,8 @@ ${esc(prompt)}</textarea>
     const draft = store.drafts.get(store.selection) || {};
     const record = recordFor(store);
     const save = $("#references-save");
-    if (save && record) save.disabled = !Object.keys(instructionChanges(record, draft)).length;
+    if (save && record) save.disabled = Boolean(store.busy || projectLocked(store) || isRunning(store, record))
+      || !Object.keys(instructionChanges(record, draft)).length;
     const copy = $("#references-copy");
     if (copy) copy.hidden = Boolean(draft.prompt ?? record?.prompt);
   }
@@ -415,9 +427,8 @@ ${esc(prompt)}</textarea>
     const draft = store.drafts.get(store.selection) || {};
     if (action === "engine") {
       closeDialog();
-      composerView.expanded = true;
-      syncComposerControls();
-      ($("#composer-ctx [aria-pressed='true']:enabled") || $("#composer-ctx [data-engine]:enabled"))?.focus();
+      const model = $("#composer-ctx :is(#text-codex-model, #text-model, #text-claude-model):enabled");
+      (model || $("#composer-provider:enabled") || $("#prompt-help > summary"))?.focus({preventScroll: true});
     } else if (action === "reload") void refresh(store);
     else if (action === "pick") $("#references-files").click();
     else if (action === "copy") {
@@ -489,7 +500,7 @@ ${esc(prompt)}</textarea>
       const zone = event.target.closest("[data-reference-drop]");
       if (!zone || !event.dataTransfer.types.includes("Files")) return;
       event.preventDefault();
-      const locked = store.busy || isRunning(store, recordFor(store));
+      const locked = store.busy || projectLocked(store) || isRunning(store, recordFor(store));
       event.dataTransfer.dropEffect = locked ? "none" : "copy";
       if (!locked) zone.classList.add("dragging");
     });

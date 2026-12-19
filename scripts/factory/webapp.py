@@ -14,18 +14,19 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
 import sys
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Lock
 
-from factory import estimate, keys, references
-from factory.manifest import Manifest, ManifestError
+from factory import estimate, keys, project_edit, references
+from factory.manifest import Manifest, ManifestConflict, ManifestError
 from factory.preprod import (FACT_CHECK_STAGE, STAGE_LABELS, artifact_state, artifact_written,
-                             effective_feedback, episode_ids, episode_ref_ids,
+                             effective_feedback, episode_cast, episode_ids, episode_ref_ids,
                              fact_check_input_problems, next_stage,
-                             project_artifacts, stage_problems, unit_stage, versioned_project)
+                             production_render_current, project_artifacts, stage_problems,
+                             unit_stage, versioned_project)
 from factory.project import (FORMAT_LABELS, LANGUAGES, TEXT_ENGINES, ProjectError,
                              checked_fact_check_choice, checked_text_choice, load_project, unconfigured_models,
                              valid_resolution)
@@ -49,7 +50,7 @@ AWAITING_APPROVAL = ("draft", "stale_self", "stale_deps")
 # и `generate_batch` (потолок трат при `full`): второе имя для той же вещи
 # означало бы, что панель и код спорят о том, кто сейчас за рулём.
 AUTONOMY_MODES = ("checkpoints", "full")
-_ACTIVE_PRODUCTION = {"active", "cancelling", "cancel_requested"}
+_ACTIVE_PRODUCTION = project_edit.ACTIVE_RUN_STATES
 _PRODUCTION_START = Lock()
 
 # Что панель правит в брифе. Список ОДИН и живёт здесь: у сервера был свой, и
@@ -65,20 +66,22 @@ class WebappError(ValueError):
 
 def list_projects(projects_root: Path) -> list[str]:
     """Каталоги, в которых лежит бриф. Папка без project.json — не проект."""
-    root = Path(projects_root)
-    if not root.exists():
-        return []
-    return sorted(p.name for p in root.iterdir()
-                  if (p / "project.json").exists())
+    return list(project_edit.project_names(projects_root))
 
 
-def _artifacts(project_dir: Path) -> list[dict]:
+def project_index(projects_root: Path) -> dict:
+    names = project_edit.project_names(projects_root)
+    return {"projects": list(names), "names": names}
+
+
+def _artifacts(project_dir: Path, episodes: list[str]) -> list[dict]:
     """Текстовые артефакты с состоянием одобрения — тот же список, что у CLI."""
     return [{"path": path.relative_to(project_dir).as_posix(),
              "state": artifact_state(project_dir, path),
              "written": artifact_written(path),
              "feedback": effective_feedback(path)}
-            for path in project_artifacts(project_dir)]
+            for path in project_artifacts(project_dir)
+            if not (path.parent.parent == project_dir / "episodes" and path.parent.name not in episodes)]
 
 
 def project_overview(project_dir: Path,
@@ -94,9 +97,13 @@ def project_overview(project_dir: Path,
     manifest = Manifest(manifest_path)
     items = manifest.data.get("items", {})
     versioned = versioned_project(project_dir)
+    known_episodes = episode_ids(project_dir)
+    genre = genre_summary(project, knowledge_dir)
+    artifacts = _artifacts(project_dir, known_episodes)
 
+    snapshots = {}
     episodes = []
-    for ep in episode_ids(project_dir):
+    for ep in known_episodes:
         refs = episode_ref_ids(project_dir, ep)
         ep_items = [
             {"id": item_id,
@@ -127,21 +134,29 @@ def project_overview(project_dir: Path,
         if versioned:
             from factory.production_plan import build_plan
 
-            plan = build_plan(project_dir, ep)
+            plan = build_plan(project_dir, ep, manifest=manifest)
+            render_current = production_render_current(project_dir, ep, plan, manifest)
+            snapshots[ep] = (plan, render_current)
             summary["production"] = {key: plan[key] for key in (
-                "plan_sha", "mode", "audio_plan_exists", "shots_plan_exists", "problems", "assembly")}
+                "plan_sha", "mode", "audio_plan_exists", "audio_plan_valid", "shots_plan_exists",
+                "problems", "assembly")}
+            summary["production"]["render_current"] = render_current
             summary["production"]["statuses"] = {
                 unit["item_id"]: unit["status"] for unit in plan["units"] if unit["required"]}
             summary["awaiting"] = sum(unit["status"] == "review" for unit in plan["units"] if unit["required"])
+            summary["cast"] = episode_cast(project_dir, ep)
+            summary["next"] = _next_step(next_stage(project_dir, episodes=[ep], snapshots=snapshots),
+                                         project_dir, knowledge_dir, snapshot=plan)
         episodes.append(summary)
 
-    stage = next_stage(project_dir)
+    stage = next_stage(project_dir, episodes=known_episodes, snapshots=snapshots)
+    next_snapshot = snapshots.get(stage[1]) if stage else None
     budget = project.raw.get("budget_usd")
     result = {
         "name": project.name,
         "schema_version": 2 if versioned else 1,
         "type": project.type,
-        "genre": genre_summary(project, knowledge_dir),
+        "genre": genre,
         "format": project.format,
         "format_label": FORMAT_LABELS.get(project.format, project.format),
         "aspect": project.aspect,
@@ -153,8 +168,8 @@ def project_overview(project_dir: Path,
         # которая уже прочитана здесь, — у Project её может не быть, если он
         # загружен не из корня репозитория.
         "visual_mode": project.raw.get(
-            "visual_mode", genre_summary(project, knowledge_dir)["default_visual_mode"]),
-        "visual_modes": genre_summary(project, knowledge_dir)["visual_modes"],
+            "visual_mode", genre["default_visual_mode"]),
+        "visual_modes": genre["visual_modes"],
         "segment_seconds": project.segment_seconds,
         "fps": project.raw.get("fps"),
         "num_frames": project.raw.get("num_frames"),
@@ -172,11 +187,11 @@ def project_overview(project_dir: Path,
         "text": project.text_choice,
         "text_engine_explicit": project.text_engine_explicit,
         "models": project.models,
-        "artifacts": _artifacts(project_dir),
+        "artifacts": artifacts,
         # Тексты, написанные и ждущие ОДОБРЕНИЯ человека. Место у ожидания
         # человека одно — раздел приёмки: кадр и сценарий там равны, разница
         # только в том, чем их принимают.
-        "awaiting_text": [a for a in _artifacts(project_dir)
+        "awaiting_text": [a for a in artifacts
                           if a["written"] and a["state"] in AWAITING_APPROVAL],
         "episodes": episodes,
         # Общий список по проекту дополняет очередь приёмки конкретной серии.
@@ -186,7 +201,7 @@ def project_overview(project_dir: Path,
             for item_id, item in sorted(items.items())
             if item_id.startswith("bible/characters/")
         ],
-        "next": _next_step(stage, project_dir, knowledge_dir),
+        "next": _next_step(stage, project_dir, knowledge_dir, snapshot=next_snapshot[0] if next_snapshot else None),
         "production_run": latest_production_run(project_dir) if versioned else None,
         # Во сколько обойдётся готовое видео — вопрос, который задают ДО
         # раскадровки, и ответ на него у панели есть: длительность из брифа и
@@ -261,7 +276,8 @@ def _episode_duration(project_dir: Path, project, episode: str,
 
 def _next_step(stage: tuple[str, str | None] | None,
                project_dir: Path | None = None,
-               knowledge_dir: Path | str = Path("knowledge")) -> dict | None:
+               knowledge_dir: Path | str = Path("knowledge"), *,
+               snapshot: dict | None = None) -> dict | None:
     """Следующий шаг конвейера вместе с тем, ЧЕМ его запускать.
 
     Резолвер (`preprod.next_stage`) отвечает «что дальше», а панели нужно ещё и
@@ -292,10 +308,10 @@ def _next_step(stage: tuple[str, str | None] | None,
     # без числа подпись «раскадровка» во второй раз читается как «всё заново».
     remaining = None
     if kind == "paid" and project_dir is not None and episode:
-        if versioned_project(project_dir):
+        if snapshot is not None or versioned_project(project_dir):
             from factory.production_plan import build_plan
 
-            plan = build_plan(project_dir, episode)
+            plan = snapshot if snapshot is not None else build_plan(project_dir, episode)
             remaining = sum(unit["required"] and unit_stage(unit) == name and unit["status"] == "ready"
                             for unit in plan["units"])
         else:
@@ -739,6 +755,36 @@ def latest_production_run(project_dir: Path) -> dict | None:
     return get_run(project_dir, recent["run_id"]) if recent else None
 
 
+def check_manual_action(runner, project_dir: Path | None, *, launches: bool = False,
+                        reference_change: bool = False, include_attempts: bool = False) -> None:
+    """Защита операций панели. Внутренние шаги прогона её не вызывают."""
+    if runner.is_running():
+        task = runner.current() or {}
+        task_project = task.get("project")
+        same_project = (project_dir is not None and task_project
+                        and (project_dir.parent / task_project).resolve() == project_dir.resolve())
+        # Разбор референса фиксирует ревизию входа. Ручная правка этого
+        # референса отменяет публикацию анализа с предыдущей ревизией,
+        # а повторный запуск отклоняет TaskRunner.start().
+        concurrent_reference_change = reference_change and task.get("kind") == "references"
+        if (launches or same_project) and not concurrent_reference_change:
+            raise TaskBusyError("Идёт задача. Дождитесь её окончания или остановите её.")
+    if project_dir is not None:
+        manifest = Manifest(project_dir / "manifest.json")
+        if include_attempts:
+            project_edit.check_idle(manifest)
+        else:
+            project_edit.check_no_active_run(manifest)
+
+
+def project_mutation_status(runner, project_dir: Path) -> dict:
+    try:
+        check_manual_action(runner, project_dir, include_attempts=True)
+    except (TaskBusyError, ManifestConflict) as exc:
+        return {"busy": True, "reason": str(exc)}
+    return {"busy": False, "reason": None}
+
+
 def start_production(runner, project_dir: Path, payload: dict) -> dict:
     with _PRODUCTION_START:
         return _start_production(runner, project_dir, payload)
@@ -926,13 +972,14 @@ def genre_summary(project, knowledge_dir: Path | str = Path("knowledge")) -> dic
         # бюджет. Проблему показываем строкой, а не отказом на весь обзор.
         return {"id": project.genre, "label": project.genre,
                 "stages": list(KNOWN_STAGES), "lipsync": True,
-                "has_characters": True, "narrator": False, "fact_check": "none",
+                "has_characters": True, "narrator": False, "fact_check": "none", "requires_research": False,
                 "captions": "shorts_only", "visual_modes": [project.visual_mode],
                 "default_visual_mode": project.visual_mode, "problem": str(e)}
 
     return {"id": card["id"], "label": card["label"], "stages": card["stages"],
             "lipsync": card["lipsync"], "has_characters": card["has_characters"],
             "narrator": card["narrator"], "fact_check": card["fact_check"],
+            "requires_research": bool(card.get("requires_research")),
             "captions": card["captions"], "visual_modes": card["visual_modes"],
             "default_visual_mode": card["default_visual_mode"]}
 
@@ -942,7 +989,8 @@ def set_project_settings(project_dir: Path, changes: dict,
     root = Path(project_dir)
     try:
         with Manifest(root / "manifest.json").edit() as live:
-            data = _apply_settings(root / "project.json", changes, knowledge_dir)
+            data = _apply_settings(root / "project.json", changes, knowledge_dir,
+                                   versioned=live.data.get("schema_version") == 2)
             live.stage_file(root / "project.json", _brief_bytes(data))
     except (OSError, ManifestError, ProjectError) as exc:
         raise WebappError(str(exc)) from None
@@ -954,10 +1002,10 @@ def set_project_settings(project_dir: Path, changes: dict,
 
 
 def _brief_bytes(data: dict) -> bytes:
-    return (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    return project_edit.json_bytes(data)
 
 
-def _apply_settings(path: Path, changes: dict, knowledge_dir) -> dict:
+def _apply_settings(path: Path, changes: dict, knowledge_dir, *, versioned: bool = False) -> dict:
     """Записать в бриф язык и режим кадров.
 
     Правится ТОЧЕЧНО, поверх прочитанного файла: в project.json лежат тема,
@@ -999,11 +1047,12 @@ def _apply_settings(path: Path, changes: dict, knowledge_dir) -> dict:
 
     if "autonomy" in changes:
         mode = changes["autonomy"]
-        if mode not in AUTONOMY_MODES:
+        modes = (*AUTONOMY_MODES, "manual") if versioned or data.get("schema_version") == 2 else AUTONOMY_MODES
+        if mode not in modes:
             raise WebappError(
-                f"неизвестный режим {mode!r}; известны: {list(AUTONOMY_MODES)}")
+                f"неизвестный режим {mode!r}; известны: {list(modes)}")
         data["autonomy"] = mode
-        if mode == "checkpoints" and "bypass_permission" in data:
+        if mode != "full" and "bypass_permission" in data:
             data["bypass_permission"] = False
 
     if "bypass_permission" in changes:
@@ -1149,8 +1198,7 @@ def _default_models() -> dict:
 
 # Что мастер спрашивает и в каких границах. Числа — не вкус, а защита от опечатки
 # в поле ввода: сезон из тысячи серий и ролик на сутки заказывают не мышкой.
-MAX_EPISODES = 200
-MAX_DURATION_SEC = 3 * 60 * 60
+MAX_DURATION_SEC = project_edit.MAX_DURATION_SEC
 
 
 def new_project_options(knowledge_dir: Path | str = Path("knowledge")) -> dict:
@@ -1182,179 +1230,65 @@ def new_project_options(knowledge_dir: Path | str = Path("knowledge")) -> dict:
                     for fid, label in FORMAT_LABELS.items()],
         "languages": [{"id": code, "label": label}
                       for code, label in LANGUAGES.items()],
+        "limits": {"episodes": project_edit.MAX_EPISODES, "duration_sec": MAX_DURATION_SEC},
         "models": _default_models(),
     }
 
 
 def _positive_int(value, field: str, limit: int) -> int:
     try:
-        number = int(value)
-    except (TypeError, ValueError):
-        raise WebappError(f"{field}: нужно целое число, получено {value!r}") from None
-    if number < 1 or number > limit:
-        raise WebappError(f"{field}: допустимо от 1 до {limit}, получено {number}")
-    return number
+        return project_edit.positive_int(value, field, limit)
+    except project_edit.BriefError as exc:
+        raise WebappError(str(exc)) from None
+
+
+def project_edit_form(projects_root: Path | str, name: str,
+                      knowledge_dir: Path | str = Path("knowledge")) -> dict:
+    try:
+        return project_edit.edit_form(projects_root, name, knowledge_dir)
+    except (OSError, ValueError, TypeError) as exc:
+        raise WebappError(str(exc)) from None
+
+
+def project_deletion_info(projects_root: Path | str, name: str) -> dict:
+    try:
+        return project_edit.deletion_info(projects_root, name)
+    except (OSError, project_edit.BriefError) as exc:
+        raise WebappError(str(exc)) from None
+
+
+def edit_project(projects_root: Path | str, name: str, changes: dict, revision: str,
+                 knowledge_dir: Path | str = Path("knowledge"), *,
+                 confirm_archive: str | None = None, runner=None) -> dict:
+    try:
+        with _PRODUCTION_START, (runner.guard_change(name) if runner else nullcontext()):
+            return project_edit.edit(projects_root, name, changes, revision, knowledge_dir,
+                                     confirm_archive=confirm_archive)
+    except ManifestConflict:
+        raise
+    except (OSError, ValueError, TypeError) as exc:
+        raise WebappError(str(exc)) from None
 
 
 def delete_project(projects_root: Path | str, name: str, *,
-                   confirm: str = "") -> dict:
-    """Удалить проект целиком. Необратимо и потому требует точного имени.
-
-    Внутри лежат оплаченные генерации: кадры, отрезки, озвучка. Отменить это
-    нечем — манифест уходит вместе с ними, — поэтому подтверждение не «да», а
-    имя проекта, набранное человеком. Так уже потеряли пилот и дымовой прогон
-    (чистка 2026-09-06), и цена ошибки известна.
-
-    Путь проверяется дважды, как и везде, где строка из браузера становится
-    путём: `is_safe_name` (одно имя, без `..` и слэшей) и `inside` (после
-    разрешения символических ссылок каталог остался внутри `projects/`).
-    """
-    import shutil as _shutil
-
-    projects_root = Path(projects_root)
-    if not is_safe_name(name):
-        raise WebappError(f"негодное имя проекта: {name!r}")
-    project_dir = projects_root / name
-    if not (project_dir / "project.json").is_file():
-        raise WebappError(f"нет проекта {name!r}")
-    if not inside(projects_root, project_dir):
-        raise WebappError(f"каталог {name!r} лежит вне projects/")
-    if confirm != name:
-        raise WebappError(
-            "удаление необратимо: внутри оплаченные генерации. Чтобы "
-            f"подтвердить, введи имя проекта целиком — {name!r}")
-
-    _shutil.rmtree(project_dir)
-    return {"deleted": name}
+                   confirm: str = "", revision: str | None = None, runner=None) -> dict:
+    try:
+        with _PRODUCTION_START, (runner.guard_change(name) if runner else nullcontext()):
+            return project_edit.delete(projects_root, name, confirm=confirm, revision=revision)
+    except ManifestConflict:
+        raise
+    except (OSError, ValueError) as exc:
+        raise WebappError(str(exc)) from None
 
 
 def create_project(projects_root: Path | str, data: dict,
                    knowledge_dir: Path | str = Path("knowledge")) -> dict:
-    """Создать дерево проекта: project.json, manifest.json, bible/, episodes/.
-
-    Скаффолд артефактов делает `preprod.scaffold_project` — тот же, которым
-    работает `factory.py init`: два скаффолдера однажды разошлись бы, и половина
-    проекта зависела бы от того, откуда его завели.
-
-    `type` не спрашивается у человека: он выводится из жанра и формата
-    (`project.type_for`). Легаси-поле, набранное руками, однажды разойдётся с
-    жанром, и никто этого не заметит.
-    """
-    from factory.genres import GenreError, load_genre
-    from factory.preprod import scaffold_project
-    from factory.project import FORMAT_ASPECT, normalize_format, type_for
-
-    name = str(data.get("name") or "").strip()
-    if not name:
-        raise WebappError("имя проекта пустое")
-    # Имя становится именем каталога: та же проверка, что у всех данных,
-    # приходящих из браузера и превращающихся в путь (safety.is_safe_name).
-    if not is_safe_name(name):
-        raise WebappError(
-            f"имя {name!r} не годится как имя папки: без слэшей, точек в начале "
-            "и служебных символов")
-
-    theme = str(data.get("theme") or "").strip()
-    if not theme:
-        raise WebappError("тема проекта пустая: по ней работает вся первая половина")
-
-    genre_id = str(data.get("genre") or "").strip()
     try:
-        card = load_genre(knowledge_dir, genre_id)
-    except GenreError as e:
-        raise WebappError(str(e)) from None
-
-    # Старое имя формата принимается и разворачивается в текущее: бриф, набитый
-    # по прошлой документации, не должен отбиваться на ровном месте.
-    fmt = normalize_format(str(data.get("format") or "").strip())
-    if fmt not in FORMAT_ASPECT:
-        raise WebappError(
-            f"неизвестный формат {fmt!r}; известны: {sorted(FORMAT_ASPECT)}")
-
-    language = str(data.get("language") or "ru")
-    if language not in LANGUAGES:
-        raise WebappError(
-            f"неизвестный язык {language!r}; известны: {sorted(LANGUAGES)}")
-
-    root = Path(projects_root)
-    project_dir = root / name
-    if not inside(root, project_dir):
-        raise WebappError(f"путь проекта выходит за пределы {root}")
-    if project_dir.exists():
-        raise WebappError(
-            f"проект {name!r} уже существует — выбери другое имя или открой его")
-
-    ptype = type_for(card, fmt)
-    brief: dict = {
-        "name": name, "type": ptype, "genre": genre_id, "format": fmt,
-        "theme": theme, "language": language, "schema_version": 2,
-        "models": _default_models(), "autonomy": "checkpoints", "bypass_permission": False,
-        "character_profiles": {}, "voice_profiles": {}, "voice_queue": [],
-    }
-
-    # Обязательные поля брифа зависят от типа, и спрашивать их надо здесь, а не
-    # ловить отказом load_project после того, как каталог уже создан.
-    if ptype in ("series", "animated_series"):
-        brief["episodes"] = _positive_int(
-            data.get("episodes"), "серий", MAX_EPISODES)
-        brief["episode_duration_sec"] = _positive_int(
-            data.get("episode_duration_sec"), "длительность серии",
-            MAX_DURATION_SEC)
-    else:
-        brief["duration_sec"] = _positive_int(
-            data.get("duration_sec"), "длительность", MAX_DURATION_SEC)
-
-    if ptype in ("animated_film", "animated_series"):
-        audience = str(data.get("audience") or "").strip()
-        if not audience:
-            raise WebappError(
-                "рисованному жанру нужна аудитория (например «6-9» или «12+»): "
-                "от неё зависит и текст, и картинка")
-        brief["audience"] = audience
-
-    visual_mode = str(data.get("visual_mode") or "").strip()
-    if visual_mode and visual_mode not in card["visual_modes"]:
-        raise WebappError(
-            f"режим {visual_mode!r} не разрешён жанром {genre_id!r} "
-            f"(разрешены: {card['visual_modes']})")
-    if visual_mode:
-        brief["visual_mode"] = visual_mode
-
-    # `is_safe_name` отвечает только за то, что имя — один компонент пути и не
-    # выводит наружу. Годность его для ФАЙЛОВОЙ СИСТЕМЫ решает она сама: на
-    # Windows двоеточие, звёздочка и имена вроде `con` запрещены, и перечислять
-    # их здесь значило бы держать свою копию правил чужой ОС. Дешевле и честнее
-    # попробовать создать и передать отказ человеку словами.
-    try:
-        project_dir.mkdir(parents=True)
-        (project_dir / "bible").mkdir()
-        (project_dir / "episodes").mkdir()
-    except OSError as e:
-        raise WebappError(
-            f"каталог проекта не создать: {e}. Скорее всего имя {name!r} "
-            "не годится для файловой системы") from None
-    (project_dir / "project.json").write_text(
-        json.dumps(brief, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    # Манифест — память завода. Пустой заводится сразу: иначе первая же платная
-    # стадия создавала бы его молча, и «проект есть, памяти нет» было бы
-    # состоянием, в котором панель ничего не показывает.
-    (project_dir / "manifest.json").write_text(
-        json.dumps({"schema_version": 2, "items": {}}, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8")
-
-    # Бриф должен разбираться СРАЗУ: непригодный project.json, созданный самой
-    # панелью, — это ошибка панели, и обнаружиться она обязана здесь, а не на
-    # первом гейте. Недоделанный каталог при этом убирается: иначе имя занято
-    # проектом, который не открывается, и повторить создание нечем.
-    try:
-        load_project(project_dir / "project.json")
-    except (ProjectError, OSError, ValueError) as e:
-        shutil.rmtree(project_dir, ignore_errors=True)
-        raise WebappError(f"панель собрала непригодный бриф: {e}") from None
-
-    created = scaffold_project(project_dir)
-    return {"project": name, "type": ptype, "genre": genre_id, "format": fmt,
-            "created": ["project.json", "manifest.json"] + created}
+        return project_edit.create(projects_root, data, knowledge_dir)
+    except ManifestConflict:
+        raise
+    except (OSError, ValueError) as exc:
+        raise WebappError(str(exc)) from None
 
 
 # --- модели по ролям -------------------------------------------------------
@@ -1467,6 +1401,7 @@ def _local_candidates(models: list[dict], role: str, project) -> list[dict]:
         result.append({"model": model["model"], "provider": "wangp", "name": model.get("name"),
                        "version": model.get("version"), "capabilities": caps,
                        "status": "local", "execution": "local", "selectable": not reasons,
+                       "local_available": model.get("available"),
                        "price": 0.0, "price_unit": "запрос", "reason": ". ".join(reasons),
                        "start_end": caps.get("supports_end_frame"), "refs": caps.get("supports_refs")})
     return result

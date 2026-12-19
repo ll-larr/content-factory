@@ -33,6 +33,28 @@ def test_budget_mode_gives_10s_segments(tmp_path):
     assert p.segment_seconds == 10
 
 
+def test_retention_mode_defaults_without_rewriting_legacy_brief(tmp_path):
+    path = write(tmp_path, BASE)
+    before = path.read_bytes()
+
+    project = load_project(path)
+
+    assert project.retention_mode == "natural"
+    assert "retention_mode" not in project.raw
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("mode", ["off", "natural", "enhanced", "maximum"])
+def test_retention_mode_reads_supported_values(tmp_path, mode):
+    assert load_project(write(tmp_path, {**BASE, "retention_mode": mode})).retention_mode == mode
+
+
+@pytest.mark.parametrize("mode", ["", "unknown", " natural ", "Natural", None, True, 2, [], {}])
+def test_retention_mode_rejects_invalid_values(tmp_path, mode):
+    with pytest.raises(ProjectError, match="retention_mode"):
+        load_project(write(tmp_path, {**BASE, "retention_mode": mode}))
+
+
 def test_missing_required_field_raises(tmp_path):
     data = {k: v for k, v in BASE.items() if k != "audience"}
     with pytest.raises(ProjectError, match="audience"):

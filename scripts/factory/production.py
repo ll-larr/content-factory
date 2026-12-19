@@ -528,7 +528,8 @@ def start_run(project_dir: Path, episodes, *, grants=(), limit_usd=None,
                "limit_usd": float(limit), "limit_usd_exact": str(limit), "mode": mode,
                "bypass_permission": bypass_permission,
                "status": "active", "started_at": takes._now(), "plan_shas": {},
-               "stage": stage, "item_id": item_id, "bindings": {}, "settings": _settings_sha(project.raw)}
+               "stage": stage, "item_id": item_id, "current_stage": None, "current_episode": None,
+               "bindings": {}, "settings": _settings_sha(project.raw)}
         if mode == "full":
             run["text_files"] = _text_files(root, episodes)
         for episode in episodes:
@@ -577,6 +578,8 @@ def _run_budget(manifest: Manifest, run: dict) -> dict:
 def _run_view(manifest: Manifest, run: dict) -> dict:
     result = {key: deepcopy(value) for key, value in run.items()
               if key not in {"settings", "bindings", "batches", "limit_usd_exact", "text_files"}}
+    for field in ("current_stage", "current_episode"):
+        result[field] = run.get(field) if run["status"] == "active" else None
     result["budget"] = _public_budget(_run_budget(manifest, run))
     result["reservations"] = [
         {key: attempt.get(key) for key in ("attempt_id", "item_id", "episode", "provider", "model",
@@ -636,7 +639,17 @@ def claim_checkpoint(root: Path, run_id: str, episode: str, stage: str | None, i
             elif plan["assembly"]["status"] == "ready":
                 stage = "render"
         run["stage"], run["item_id"] = stage, item_id
+        run.update(current_stage=stage, current_episode=episode if stage else None)
     return _run_view(manifest, run)
+
+
+def set_run_stage(root: Path, run_id: str, stage: str, episode: str | None) -> None:
+    """Записать шаг резолвера до запуска работы, пока действует согласие."""
+    with Manifest(root / "manifest.json").edit() as live:
+        run = _run(live, run_id)
+        if run["status"] != "active" or (episode is not None and episode not in run["episodes"]):
+            raise ProductionConflict("Прогон остановлен или серия вне разрешённого объёма")
+        run.update(current_stage=stage, current_episode=episode)
 
 
 def _verify_bound_artifacts(root: Path, episode: str, binding: dict) -> tuple[dict, dict]:
@@ -1594,8 +1607,8 @@ def cancel_run(project_dir: Path, run_id: str) -> dict:
     requests = []
     with manifest.edit() as live:
         run = _run(live, run_id)
-        if run["status"] == "active":
-            run.update(status="cancelled", finished_at=takes._now())
+        if run["status"] in {"active", "cancelling", "cancel_requested"}:
+            run.update(status="cancelled", current_stage=None, current_episode=None, finished_at=takes._now())
         for attempt in _attempts(live):
             if attempt.get("run_id") == run_id and (attempt["status"] in takes.ACTIVE or attempt["status"] == "published"):
                 _request_cancel(live, attempt["item_id"], attempt)
@@ -1617,7 +1630,8 @@ def finish_run(project_dir: Path, run_id: str, *, status: str = "finished", reas
     with manifest.edit() as live:
         run = _run(live, run_id)
         if run["status"] == "active":
-            run.update(status=status, reason=_safe(reason) if reason else None, finished_at=takes._now())
+            run.update(status=status, reason=_safe(reason) if reason else None, finished_at=takes._now(),
+                       current_stage=None, current_episode=None)
     return _run_view(manifest, run)
 
 

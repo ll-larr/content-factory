@@ -28,6 +28,73 @@ const projectDrafts = new Map();
 const productionPanel = () => state.data?.schema_version === 2 &&
   typeof FactoryProduction !== "undefined" ? FactoryProduction : null;
 const referencesPanel = typeof FactoryReferences === "undefined" ? null : FactoryReferences;
+const productionTasks = new Set(["running", "queued", "cancelling", "cancel_requested"]);
+const productionRuns = new Set(["active", "cancelling", "cancel_requested"]);
+const pendingProjectActions = new Map();
+const refreshingProjects = new Set();
+let taskStatusKnown = false;
+
+const taskIsActive = task => productionTasks.has(task?.status);
+
+function projectBusy(project = state.project) {
+  return Boolean(project && (pendingProjectActions.size || taskIsActive(state.task) || refreshingProjects.has(project)
+    || state.project === project && state.data?.schema_version === 2 &&
+      (!taskStatusKnown || productionRuns.has(state.data.production_run?.status))));
+}
+
+function beginProjectAction(project, details = {}) {
+  if (!project || projectBusy(project)) return null;
+  pendingProjectActions.set(project, details);
+  syncProjectActivity();
+  return () => {
+    pendingProjectActions.delete(project);
+    syncProjectActivity();
+  };
+}
+
+function setBusyControls(root, selector, locked) {
+  if (!root) return;
+  for (const control of $$(selector, root)) {
+    if (locked && !control.disabled) {
+      control.dataset.busyLock = "true";
+      control.disabled = true;
+    } else if (!locked && control.dataset.busyLock) {
+      delete control.dataset.busyLock;
+      control.disabled = false;
+    }
+  }
+}
+
+function syncProjectActivity() {
+  const panel = productionPanel();
+  if (!panel) return;
+  panel.syncActivity();
+  syncComposerActivity();
+  referencesPanel?.sync();
+  setBusyControls($("#tab-mixer"), "input", projectBusy());
+  setBusyControls($("#tab-models"), ".text-settings :is(button[data-text-engine], select, input)", projectBusy());
+}
+
+function renderProjectMode() {
+  const root = $("#project-mode");
+  if (!root) return;
+  root.hidden = !productionPanel();
+  if (root.hidden) return;
+  const mode = FactoryWorkflow.mode(state.data);
+  const running = projectBusy();
+  for (const radio of $$('input[name="project-autonomy"]', root)) {
+    radio.checked = radio.value === mode;
+    radio.disabled = running;
+  }
+  const toggle = $("#bypass-permission");
+  toggle.checked = mode === "full" && state.data.bypass_permission === true;
+  toggle.disabled = running || mode !== "full";
+  const hint = mode === "full"
+    ? "Принимать новые дубли автоматически в пределах согласованных разрешений и лимита."
+    : "Автоматическая приёмка доступна в режиме Авто.";
+  $("#bypass-hint").textContent = hint;
+  $("#project-bypass").title = hint;
+}
 
 // Платные стадии в порядке конвейера. Названия человеческие, id — те, что
 // понимает CLI. Какие из них показывать, решает жанр проекта: у познавательного
@@ -56,7 +123,7 @@ function stagesForProject() {
 async function api(path, options) {
   const res = await fetch(path, options);
   const data = await res.json().catch(() => ({ error: "ответ не разобрать" }));
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  if (!res.ok) throw Object.assign(new Error(data.error || res.statusText), {status: res.status, code: data.code});
   return data;
 }
 
@@ -252,13 +319,28 @@ function selectProject(name) {
   if (typeof FactoryProduction !== "undefined") FactoryProduction.unmount();
 }
 
+let projectIndexRevision = 0;
+
 async function loadProjects() {
-  const { projects } = await api("/api/projects");
+  const revision = projectIndexRevision;
+  const { projects, names = {} } = await api("/api/projects", {cache: "no-store"});
+  // Запрос, начатый до подтверждённого удаления, мог вернуть старый список.
+  if (revision !== projectIndexRevision) return loadProjects();
   if (!projects.includes(state.project)) selectProject(projects[0] || null);
-  $("#projects").innerHTML = projects.map((name) => `<button class="proj" type="button"
-    data-project="${esc(name)}" aria-current="${name === state.project}">
-    <span data-project-icon aria-hidden="true">${icon(name === state.project ? "folder-open" : "folder", 17)}</span>
-    <span class="project-name" title="${esc(name)}">${esc(name)}</span></button>`).join("");
+  closeProjectMenu();
+  $("#projects").innerHTML = projects.map((project) => {
+    const name = Object.hasOwn(names, project) ? names[project] : project;
+    return `<div class="project-card">
+      <button class="proj" type="button" data-project="${esc(project)}" aria-current="false">
+        <span data-project-icon aria-hidden="true"></span>
+        <span class="project-name" title="${esc(name)}">${esc(name)}</span>
+      </button>
+      <button class="icon-btn project-settings" type="button" data-project-settings
+        aria-label="Действия проекта «${esc(name)}»" aria-expanded="false" aria-haspopup="menu"
+        title="Действия проекта">${icon("settings", 16)}</button>
+    </div>`;
+  }).join("");
+  updateProjectSelection();
   if (!projects.length) renderWelcome();
 }
 
@@ -271,14 +353,126 @@ function updateProjectSelection() {
   });
 }
 
-function renderLadder() {
-  const d = state.data;
-  $("#ladder-label").textContent = productionPanel() ? "Производство" : "Стадии";
-  $("#ladder-block").hidden = !state.episode;
-  if (productionPanel()) {
-    $("#ladder").innerHTML = productionPanel().navigation();
+let projectMenu = null;
+
+function watchProjectActivity(session, project, notice, onChange) {
+  let closed = false;
+  let timer;
+  const setStatus = (message) => {
+    if (session.blocked === message) return;
+    session.blocked = message;
+    notice.hidden = !message;
+    notice.textContent = message || "";
+    onChange(Boolean(message));
+  };
+  async function check() {
+    try {
+      const {busy, reason} = await api(`/api/project-status?project=${encodeURIComponent(project)}`);
+      if (!closed) setStatus(busy ? `Проект занят. ${reason}` : null);
+    } catch {
+      // Сервер повторяет проверку при записи. Сохраняем уже полученный запрет.
+      if (!closed && session.blocked === "Проверяем состояние проекта…") setStatus(null);
+    }
+    if (!closed) timer = setTimeout(check, 1500);
+  }
+  session.stopWatching = () => {
+    closed = true;
+    clearTimeout(timer);
+  };
+  setStatus("Проверяем состояние проекта…");
+  void check();
+}
+
+function closeProjectMenu(restoreFocus = false) {
+  if (!projectMenu) return;
+  const {menu, opener} = projectMenu;
+  projectMenu.stopWatching?.();
+  projectMenu = null;
+  menu.remove();
+  opener.setAttribute("aria-expanded", "false");
+  opener.removeAttribute("aria-controls");
+  if (restoreFocus) opener.focus({preventScroll: true});
+}
+
+function openProjectMenu(card, point) {
+  const opener = $("[data-project-settings]", card);
+  const select = $(".proj[data-project]", card);
+  const {project} = select.dataset;
+  closeProjectMenu();
+  const menu = document.createElement("div");
+  menu.className = "project-menu";
+  menu.innerHTML = `
+    <div id="project-menu" role="menu" aria-label="${esc(opener.getAttribute("aria-label"))}">
+      <button type="button" role="menuitem" tabindex="-1" data-project-action="edit">
+        ${icon("pencil", 16)} Редактировать бриф
+      </button>
+      <button type="button" role="menuitem" tabindex="-1" class="project-menu-danger" data-project-action="delete">
+        ${icon("trash-2", 16)} Удалить проект
+      </button>
+    </div>
+    <p class="project-menu-reason" role="status" hidden></p>`;
+  card.appendChild(menu);
+  const items = $$("[role=menuitem]", menu);
+  projectMenu = {menu, opener, project};
+  watchProjectActivity(projectMenu, project, $(".project-menu-reason", menu), (busy) => {
+    for (const item of items) item.setAttribute("aria-disabled", String(busy));
+    const rect = opener.getBoundingClientRect();
+    const left = point?.x ?? rect.right - menu.offsetWidth;
+    const top = point?.y ?? rect.bottom + 5;
+    menu.style.left = `${Math.max(8, Math.min(left, document.documentElement.clientWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(top, document.documentElement.clientHeight - menu.offsetHeight - 8))}px`;
+  });
+  opener.setAttribute("aria-expanded", "true");
+  opener.setAttribute("aria-controls", "project-menu");
+  items[0].focus({preventScroll: true});
+}
+
+rail.addEventListener("contextmenu", (event) => {
+  const card = event.target.closest(".project-card");
+  if (!card || event.target.closest(".project-menu")) return;
+  event.preventDefault();
+  const point = event.clientX || event.clientY ? {x: event.clientX, y: event.clientY} : undefined;
+  openProjectMenu(card, point);
+});
+
+rail.addEventListener("keydown", (event) => {
+  const {key} = event;
+  const card = event.target.closest(".project-card");
+  if (card && (key === "ContextMenu" || (event.shiftKey && key === "F10"))) {
+    event.preventDefault();
+    openProjectMenu(card);
     return;
   }
+  if (!projectMenu) return;
+  if (key === "Escape" || key === "Tab") {
+    closeProjectMenu(true);
+    if (key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    return;
+  }
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(key)) return;
+  const items = $$("[role=menuitem]", projectMenu.menu);
+  const index = items.indexOf(document.activeElement);
+  const direction = key === "ArrowDown" ? 1 : -1;
+  const next = key === "Home" ? 0 : key === "End" ? items.length - 1
+    : (index + direction + items.length) % items.length;
+  event.preventDefault();
+  items[next].focus({preventScroll: true});
+});
+
+rail.addEventListener("scroll", () => closeProjectMenu(), true);
+window.addEventListener("resize", () => closeProjectMenu());
+
+function renderLadder() {
+  const d = state.data;
+  if (productionPanel()) {
+    $("#ladder-block").hidden = true;
+    return;
+  }
+  $("#ladder-label").textContent = "Стадии";
+  $("#ladder-block").hidden = !state.episode;
   const next = d.next?.kind === "paid" ? d.next.run : null;
   const counts = {};
   const ep = currentEpisode();
@@ -376,9 +570,9 @@ function setPipeCount(count) {
 
 function renderPipe() {
   setPipeCount(0);
+  renderProjectMode();
   if (productionPanel()) {
-    productionPanel().mount(state.project, state.episode, state.data);
-    return;
+    return productionPanel().mount(state.project, state.episode, state.data);
   }
   if (typeof FactoryProduction !== "undefined") FactoryProduction.unmount();
   const d = state.data;
@@ -510,7 +704,7 @@ function renderPipe() {
 
     <div class="setting">
       <span class="eyebrow">Проект</span>
-      <button class="btn sm danger ghost" id="delete-project">Удалить проект</button>
+      <button class="btn sm danger ghost" id="delete-project">${icon("trash-2", 16)} Удалить проект</button>
       ${typeof FactoryProduction !== "undefined"
         ? '<button class="btn sm ghost" data-prod="migrate">Перенести дубли в формат 2</button>' : ""}
       <span class="hint-inline muted">удаляет всё дерево вместе с оплаченными
@@ -601,7 +795,9 @@ function durationLine(ep) {
 }
 
 function fitComposer() {
-  $(".composer").hidden = state.tab !== "pipe" || !state.data;
+  const composer = $(".composer");
+  composer.hidden = state.tab !== "pipe" || !state.data;
+  if (composer.hidden) closeComposerMenus();
 }
 
 // Блок проверки фактов: только там, где жанр её требует, — ключа у остальных
@@ -642,7 +838,7 @@ function factCheckBlock(ep) {
       <div class="fc-head">${state_}${meta}${sources}
         ${fc.exists ? `<button class="linkish" id="fc-report">отчёт</button>` : ""}
         ${fc.passed || blocked ? "" : `<button class="btn sm ghost" id="fc-run"
-          ${engineProblem || textLaunching ? "disabled" : ""} data-fc-episode="${esc(ep.id)}"
+          ${engineProblem || textLaunching.has(state.project) ? "disabled" : ""} data-fc-episode="${esc(ep.id)}"
           data-fc-status="fc-engine-status" aria-describedby="fc-detail fc-engine-status"
           >${fc.exists ? "Проверить заново" : "Проверить факты"}</button>`}</div>
       ${fc.passed ? "" : `<p class="note">${esc(why)}</p>`}
@@ -665,27 +861,30 @@ function plural(n, one, few, many) {
 
 // Артефакт открывается той же ручкой, что отдаёт кадры и готовые серии:
 // containment проверяет сервер (`webapp.media_path`), панель только показывает.
-async function showArtifact(rel) {
-  const url = `/media/${encodeURIComponent(state.project)}/${rel}`;
+async function showArtifact(rel, title = "") {
+  const project = state.project;
+  const episode = state.episode;
+  const url = `/media/${encodeURIComponent(project)}/${rel.split("/").map(encodeURIComponent).join("/")}`;
   try {
     const res = await fetch(url);
     if (!res.ok) throw new Error("файл не читается");
     const text = await res.text();
-    openDialog(`<h3 class="mono">${esc(rel)}</h3>
-      <p class="lead">Панель артефакты показывает, но не меняет: правит их
-        стадия или редактор, а status ставит только approve.</p>
+    if (state.project !== project || state.episode !== episode) return;
+    openDialog(`<h3>${esc(title || rel)}</h3>
       <pre class="fc-report">${esc(text)}</pre>`, true);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { if (state.project === project) toast(e.message, true); }
 }
 
 async function showFactCheckReport() {
   const ep = currentEpisode();
   if (!ep || !ep.fact_check) return;
-  const url = `/media/${encodeURIComponent(state.project)}/${ep.fact_check.report}`;
+  const project = state.project;
+  const url = `/media/${encodeURIComponent(project)}/${ep.fact_check.report}`;
   try {
     const res = await fetch(url);
     if (!res.ok) throw new Error("отчёт не читается");
     const text = await res.text();
+    if (state.project !== project || state.episode !== ep.id) return;
     openDialog(`<h3>Отчёт проверки · ${esc(ep.id)}</h3>
       <p class="lead">В отчёте указаны вердикт, источники и версия сценария, к которой относится проверка.</p>
       <pre class="fc-report">${esc(text)}</pre>`, true);
@@ -732,7 +931,7 @@ function renderTask() {
   if (!box) return;
   const t = state.task;
   const references = t?.kind === "references";
-  if (!t || ["production", "audio_preview"].includes(t.kind) || (references && t.project !== state.project)) {
+  if (!t || ["production", "audio_preview", "timeline"].includes(t.kind) || (references && t.project !== state.project)) {
     box.innerHTML = "";
     return;
   }
@@ -763,48 +962,71 @@ function showTask(task) {
   state.task = task;
   renderTask();
   if (previous?.id !== task?.id || previous?.status !== task?.status) referencesPanel?.taskChanged(previous, task);
+  window.FactoryTimeline?.taskChanged?.(previous, task);
+  productionPanel()?.taskChanged(previous, task);
+  syncProjectActivity();
 }
 
 function trackTask(task) {
+  taskStatusKnown = true;
   taskPollRequest++;
   showTask(task);
   clearTimeout(state.poll);
   state.poll = setTimeout(pollTask, 700);
 }
 
-async function pollTask() {
+async function pollTask({hydrate = false} = {}) {
   const request = ++taskPollRequest;
   clearTimeout(state.poll);
   try {
     const { task } = await api("/api/task");
     if (request !== taskPollRequest) return;
-    const wasRunning = state.task?.status === "running" && state.task.id === task?.id;
-    showTask(task);
-    const managedElsewhere = ["production", "audio_preview"].includes(task?.kind);
-    if (task && task.status === "running") {
-      if (!managedElsewhere || referencesPanel?.isOpen()) state.poll = setTimeout(pollTask, 1000);
-    } else if (wasRunning && !managedElsewhere && task.kind !== "references") {
-      // Задача кончилась: перечитываем проект — появились новые единицы.
-      await loadProject();
-      toast(task.status === "done"
-        ? `Стадия ${task.stage} завершена`
-        : `Стадия ${task.stage}: ${task.status}, код ${task.exit_code}`,
-        task.status !== "done");
-      const draft = task.episode
-        ? `episodes/${task.episode}/.last-answer.md` : ".last-answer.md";
-      say(task.status === "done"
-        ? `Готово: <b>${esc(task.stage)}</b>. <button class="linkish"
-             data-artifact="${esc(draft)}">показать ответ целиком</button>`
-        : `Стадия <b>${esc(task.stage)}</b>: ${esc(task.status)}, код ${
-             task.exit_code}. <button class="linkish"
-             data-artifact="${esc(draft)}">показать ответ целиком</button>`,
-        task.status !== "done");
+    taskStatusKnown = true;
+    const previous = state.task;
+    const stopped = taskIsActive(previous) && (task?.id !== previous.id || !taskIsActive(task));
+    const finished = stopped && task && task.id === previous.id;
+    const project = state.project;
+    const versioned = Boolean(productionPanel());
+    const refresh = stopped && !hydrate && previous?.project === project
+      && !["references", "production", "audio_preview", "timeline"].includes(previous.kind);
+    if (refresh && versioned) refreshingProjects.add(project);
+    try {
+      showTask(task);
+      if (refresh) {
+        await loadProject({refreshText: !versioned});
+        if (finished && state.project === project) announceTask(task, versioned);
+      } else if (finished && !hydrate && !versioned && task.kind === "voices") {
+        await loadProject();
+        announceTask(task, false);
+      }
+    } finally {
+      if (refresh && versioned) {
+        refreshingProjects.delete(project);
+        syncProjectActivity();
+      }
     }
   } catch (e) {
     if (request !== taskPollRequest) return;
-    toast(e.message, true);
-    if (state.task?.kind === "references" && state.task.status === "running") state.poll = setTimeout(pollTask, 1500);
+    if (!hydrate && !productionPanel()) toast(e.message, true);
+  } finally {
+    if (request === taskPollRequest && (hydrate || productionPanel() || taskIsActive(state.task))) {
+      state.poll = setTimeout(pollTask, taskIsActive(state.task) ? 1000 : 3500);
+    }
   }
+}
+
+function announceTask(task, versioned) {
+  const label = versioned ? FactoryWorkflow.forStep(task.stage)?.title || task.stage : task.stage;
+  const success = task.status === "done";
+  if (!versioned) toast(success ? `Стадия ${label} завершена`
+    : `Стадия ${label}: ${task.status}, код ${task.exit_code}`, !success);
+  if (versioned && (task.kind !== "text" || task.status === "cancelled")) {
+    $("#composer-say").hidden = true;
+    return;
+  }
+  const draft = task.episode ? `episodes/${task.episode}/.last-answer.md` : ".last-answer.md";
+  say(`${success ? "Готово" : "Стадия завершилась с ошибкой"} · <b>${esc(label)}</b>
+    <button class="linkish" data-artifact="${esc(draft)}">Открыть ответ</button>`, !success);
 }
 
 /* Подтверждение автономного прогона: смета остатка ПО ВСЕМУ проекту и один
@@ -1044,40 +1266,31 @@ const FACT_CHECK_NOTICE = "Codex + Jev. Codex соберёт утвержден�
 const textEngineLabel = (option) => TEXT_ENGINE_INFO[option.name]?.label || option.label || option.name;
 const unavailableTextEngine = (option) => option.reason || "Движок недоступен.";
 const textChoiceSaving = new Set();
+const textLaunching = new Set();
 let textRequest = 0;
-let textLaunching = false;
-const composerMobile = window.matchMedia?.("(max-width: 640px)");
-const composerView = {ready: false, picker: false, expanded: false};
+let claudeModels = null;
+let composerControlsMarkup = "";
+let composerStagesMarkup = "";
+const stageMenu = $("#composer-stages");
+const composerMenus = [stageMenu, $("#prompt-help")];
 
-function syncComposerControls() {
-  const mobile = Boolean(composerMobile?.matches);
-  const visible = composerView.picker && (!mobile || composerView.expanded);
-  const showPicker = composerView.picker && (visible || !composerView.ready);
-  const toggle = $("#composer-toggle");
-  toggle.hidden = !mobile || !composerView.picker;
-  toggle.setAttribute?.("aria-expanded", String(visible));
-  $("#composer-controls").hidden = !visible;
-  $("#prompt-help").hidden = !visible;
-  if (!visible) $("#prompt-help").open = false;
-  $("#composer-title").hidden = mobile && composerView.picker;
-  $("#composer-ctx").hidden = !showPicker;
-  $("#composer-limits").hidden = !showPicker && composerView.picker;
-  $("#composer-options").hidden = !showPicker;
+function closeComposerMenus(except) {
+  for (const menu of composerMenus) {
+    if (menu !== except && menu.open) menu.open = false;
+  }
 }
 
-function reflowComposer() {
-  $("#composer-stages").open = !composerMobile?.matches;
-  syncComposerControls();
+for (const menu of composerMenus) {
+  menu.addEventListener("toggle", () => {
+    if (menu.open) closeComposerMenus(menu);
+    if (menu === stageMenu) renderFactCheckComposer();
+  });
 }
-
-composerMobile?.addEventListener("change", reflowComposer);
-$("#composer-stages").addEventListener("toggle", renderFactCheckComposer);
 $("#prompt").addEventListener("input", renderFactCheckComposer);
-$("#composer-toggle").addEventListener("click", () => {
-  composerView.expanded = !composerView.expanded;
-  if (!composerView.expanded) $("#composer-stages").open = false;
-  syncComposerControls();
-});
+
+function openTextRequest() {
+  $("#prompt").focus({preventScroll: true});
+}
 
 function textRate(value) {
   return Number.isFinite(value) ? money(value) : "";
@@ -1119,24 +1332,28 @@ function codexTextFields(scope, modelId, effort, disabled = "") {
   const efforts = codexEfforts(modelId);
   const project = scope === "project-codex";
   const defaultEffort = model?.default_effort ? ` · ${codexEffortLabel(model.default_effort)}` : "";
-  const modelControl = catalog.length ? `<select class="field" id="${scope}-model"${disabled}>
-      <option value=""${modelId ? "" : " selected"}>По умолчанию</option>
+  const defaultModelLabel = project ? "По умолчанию" : "Из CLI";
+  const effortTitle = effort ? codexEffortLabel(effort) : "По умолчанию" + defaultEffort;
+  const heading = project ? "eyebrow" : "sr-only";
+  const modelControl = catalog.length ? `<select class="field" id="${scope}-model"
+      title="${esc(model?.label || modelId || "Модель из настроек Codex CLI")}"${disabled}>
+      <option value=""${modelId ? "" : " selected"}>${defaultModelLabel}</option>
       ${modelId && !model ? `<option value="${esc(modelId)}" selected>${esc(modelId)} · вне каталога</option>` : ""}
       ${catalog.map(entry => `<option value="${esc(entry.id)}"${entry.id === modelId ? " selected" : ""}>${esc(entry.label || entry.id)}</option>`).join("")}
     </select>` : `<input class="field" type="text" id="${scope}-model" value="${esc(modelId)}"
-      placeholder="По умолчанию или ID" title="Каталог CLI недоступен. Можно указать ID модели."
-      spellcheck="false" autocomplete="off"${disabled}>`;
+      placeholder="${project ? "По умолчанию или ID" : defaultModelLabel}" title="Каталог CLI недоступен. Можно указать ID модели."
+      spellcheck="false" autocomplete="off" maxlength="256"${disabled}>`;
   return `<label class="setting" for="${scope}-model">
-      <span class="eyebrow">Модель Codex</span>
+      <span class="${heading}">Модель Codex</span>
       ${modelControl}
       ${project && !catalog.length ? '<span class="hint-inline muted">Каталог CLI недоступен. Можно указать ID модели.</span>' : ""}
     </label>
     <label class="setting" for="${scope}-effort">
-      <span class="eyebrow">Усилие Codex</span>
-      <select class="field" id="${scope}-effort"${disabled}>
-        <option value=""${effort ? "" : " selected"}>По умолчанию${esc(defaultEffort)}</option>
-        ${effort && !efforts.includes(effort) ? `<option value="${esc(effort)}" selected disabled>${esc(codexEffortLabel(effort))} · сохранено</option>` : ""}
-        ${efforts.map(value => `<option value="${esc(value)}"${value === effort ? " selected" : ""}>${esc(codexEffortLabel(value))}</option>`).join("")}
+      <span class="${heading}">Усилие Codex</span>
+      <select class="field" id="${scope}-effort" title="Усилие Codex · ${esc(effortTitle)}"${disabled}>
+        <option value=""${effort ? "" : " selected"}>${project ? "По умолчанию" + esc(defaultEffort) : "Авто"}</option>
+        ${effort && !efforts.includes(effort) ? `<option value="${esc(effort)}" selected disabled>${esc(project ? codexEffortLabel(effort) + " · сохранено" : effort)}</option>` : ""}
+        ${efforts.map(value => `<option value="${esc(value)}"${value === effort ? " selected" : ""}>${esc(project ? codexEffortLabel(value) : value)}</option>`).join("")}
       </select>
     </label>`;
 }
@@ -1154,22 +1371,27 @@ function projectTextEngine(saved = state.data?.text) {
   return state.data?.text_engine_explicit || saved?.model || saved?.effort ? saved?.engine : null;
 }
 
-function textSelection() {
+function textSelection({projectOnly = false} = {}) {
   const engines = state.text?.engines || [];
   const saved = state.data?.text;
+  const override = projectOnly ? null : state.textOverride;
   const defaultEngine = projectTextEngine(saved) || engines.find(option => option.available)?.name;
-  const engine = state.textOverride?.engine || defaultEngine;
+  const engine = override?.engine || defaultEngine;
   const selected = engines.find(option => option.name === engine);
   const models = state.text?.models || [];
   if (engine === "codex") {
-    const codexOverride = Boolean(state.textOverride?.codexOverride);
-    const configured = codexOverride ? state.textOverride : saved?.engine === engine ? saved : null;
+    const codexOverride = Boolean(override?.codexOverride);
+    const configured = codexOverride ? override : saved?.engine === engine ? saved : null;
     const modelId = configured?.model || null;
     const effort = configured?.effort || null;
     const model = state.text?.codex_models?.find(entry => entry.id === modelId);
     return {engines, engine, selected, models, model, modelId, effort, codexOverride};
   }
-  const modelId = (state.textOverride?.engine === "openrouter" ? state.textOverride.model : null) ||
+  if (engine === "claude-code") {
+    const modelId = (override?.engine === engine && override.model) || (saved?.engine === engine && saved.model) || null;
+    return {engines, engine, selected, models, model: null, modelId, effort: null};
+  }
+  const modelId = (override?.engine === "openrouter" ? override.model : null) ||
     (saved?.engine === "openrouter" ? saved.model : null);
   const model = engine === "openrouter" ? (modelId ? models.find(entry => entry.id === modelId) : models[0]) : null;
   return {engines, engine, selected, models, model, modelId: model?.id || null, effort: null};
@@ -1220,19 +1442,56 @@ function textActionProblem(stageId, choice, episode = state.episode) {
   return textSelectionProblem(choice) || stage?.blocked || "";
 }
 
+function composerLocked() {
+  return textLaunching.has(state.project) || Boolean(productionPanel() && projectBusy());
+}
+
 function renderFactCheckComposer() {
-  const check = state.text?.stages?.some(stage => stage.id === "factcheck");
+  const stages = state.text?.stages || [];
+  const check = stages.some(stage => stage.id === "factcheck");
   const inPrompt = check && guessStage($("#prompt").value || "") === "factcheck";
   const problem = check ? factCheckActionProblem() : "";
   const notice = $("#composer-factcheck");
-  notice.hidden = !check || (!inPrompt && !$("#composer-stages").open);
-  notice.textContent = check ? [FACT_CHECK_NOTICE, problem].filter(Boolean).join(" ") : "";
+  const factCheckText = check ? [FACT_CHECK_NOTICE, problem].filter(Boolean).join(" ") : "";
+  notice.hidden = !check || (!inPrompt && !stageMenu.open);
+  if (notice.textContent !== factCheckText) notice.textContent = factCheckText;
+
+  const regular = stages.filter(stage => stage.id !== "factcheck");
+  const unavailable = textSelectionProblem(textSelection()) || (regular.some(stage => !stage.blocked)
+    ? "" : regular[0]?.blocked || "Текстовые стадии пока недоступны.");
+  const limits = $("#composer-limits");
+  limits.hidden = !unavailable || inPrompt;
+  if (limits.textContent !== unavailable) limits.textContent = unavailable;
+
+  const locked = composerLocked();
   const send = $("#send");
-  send.disabled = textLaunching || (inPrompt ? Boolean(problem) : !composerView.ready);
+  send.disabled = locked || Boolean(inPrompt ? problem : unavailable);
+  const caption = inPrompt ? "Проверить факты" : "Запустить";
+  send.title = locked ? "Дождитесь завершения текущей задачи" : (inPrompt ? problem : unavailable) || caption;
   send.setAttribute?.("aria-describedby", inPrompt ? "composer-factcheck" : "composer-limits");
   const label = send.querySelector?.("[data-send-label]");
-  if (label) label.textContent = inPrompt ? "Проверить факты" : "Запустить";
+  if (label && label.textContent !== caption) label.textContent = caption;
   fitComposer();
+}
+
+function syncComposerActivity() {
+  const stages = $("#text-stages");
+  const blocked = textSelectionProblem(textSelection());
+  const buttons = (state.text?.stages || []).map(stage => {
+    const factcheck = stage.id === "factcheck";
+    const reason = factcheck ? factCheckActionProblem() : blocked || stage.blocked;
+    const title = reason || (factcheck ? FACT_CHECK_NOTICE : (stage.outputs || []).join(", ") || "разговор, файлы не пишутся");
+    return `<button type="button" data-text="${esc(stage.id)}" ${reason ? "disabled" : ""}
+      ${factcheck ? 'aria-describedby="composer-factcheck"' : ""} title="${esc(title)}"
+      >${esc(factcheck ? `${stage.label} · Codex + Jev` : stage.label)}</button>`;
+  }).join("");
+  const markup = buttons || "<p>Текстовые стадии пока недоступны.</p>";
+  if (composerStagesMarkup !== markup) {
+    composerStagesMarkup = markup;
+    stages.innerHTML = markup;
+  }
+  setBusyControls(stages, "button[data-text]", composerLocked());
+  renderFactCheckComposer();
 }
 
 async function loadText() {
@@ -1247,63 +1506,73 @@ async function loadText() {
   if (state.project !== project || request !== textRequest) return;
   state.text = t;
   renderTextComposer();
+  if (claudeModels || !t.engines?.some(option => option.name === "claude-code" && option.available)) return;
+  // Алиасы одинаковы для всех проектов и приходят вместе с настройками моделей.
+  try {
+    const {text} = await api(`/api/models?project=${encodeURIComponent(project)}`);
+    if (Array.isArray(text?.models)) claudeModels = text.models;
+  } catch {
+    // У Claude Code остаётся рабочее значение из проекта или CLI.
+    return;
+  }
+  if (claudeModels && state.project === project && request === textRequest) renderTextComposer();
+}
+
+function composerModelControl({engine, selected, models, model, modelId, effort}) {
+  if (engine === "codex") {
+    return `<div class="composer-codex">${codexTextFields("text-codex", modelId, effort, selected?.available ? "" : " disabled")}</div>`;
+  }
+  if (engine === "openrouter") {
+    return `<select class="field" id="text-model" aria-label="Модель OpenRouter" aria-describedby="composer-limits"
+      title="${esc(model?.label || model?.id || "Модель OpenRouter")}" ${models.length && selected?.available ? "" : "disabled"}>
+      ${model ? "" : `<option value="" selected disabled>${models.length ? "Выберите модель" : "Нет доступных моделей"}</option>`}
+      ${models.map(entry => openRouterModelOption(entry, model?.id)).join("")}</select>`;
+  }
+  if (engine === "claude-code") {
+    const aliases = claudeModels || [];
+    const savedModel = state.data?.text?.engine === engine ? state.data.text.model : null;
+    const choices = [...new Set([savedModel, ...aliases, modelId].filter(Boolean))];
+    return `<select class="field" id="text-claude-model" aria-label="Модель Claude Code"
+      title="${esc(modelId || "Модель из настроек Claude Code")}" ${selected?.available && aliases.length ? "" : "disabled"}>
+      ${savedModel ? "" : `<option value=""${modelId ? "" : " selected"}>Модель CLI</option>`}
+      ${choices.map(id => `<option value="${esc(id)}"${id === modelId ? " selected" : ""}>${esc(id)}</option>`).join("")}</select>`;
+  }
+  return '<select class="field" id="composer-model" aria-label="Текстовая модель" disabled><option>Модель</option></select>';
 }
 
 function renderTextComposer() {
   const choice = textSelection();
-  const {engines, engine, models, model} = choice;
-  const stages = state.text?.stages || [];
+  const {engines, engine, selected, model} = choice;
   const blocked = textSelectionProblem(choice);
-  const needsModel = engine === "openrouter";
-  composerView.ready = !blocked && stages.some(stage => stage.id !== "factcheck" && !stage.blocked);
-  composerView.picker = engines.length > 0;
-
-  $("#text-stages").innerHTML = stages.map(stage => {
-    const factcheck = stage.id === "factcheck";
-    const reason = factcheck ? factCheckActionProblem() : blocked || stage.blocked;
-    const title = reason || (factcheck ? FACT_CHECK_NOTICE : (stage.outputs || []).join(", ") || "разговор, файлы не пишутся");
-    return `<button type="button" data-text="${esc(stage.id)}" ${reason || textLaunching ? "disabled" : ""}
-      ${factcheck ? 'aria-describedby="composer-factcheck"' : ""} title="${esc(title)}"
-      >${esc(factcheck ? `${stage.label} · Codex + Jev` : stage.label)}</button>`;
-  }).join("");
-
-  const focusedEngine = document.activeElement?.dataset?.engine;
-  const focusedControl = document.activeElement?.id;
-  $("#composer-ctx").innerHTML = `
-    <span class="engine-pick" role="group" aria-label="Движок для ручных запросов" aria-describedby="composer-scope">
-      ${engines.map(option => `<button type="button" class="btn sm ghost" aria-pressed="${option.name === engine}"
-        data-engine="${esc(option.name)}" ${option.available ? "" : "disabled"}
-        title="${esc(option.reason || textEngineLabel(option))}">${esc(textEngineLabel(option))}</button>`).join("")}
-      ${needsModel ? `<select id="text-model" aria-label="Модель OpenRouter" aria-describedby="composer-limits"
-        title="${esc(model?.label || model?.id || "Модель OpenRouter")}" ${models.length ? "" : "disabled"}>
-        ${model ? "" : `<option value="" selected disabled>${models.length ? "Выберите модель" : "Нет доступных моделей"}</option>`}
-        ${models.map(entry => openRouterModelOption(entry, model?.id)).join("")}</select>` : ""}
-    </span>
-    ${engine === "codex" ? `<div class="composer-codex">${codexTextFields("text-codex", choice.modelId, choice.effort)}</div>` : ""}`;
-  const limits = $("#composer-limits");
-  limits.classList.toggle("err", !composerView.ready);
-  limits.textContent = blocked || (!composerView.ready
-    ? stages.find(stage => stage.id !== "factcheck" && stage.blocked)?.blocked || "Текстовые стадии пока недоступны."
-    : needsModel ? textModelInfo(model) : TEXT_ENGINE_INFO[engine]?.limits || "");
-  const scope = state.textOverride ? "Выбран для ручных запросов этого проекта."
-    : projectTextEngine() ? "Из настроек проекта. Здесь можно выбрать движок для ручных запросов."
-      : "По доступности. Здесь можно выбрать движок для ручных запросов.";
-  $("#composer-scope").textContent = scope;
+  const markup = `<select class="field" id="composer-provider" aria-label="Движок для ручных запросов"
+    aria-describedby="composer-limits" title="${esc(blocked || (selected ? textEngineLabel(selected) : "Текстовый движок"))}"
+    ${engines.some(option => option.available) ? "" : "disabled"}>
+    ${selected ? "" : `<option value="" selected disabled>${engine ? esc(TEXT_ENGINE_INFO[engine]?.label || engine) : "Движок"}</option>`}
+    ${engines.map(option => `<option value="${esc(option.name)}"${option.name === engine ? " selected" : ""}${option.available ? "" : " disabled"}>
+      ${esc(option.name === "claude-code" ? "Claude" : textEngineLabel(option))}</option>`).join("")}</select>
+    ${composerModelControl(choice)}`;
+  if (composerControlsMarkup !== markup) {
+    const controls = $("#composer-ctx");
+    const focused = controls.contains(document.activeElement) ? document.activeElement.id : null;
+    composerControlsMarkup = markup;
+    controls.innerHTML = markup;
+    if (focused) document.getElementById(focused)?.focus({preventScroll: true});
+  }
+  $("#composer-rate").textContent = blocked || (model && engine === "openrouter"
+    ? textModelInfo(model) : TEXT_ENGINE_INFO[engine]?.limits || "");
+  $("#composer-scope").textContent = "Этот выбор действует для ручных запросов. Автопилот берёт настройки из проекта.";
   $("#composer-engine-issues").innerHTML = textEngineIssues(engines, engine);
   for (const button of $$("[data-fc-episode]")) {
     const problem = factCheckActionProblem(button.dataset.fcEpisode);
-    button.disabled = Boolean(problem) || textLaunching;
+    button.disabled = Boolean(problem) || textLaunching.has(state.project);
     const status = document.getElementById(button.dataset.fcStatus);
     status.textContent = problem;
     status.hidden = !problem;
     if (button.hasAttribute("title")) button.title = problem || FACT_CHECK_NOTICE;
   }
-  syncComposerControls();
-  if (focusedEngine) $(`[data-engine="${CSS.escape(focusedEngine)}"]`)?.focus({preventScroll: true});
-  if (["text-model", "text-codex-model", "text-codex-effort"].includes(focusedControl))
-    $(`#${focusedControl}`)?.focus({preventScroll: true});
   referencesPanel?.sync();
-  renderFactCheckComposer();
+  syncComposerActivity();
+  productionPanel()?.syncActivity();
 }
 
 // `episode` передаётся явно там, где стадия его не имеет: у исследования и
@@ -1321,20 +1590,22 @@ function say(html, bad = false) {
 }
 
 async function runTextStage(stageId, request, episode = state.episode) {
-  if (textLaunching) return false;
   const project = state.project;
+  const versioned = Boolean(productionPanel());
+  if (!project || composerLocked()) return false;
   const choice = textSelection();
   const problem = textActionProblem(stageId, choice, episode);
   if (problem) {
-    composerView.expanded = true;
-    syncComposerControls();
     say(esc(problem), true);
     if ($(".composer").hidden) toast(problem, true);
     return false;
   }
-  textLaunching = true;
-  renderTextComposer();
-  say(`Запускаю <b>${esc(stageId)}</b>${episode ? " · " + esc(episode) : ""}…`);
+  const release = versioned ? beginProjectAction(project, {kind: "text", stage: stageId, episode}) : null;
+  if (versioned && !release) return false;
+  textLaunching.add(project);
+  if (!versioned) renderTextComposer();
+  const label = state.text?.stages?.find(stage => stage.id === stageId)?.label || stageId;
+  say(`Запускаю <b>${esc(label)}</b>${episode ? " · " + esc(episode) : ""}…`);
   try {
     const selection = stageId === "factcheck" && choice.engine !== "codex" ? {engine: "codex"} : textChoicePayload(choice);
     const { task } = await post("/api/text", {
@@ -1342,18 +1613,22 @@ async function runTextStage(stageId, request, episode = state.episode) {
     });
     trackTask(task);
     if (state.project === project) {
-      say(`Идёт <b>${esc(stageId)}</b>${episode ? " · " + esc(episode) : ""} — ход видно в журнале ниже`);
-      // Журнал живёт на вкладке конвейера.
-      $("#task-box")?.scrollIntoView({block: "nearest"});
+      if (versioned) $("#composer-say").hidden = true;
+      else {
+        say(`Идёт <b>${esc(label)}</b>${episode ? " · " + esc(episode) : ""} — ход видно в журнале ниже`);
+        $("#task-box")?.scrollIntoView({block: "nearest"});
+      }
     }
     return true;
   } catch (e) {
+    if (e.status === 409 && versioned) await pollTask({hydrate: true});
     if (state.project === project) say(`Не удалось запустить. ${esc(e.message)}`, true);
     if (state.project !== project || $(".composer").hidden) toast(e.message, true);
     return false;
   } finally {
-    textLaunching = false;
-    renderTextComposer();
+    textLaunching.delete(project);
+    release?.();
+    if (state.project === project) renderTextComposer();
   }
 }
 
@@ -1410,13 +1685,17 @@ async function loadEnvironment() {
 /* ── Загрузка состояния ────────────────────────────── */
 let projectRequest = 0;
 
-async function loadProject() {
+async function loadProject({refreshText = true, verifyTask = false} = {}) {
   if (!state.project) return;
   const project = state.project;
   const request = ++projectRequest;
   try {
     const data = await api(`/api/project/${encodeURIComponent(project)}`);
     if (state.project !== project || request !== projectRequest) return;
+    if (data.schema_version === 2 && (!state.data || verifyTask)) {
+      await pollTask({hydrate: true});
+      if (state.project !== project || request !== projectRequest) return;
+    }
     const previous = state.data?.text;
     if (previous && (previous.engine !== data.text?.engine || previous.model !== data.text?.model ||
         previous.effort !== data.text?.effort || state.data.text_engine_explicit !== data.text_engine_explicit)) {
@@ -1427,15 +1706,19 @@ async function loadProject() {
     void referencesPanel?.refreshProject(project);
     renderLadder();
     renderBudget();
-    renderPipe();
+    const production = renderPipe();
     fitComposer();
-    await loadText();
+    if (refreshText) await loadText();
+    await production;
     if (state.project !== project || request !== projectRequest) return;
     const renderTab = {models: renderModels, voices: renderVoices, mixer: renderMixer}[state.tab];
     await renderTab?.();
+    syncProjectActivity();
   } catch (e) {
-    if (state.project === project && request === projectRequest)
-      $("#tab-pipe").innerHTML = `<div class="empty err">${esc(e.message)}</div>`;
+    if (state.project === project && request === projectRequest) {
+      if (state.data) toast(e.message, true);
+      else $("#tab-pipe").innerHTML = `<div class="empty err">${esc(e.message)}</div>`;
+    }
   }
 }
 
@@ -1706,10 +1989,17 @@ function previewMix(input) {
 }
 
 async function saveMix(body) {
+  const project = state.project;
+  const versioned = Boolean(productionPanel());
+  const release = versioned ? beginProjectAction(project) : null;
+  if (versioned && !release) return;
   try {
-    await post("/api/mixer", { project: state.project, ...body });
+    await post("/api/mixer", { project, ...body });
   } catch (e) { toast(e.message, true); }
-  await renderMixer();
+  finally {
+    try { if (state.project === project) await renderMixer(); }
+    finally { release?.(); }
+  }
 }
 
 function commitMix(input) {
@@ -1839,56 +2129,124 @@ async function generateVoices(presets, model) {
 }
 
 /* ── Мастер нового проекта ─────────────────────────── */
+const projectRetentionModes = [
+  {id: "off", label: "Выключено", description: "История следует брифу без специальных приёмов удержания."},
+  {id: "natural", label: "Естественное", description: "Интерес поддерживают сюжет и естественный темп."},
+  {id: "enhanced", label: "Усиленное", description: "Быстрая завязка. Каждый ответ подводит к следующему вопросу."},
+  {id: "maximum", label: "Максимальное", description: "Интрига с первых секунд, быстрый темп и короткие развязки."},
+];
+const defaultProjectRetentionIndex = 1;
+
+function projectRetentionIndex(mode) {
+  const index = projectRetentionModes.findIndex(({id}) => id === mode);
+  return index < 0 ? defaultProjectRetentionIndex : index;
+}
+
 // Черновик формы живёт здесь, а не в DOM: тело диалога перерисовывается при
 // смене жанра или формата (у сериала спрашивают серии, у метра — длительность),
 // и набранное человеком не должно при этом пропадать.
 const newProjectDefaults = {
   format: "wide_16x9", genre: "animation", name: "", theme: "",
   language: "ru", audience: "", episodes: 6, episode_duration_sec: 60,
-  duration_sec: 300, visual_mode: "",
+  duration_sec: 300, visual_mode: "", retention_mode: projectRetentionModes[defaultProjectRetentionIndex].id,
 };
-const draft = {...newProjectDefaults};
-let newOptions = null;
+const newProjectDraft = {...newProjectDefaults};
+let projectForm = null;
 let projectDialogRequest = 0;
 let creatingProject = false;
 
-async function openNewProject(format, opener) {
+async function openNewProject(format, opener, project = null) {
   const request = ++projectDialogRequest;
-  let options;
+  let newOptions, target;
   try {
-    options = await api("/api/new");
+    [newOptions, target] = await Promise.all([
+      api("/api/new"),
+      project === null ? null : api(`/api/project-edit?project=${encodeURIComponent(project)}`),
+    ]);
   } catch (e) { toast(e.message, true); return; }
-  if (request !== projectDialogRequest || creatingProject) return;
-  newOptions = options;
-  if (options.formats.some((entry) => entry.id === format)) draft.format = format;
+  if (request !== projectDialogRequest || creatingProject || !opener.isConnected || opener.closest("[inert]")) return;
+  const draft = target ? {
+    episodes: 1, duration_sec: target.fields.episode_duration_sec,
+    episode_duration_sec: target.fields.duration_sec, ...target.fields,
+  } : newProjectDraft;
+  draft.retention_mode = projectRetentionModes[projectRetentionIndex(draft.retention_mode)].id;
+  if (newOptions.formats.some((entry) => entry.id === format)) draft.format = format;
+  const session = {newOptions, draft, target, confirmation: null};
   openDialog(`
-    <h3 id="np-title">Новый проект</h3>
-    <p class="lead">Эти параметры определят этапы работы и размер кадра.</p>
+    <h3 id="np-title">${target ? "Настройки проекта" : "Новый проект"}</h3>
+    ${target ? "" : '<p class="lead">Эти параметры определят этапы работы и размер кадра.</p>'}
     <form id="np-form">
-      <div id="np-body"></div>
+      <fieldset id="np-controls">
+        <div id="np-body"></div>
+        <p id="np-warning" class="project-warning" role="status" hidden></p>
+        <div id="np-review" class="project-warning" hidden></div>
+      </fieldset>
+      ${target ? '<p id="np-project-status" class="project-warning" role="status" hidden></p>' : ""}
       <p class="err" id="np-error" role="alert" hidden></p>
       <div class="crow np-actions">
         <button class="btn" type="button" data-close>Отмена</button>
-        <button class="btn primary" id="np-create" type="submit">Создать проект${icon("arrow-right", 16)}</button>
+        <button class="btn primary" id="np-create" type="submit">${target ? "Сохранить бриф" :
+          `Создать проект${icon("arrow-right", 16)}`}</button>
       </div>
-    </form>`, false, false, {opener});
+    </form>`, false, false, {opener, onDismiss: () => {
+      session.stopWatching?.();
+      if (projectForm === session) projectForm = null;
+    }});
+  projectForm = session;
+  if (target) {
+    const submit = $("#np-create");
+    watchProjectActivity(session, target.project, $("#np-project-status"), (busy) => {
+      submit.disabled = creatingProject || busy;
+    });
+  }
   renderNewProject();
+  renderProjectEpisodeWarning();
   if (!window.matchMedia?.("(max-width: 460px), (pointer: coarse)").matches)
     $('[data-np="name"]')?.focus?.({preventScroll: true});
 }
 
+function renderProjectRetention(mode, editing) {
+  const index = projectRetentionIndex(mode);
+  const {label, description} = projectRetentionModes[index];
+  const resetLabel = "Сбросить режим удержания внимания";
+  return `<div class="np-retention">
+    <div class="np-retention-heading">
+      <label for="np-retention">Удержание внимания</label>
+      <strong id="np-retention-value" aria-hidden="true">${label}</strong>
+    </div>
+    <div class="np-retention-slider" data-level="${index}">
+      <div class="np-retention-scale" aria-hidden="true">
+        ${projectRetentionModes.map(() => "<span></span>").join("")}
+        <div class="np-retention-fill"><div class="np-retention-thumb"></div></div>
+      </div>
+      <input id="np-retention" type="range" data-np="retention_mode" min="0" max="${projectRetentionModes.length - 1}"
+        step="1" value="${index}" aria-valuetext="${label}"
+        aria-describedby="np-retention-description${editing ? " np-retention-scope" : ""}">
+    </div>
+    <button class="icon-btn np-retention-reset" id="np-retention-reset" type="button"
+      aria-label="${resetLabel}" title="${resetLabel}">${icon("refresh-cw", 16)}</button>
+    <p class="np-retention-help">
+      <span id="np-retention-description">${description}</span>
+      ${editing ? '<span id="np-retention-scope">Влияет на новые генерации. Готовые материалы сохраняются.</span>' : ""}
+    </p>
+  </div>`;
+}
+
 function renderNewProject() {
+  const {newOptions, draft, target} = projectForm;
   const genre = newOptions.genres.find((g) => g.id === draft.genre)
     || newOptions.genres[0];
   draft.genre = genre.id;
   // Горизонтальный проект — всегда сериал, у которого может быть одна серия:
   // «полный метр» отдельным форматом больше не существует.
   const series = draft.format === "wide_16x9";
-  // Аудиторию требует только рисованный жанр в 16:9 — то же правило, по
-  // которому её требует бриф (REQUIRED_BY_TYPE у animated_*). Спрашивать её у
-  // всех значило бы просить человека придумать поле, которое никто не прочитает.
+  // В варианте редактирования остаётся доступна и необязательная аудитория.
   const needsAudience = genre.animated && draft.format !== "shorts_9x16";
   const modes = genre.visual_modes || [];
+  const limits = newOptions.limits || {episodes: 200, duration_sec: 10800};
+  const maxEpisodes = Math.max(limits.episodes, target?.fields.episodes || 0);
+  const maxDuration = Math.max(limits.duration_sec, target?.fields.duration_sec || 0,
+    target?.fields.episode_duration_sec || 0);
 
   $("#np-body").innerHTML = `<div class="np-fields">
     <label class="fld np-select-main"><span>Формат</span>
@@ -1912,28 +2270,30 @@ function renderNewProject() {
           >${esc(l.label)}</option>`).join("")}</select></label>
 
     <label class="fld np-wide"><span>Тема</span>
-      <textarea data-np="theme" rows="2" placeholder="О чём фильм или ролик?"
+      <textarea data-np="theme" rows="2" placeholder="О чём фильм или ролик? Это поможет модели лучше понять сюжет."
         required>${esc(draft.theme)}</textarea></label>
 
-    ${needsAudience ? `<label class="fld"><span>Аудитория</span>
+    ${needsAudience || target ? `<label class="fld"><span>Аудитория</span>
       <input data-np="audience" value="${esc(draft.audience)}"
-        placeholder="Например, 6–9 или 12+" required></label>` : ""}
+        placeholder="Например, 6–9 или 12+"${needsAudience ? " required" : ""}></label>` : ""}
 
     ${series ? `<label class="fld"><span>Количество серий</span>
-        <input data-np="episodes" type="number" min="1" required value="${esc(draft.episodes)}"></label>
+        <input data-np="episodes" type="number" min="1" max="${maxEpisodes}" required value="${esc(draft.episodes)}"></label>
       <label class="fld"><span>Длительность серии, с</span>
-        <input data-np="episode_duration_sec" type="number" min="1" required
+        <input data-np="episode_duration_sec" type="number" min="1" max="${maxDuration}" required
           value="${esc(draft.episode_duration_sec)}"></label>`
     : `<label class="fld"><span>Длительность, с</span>
-        <input data-np="duration_sec" type="number" min="1" required
+        <input data-np="duration_sec" type="number" min="1" max="${maxDuration}" required
           value="${esc(draft.duration_sec)}"></label>`}
 
-    ${modes.length > 1 ? `<label class="fld"><span>Видеоряд</span>
-      <select data-np="visual_mode">${modes.map((m) =>
+    ${modes.length > 1 || target ? `<label class="fld"><span>Видеоряд</span>
+      <select data-np="visual_mode"${modes.length < 2 ? " disabled" : ""}>${modes.map((m) =>
         `<option value="${esc(m)}"${m === (draft.visual_mode || genre.default_visual_mode)
           ? " selected" : ""}>${m === "stills" ? "Кадры под озвучку"
-          : "Видеоряд"}</option>`).join("")}</select></label>` : ""}
+          : "Видео"}</option>`).join("")}</select></label>` : ""}
     </div>
+
+    ${renderProjectRetention(draft.retention_mode, Boolean(target))}
 
     <p class="np-genre-note">${icon("info", 16)}<span>${genre.has_characters ? "В проекте будут карточки и референсы персонажей."
       : "Для озвучки используется голос диктора."}${
@@ -1942,19 +2302,47 @@ function renderNewProject() {
         : ""}</span></p>`;
 }
 
+function renderProjectEpisodeWarning() {
+  const {draft, target} = projectForm;
+  const count = draft.format === "wide_16x9" ? draft.episodes : 1;
+  const warning = $("#np-warning");
+  warning.hidden = !Number.isInteger(count) || count >= (target?.fields.episodes ?? 1);
+  warning.textContent = warning.hidden ? "" :
+    "Часть серий будет скрыта. Их файлы сохранятся, а серии снова появятся при увеличении числа серий.";
+}
+
+function showProjectArchiveReview(session, review) {
+  session.confirmation = review.confirm_archive;
+  const notice = $("#np-review");
+  notice.innerHTML = `<p>Прежние исходники будут сохранены в папке <code>brief-history</code> внутри проекта.
+    Для выпуска по новому брифу обновите исходники и пройдите приёмку.</p>
+    <details><summary>Исходники для архива (${review.files.length})</summary>
+      <ul>${review.files.map((file) => `<li>${esc(file)}</li>`).join("")}</ul>
+    </details>
+    <label class="project-archive-check"><input id="np-archive-ok" type="checkbox" required>
+      Согласен перенести исходники в архив</label>`;
+  notice.hidden = false;
+  $("#np-create").textContent = "Сохранить и архивировать";
+  $("#np-archive-ok").focus();
+}
+
 async function createProject() {
-  if (creatingProject) return;
+  const session = projectForm;
+  if (creatingProject || !session || session.blocked) return;
+  const {draft, target, confirmation} = session;
   const button = $("#np-create");
+  const controls = $("#np-controls");
   const error = $("#np-error");
   creatingProject = true;
   button.disabled = true;
+  controls.disabled = true;
   error.hidden = true;
   // Горизонтальный проект — всегда сериал, у которого может быть одна серия:
   // «полный метр» отдельным форматом больше не существует.
   const series = draft.format === "wide_16x9";
   const body = { name: draft.name, theme: draft.theme, genre: draft.genre,
                  format: draft.format, language: draft.language,
-                 audience: draft.audience,
+                 audience: draft.audience, retention_mode: draft.retention_mode,
                  visual_mode: draft.visual_mode || "" };
   if (series) {
     body.episodes = draft.episodes;
@@ -1964,18 +2352,39 @@ async function createProject() {
   }
   let made;
   try {
-    made = await post("/api/new", body);
+    made = target ? await post("/api/project-edit", {
+      project: target.project, revision: target.revision, fields: body, confirm_archive: confirmation,
+    }) : await post("/api/new", body);
   } catch (e) {
-    error.textContent = e.message;
-    error.hidden = false;
+    showDialogError(error, e.message);
     return;
   } finally {
     creatingProject = false;
-    button.disabled = false;
+    button.disabled = Boolean(session.blocked);
+    controls.disabled = false;
   }
-  closeDialog(false);
+
+  if (made.review) {
+    if (projectForm === session) showProjectArchiveReview(session, made.review);
+    return;
+  }
+  const wasCurrent = projectForm === session;
+  if (wasCurrent) closeDialog(false);
+  if (target) {
+    try {
+      await loadProjects();
+      if (state.project === made.project) await loadProject();
+      if (wasCurrent && veil.hidden) {
+        const row = $$(".proj[data-project]").find((item) => item.dataset.project === made.project);
+        row?.parentElement.querySelector("[data-project-settings]")?.focus({preventScroll: true});
+      }
+      const archive = made.archive ? ` Исходники перенесены в «${made.archive}».` : "";
+      toast([`Бриф проекта «${made.name}» сохранён.${archive}`, ...made.warnings].join(" "));
+    } catch (e) { toast(`Бриф сохранён. Не удалось обновить проект. ${e.message}`, true); }
+    return;
+  }
   if (drawerOpen) setDrawer(false, false);
-  Object.assign(draft, newProjectDefaults);
+  Object.assign(newProjectDraft, newProjectDefaults);
   selectProject(made.project);
   $("#tab-pipe").innerHTML = '<div class="page-state muted" role="status">Открываем проект…</div>';
   await activateTab("pipe", true);
@@ -2010,11 +2419,13 @@ async function activateTab(name, focusPage = false) {
     page.hidden = !active;
   });
   fitComposer();
+  syncProjectActivity();
   if (changed || focusPage) scrollWorkspace(focusPage);
   if (name === "keys") await renderKeys();
   if (name === "models") await renderModels();
   if (name === "mixer") await renderMixer();
   if (name === "voices") await renderVoices();
+  syncProjectActivity();
 }
 
 document.addEventListener("keydown", (e) => {
@@ -2031,6 +2442,13 @@ document.addEventListener("keydown", (e) => {
     $("#send").click();
     return;
   }
+  const menu = e.key === "Escape" && e.target.closest?.(".composer-menu[open]");
+  if (menu) {
+    e.preventDefault();
+    menu.open = false;
+    menu.querySelector("summary")?.focus({preventScroll: true});
+    return;
+  }
   const tab = e.target.closest?.(".tab");
   if (!tab || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
   const tabs = $$(".tab");
@@ -2044,17 +2462,47 @@ document.addEventListener("keydown", (e) => {
 });
 
 document.addEventListener("submit", (event) => {
-  if (event.target.id !== "np-form") return;
+  if (!["np-form", "dp-form"].includes(event.target.id)) return;
   event.preventDefault();
-  createProject();
+  if (event.target.id === "np-form") createProject();
+  else deleteProject();
 });
 
 document.addEventListener("click", async (e) => {
+  if (!e.target.closest(".composer-menu")) closeComposerMenus();
+  const projectSettings = e.target.closest("[data-project-settings]");
+  if (projectSettings) {
+    if (projectSettings === projectMenu?.opener) closeProjectMenu(true);
+    else openProjectMenu(projectSettings.closest(".project-card"));
+    return;
+  }
+  const projectAction = e.target.closest("[data-project-action]");
+  if (projectAction && projectMenu?.menu.contains(projectAction)) {
+    if (projectMenu.blocked) return;
+    const {project, opener} = projectMenu;
+    closeProjectMenu(true);
+    if (projectAction.dataset.projectAction === "edit") await openNewProject(undefined, opener, project);
+    else await askDeleteProject(project, opener);
+    return;
+  }
+  closeProjectMenu();
+
   const newButton = e.target.closest("[data-new-format], #new-project, [data-open-project]");
   if (newButton) { await openNewProject(newButton.dataset.newFormat, newButton); return; }
+  const editButton = e.target.closest("[data-edit-project]");
+  if (editButton && state.project) { await openNewProject(undefined, editButton, state.project); return; }
+  if (e.target.closest("#np-retention-reset:enabled")) {
+    const slider = $("#np-retention");
+    if (slider.valueAsNumber !== defaultProjectRetentionIndex) {
+      slider.valueAsNumber = defaultProjectRetentionIndex;
+      slider.dispatchEvent(new Event("input", {bubbles: true}));
+    }
+    return;
+  }
 
   const proj = e.target.closest("[data-project]");
   if (proj) {
+    projectDialogRequest++;
     if (drawerOpen) setDrawer(false, false);
     scrollWorkspace(true);
     if (state.project === proj.dataset.project && state.data) return;
@@ -2086,11 +2534,8 @@ document.addEventListener("click", async (e) => {
   const textBtn = e.target.closest("[data-text]");
   if (textBtn) {
     if (textBtn.disabled) return;
-    if (composerMobile?.matches) {
-      const menu = $("#composer-stages");
-      menu.open = false;
-      menu.querySelector("summary")?.focus({preventScroll: true});
-    }
+    stageMenu.open = false;
+    stageMenu.querySelector("summary")?.focus({preventScroll: true});
     await submitTextDraft(textBtn.dataset.text, $("#prompt").value);
     return;
   }
@@ -2105,21 +2550,15 @@ document.addEventListener("click", async (e) => {
   if (genModel) { if (!productionPanel()) await generateVoices(null, genModel.dataset.voiceGenModel); return; }
   if (e.target.closest("#voice-gen-all")) { if (!productionPanel()) await generateVoices(null); return; }
 
-  const engBtn = e.target.closest("[data-engine]");
-  if (engBtn && !engBtn.disabled) {
-    const engine = engBtn.dataset.engine;
-    if (state.textOverride?.engine !== engine) state.textOverride = {engine};
-    renderTextComposer();
-    return;
-  }
   if (e.target.closest("#send")) {
-    const prompt = $("#prompt");
-    const draftText = prompt.value;
+    if (composerLocked()) return;
+    const draftText = $("#prompt").value;
     const text = draftText.trim();
-    if (!text) { say("Опишите задание или выберите текстовую стадию.", true); $("#prompt").focus(); return; }
     const stage = guessStage(text);
     if (!stage) {
-      say("Выберите стадию под полем, чтобы использовать запрос как уточнение.", true);
+      say(text ? "Выберите стадию для этого задания." : "Введите задание или выберите стадию.");
+      stageMenu.open = true;
+      stageMenu.querySelector("summary")?.focus({preventScroll: true});
       return;
     }
     await submitTextDraft(stage, draftText);
@@ -2135,8 +2574,8 @@ document.addEventListener("click", async (e) => {
   const autonomy = e.target.closest("[data-autonomy]");
   if (autonomy) { await saveSettings({ autonomy: autonomy.dataset.autonomy }); return; }
 
-  if (e.target.closest("#delete-project")) { askDeleteProject(); return; }
-  if (e.target.closest("#dp-confirm")) { await deleteProject(); return; }
+  const deleteProjectButton = e.target.closest("#delete-project");
+  if (deleteProjectButton) { await askDeleteProject(state.project, deleteProjectButton); return; }
 
   const stage = e.target.closest("[data-stage]");
   if (stage) { await runStage(stage.dataset.stage); return; }
@@ -2203,48 +2642,144 @@ document.addEventListener("click", async (e) => {
 
   const approve = e.target.closest("[data-approve]");
   if (approve) {
+    if (approve.disabled) return;
+    const project = state.project;
+    const versioned = Boolean(productionPanel());
+    const release = versioned ? beginProjectAction(project) : null;
+    if (versioned && !release) return;
     try {
-      await post("/api/approve", { project: state.project, path: approve.dataset.approve });
-      toast("Одобрено");
-      await loadProject();
-    } catch (err) { toast(err.message, true); }
+      await post("/api/approve", { project, path: approve.dataset.approve });
+      if (state.project === project) {
+        toast("Утверждено");
+        await loadProject({refreshText: !versioned});
+      }
+    } catch (err) {
+      if (err.status === 409 && versioned) await pollTask({hydrate: true});
+      if (state.project === project) toast(err.message, true);
+    } finally { release?.(); }
   }
 });
 
-/* Удаление проекта. Подтверждение — имя целиком, а не «да»: внутри лежат
-   оплаченные генерации, и отменить это нечем. Проверяет имя СЕРВЕР; диалог
-   только не даёт нажать кнопку случайно. */
-function askDeleteProject() {
-  const name = state.project;
-  if (!name) return;
-  openDialog(`<h3>Удалить проект «${esc(name)}»?</h3>
-    <p class="lead">Удаляется всё дерево: бриф, библия, сценарии, манифест и
-      скачанные кадры, отрезки и озвучка. Оплаченные генерации исчезнут вместе
-      с ними, вернуть их нельзя.</p>
-    <div class="fld"><span>Введи имя проекта целиком</span>
-      <input id="dp-name" type="text" autocomplete="off" placeholder="${esc(name)}"></div>
-    <div class="actions">
-      <button class="btn ghost" data-close>Отмена</button><span class="spacer"></span>
-      <button class="btn danger" id="dp-confirm">Удалить навсегда</button>
-    </div>`);
+/* Диалог хранит цель операции независимо от выбранной серии или проекта. */
+let pendingDeletion = null;
+const deletingProjects = new Set();
+
+async function askDeleteProject(project, opener) {
+  if (!project || deletingProjects.has(project)) return;
+  const request = ++projectDialogRequest;
+  const canOpen = () => request === projectDialogRequest && opener.isConnected && !opener.closest("[inert]");
+  let target;
+  try { target = await api(`/api/delete?project=${encodeURIComponent(project)}`); }
+  catch (e) {
+    if (canOpen()) toast(e.message, true);
+    return;
+  }
+  if (!canOpen() || deletingProjects.has(project)) return;
+  const session = {target, opener};
+  openDialog(`<h3>Удалить проект «${esc(target.name)}»?</h3>
+    <p class="lead">Проект вместе со всеми исходниками, оплаченной генерацией и готовыми выпусками
+      будет удалён с диска. Восстановление невозможно.</p>
+    <form id="dp-form">
+      <label class="fld"><span>Введите полное название проекта</span>
+        <input id="dp-name" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+          placeholder="${esc(target.name)}" required></label>
+      <p class="project-warning" id="dp-project-status" role="status" hidden></p>
+      <div class="crow np-actions">
+        <button class="btn" type="button" data-close>Отмена</button>
+        <button class="btn danger" id="dp-confirm" type="submit" disabled>${icon("trash-2", 16)} Удалить навсегда</button>
+      </div>
+    </form>`, false, false, {opener, onDismiss: () => {
+      session.stopWatching?.();
+      if (pendingDeletion === session) pendingDeletion = null;
+    }});
+  pendingDeletion = session;
   const field = $("#dp-name");
-  if (field) field.focus();
+  const submit = $("#dp-confirm");
+  watchProjectActivity(session, target.project, $("#dp-project-status"), (busy) => {
+    if (!deletingProjects.has(target.project)) submit.disabled = busy || field.value !== target.name;
+  });
+  if (!window.matchMedia?.("(max-width: 460px), (pointer: coarse)").matches)
+    field.focus({preventScroll: true});
+}
+
+async function projectMissingFromIndex(project) {
+  try {
+    const index = await api("/api/projects", {cache: "no-store"});
+    return Array.isArray(index?.projects) && !index.projects.includes(project);
+  } catch { return false; }
 }
 
 async function deleteProject() {
-  const name = state.project;
+  const session = pendingDeletion;
+  if (!session || session.blocked) return;
+  const {project, name, revision} = session.target;
+  const field = $("#dp-name");
+  if (deletingProjects.has(project) || field.value !== name) return;
+  const button = $("#dp-confirm");
   const error = $(".dialog-error");
-  const typed = ($("#dp-name") || {}).value || "";
+  const buttonLabel = button.innerHTML;
+  deletingProjects.add(project);
+  button.setAttribute("aria-disabled", "true");
+  button.innerHTML = `${icon("trash-2", 16)} Удаляем…`;
+  field.readOnly = true;
+  error.hidden = true;
+  let warning = "";
   try {
-    await post("/api/delete", { project: name, confirm: typed.trim() });
-    closeDialog(false);
-    selectProject(null);
-    projectDrafts.delete(name);
-    await loadProjects();
-    if (state.project) await loadProject();
-    else await activateTab("pipe", true);
-    toast(`Проект ${name} удалён`);
-  } catch (e) { showDialogError(error, e.message); }
+    const result = await post("/api/delete", {project, revision, confirm: field.value});
+    if (result?.deleted !== project) throw new Error(result?.error || "Сервер не подтвердил удаление проекта.");
+    if (result.cleanup_pending === true) warning = result.warning || "Часть файлов проекта осталась на диске.";
+  } catch (e) {
+    if (!await projectMissingFromIndex(project)) {
+      if (pendingDeletion === session) {
+        button.removeAttribute("aria-disabled");
+        button.innerHTML = buttonLabel;
+        button.disabled = Boolean(session.blocked) || field.value !== name;
+        field.readOnly = false;
+        showDialogError(error, e.message);
+      } else toast(e.message, true);
+      return;
+    }
+    warning = "Удаление файлов с диска не подтверждено.";
+  } finally {
+    deletingProjects.delete(project);
+  }
+
+  await finishProjectDeletion(session, warning);
+}
+
+async function finishProjectDeletion(session, warning) {
+  const {project, name} = session.target;
+  projectIndexRevision++;
+  const wasCurrent = pendingDeletion === session;
+  if (wasCurrent) closeDialog(false);
+
+  if (projectMenu?.project === project) closeProjectMenu();
+  const projects = $$(".proj[data-project]");
+  projects.find(button => button.dataset.project === project)?.closest(".project-card")?.remove();
+  const clearedSelection = state.project === project;
+  if (clearedSelection) {
+    selectProject(projects.find(button => button.dataset.project !== project)?.dataset.project ?? null);
+    updateProjectSelection();
+    if (state.project) {
+      for (const id of ["pipe", "models", "voices", "mixer"])
+        $(`#tab-${id}`).innerHTML = '<div class="page-state muted" role="status">Загружаем проект…</div>';
+      fitComposer();
+    } else {
+      renderWelcome();
+      void activateTab("pipe");
+    }
+  }
+  projectDrafts.delete(project);
+  window.FactoryTimeline?.forgetProject?.(project);
+
+  if (wasCurrent && veil.hidden) {
+    const next = drawerOpen || session.opener.hasAttribute("data-project-settings")
+      ? $('.proj[aria-current="true"]') || $("#new-project") : $("#workspace");
+    next.focus({preventScroll: true});
+  }
+  if (warning) toast(`Проект «${name}» убран из списка. ${warning}`, true);
+  else toast(`Проект «${name}» удалён`);
+  if (clearedSelection && state.project) await loadProject();
 }
 
 /* Выбор движка текста пишется тем же маршрутом, что и модели медиа: вопрос
@@ -2253,6 +2788,9 @@ async function deleteProject() {
 async function saveTextChoice(patch) {
   const project = state.project;
   if (!project || textChoiceSaving.has(project)) return;
+  const versioned = Boolean(productionPanel());
+  const release = versioned ? beginProjectAction(project) : null;
+  if (versioned && !release) return;
   const current = state.textChoice || state.data?.text || {};
   const choice = patch.engine && patch.engine !== current.engine ? {engine: patch.engine} : {...current, ...patch};
   if (choice.engine === "codex") {
@@ -2262,7 +2800,7 @@ async function saveTextChoice(patch) {
   }
   textChoiceSaving.add(project);
   const focused = document.activeElement?.id;
-  const controls = $$(".text-settings :is([data-text-engine], select, input):enabled");
+  const controls = versioned ? [] : $$(".text-settings :is([data-text-engine], select, input):enabled");
   controls.forEach(control => { control.disabled = true; });
   let saved;
   try {
@@ -2285,6 +2823,7 @@ async function saveTextChoice(patch) {
         ["project-codex-model", "project-codex-effort"].includes(focused)) $(`#${focused}`)?.focus({preventScroll: true});
   } finally {
     controls.forEach(control => { if (control.isConnected) control.disabled = false; });
+    release?.();
   }
 }
 
@@ -2298,6 +2837,30 @@ async function saveSettings(changes) {
     // отрезки сниматься не будут, — и всё равно списать за них деньги.
     (saved.warnings || []).forEach((w) => toast(w, true));
   } catch (e) { toast(e.message, true); }
+}
+
+async function saveProductionMode(changes) {
+  if (!productionPanel()) return;
+  const project = state.project;
+  const opener = document.activeElement;
+  const release = beginProjectAction(project);
+  if (!release) { renderProjectMode(); return; }
+  try {
+    const saved = await post("/api/settings", {project, ...changes});
+    if (state.project !== project) return;
+    state.data.autonomy = saved.autonomy;
+    state.data.bypass_permission = saved.bypass_permission;
+    renderPipe();
+    await loadProject({refreshText: false});
+  } catch (error) {
+    if (error.status === 409) await pollTask({hydrate: true});
+    if (state.project === project) toast(error.message, true);
+  } finally {
+    release();
+    renderProjectMode();
+    if (state.project === project && opener?.isConnected && !opener.disabled && document.activeElement === document.body)
+      opener.focus({preventScroll: true});
+  }
 }
 
 /* Принять всё, что ждёт человека в этой серии: и снятые кадры, и написанные
@@ -2370,6 +2933,16 @@ async function showEstimate() {
 }
 
 document.addEventListener("change", async (e) => {
+  if (e.target.name === "project-autonomy" && e.target.checked && productionPanel()) {
+    const autonomy = e.target.value;
+    await saveProductionMode(autonomy === "full" ? {autonomy} : {autonomy, bypass_permission: false});
+    return;
+  }
+  if (e.target.id === "bypass-permission" && productionPanel()) {
+    if (FactoryWorkflow.mode(state.data) !== "full") { renderProjectMode(); return; }
+    await saveProductionMode({bypass_permission: e.target.checked});
+    return;
+  }
   if (e.target.id === "language") await saveSettings({ language: e.target.value });
   if (e.target.id === "episode-seconds") {
     // Секунды и только секунды: бриф хранит их, прогноз считает по ним, и
@@ -2394,8 +2967,17 @@ document.addEventListener("change", async (e) => {
     if (!Number.isFinite(seconds)) { toast("Длительность — целое число секунд", true); return; }
     await saveSettings({ segment_seconds: seconds });
   }
-  if (e.target.id === "text-model") {
-    state.textOverride = {engine: "openrouter", model: e.target.value};
+  if (e.target.id === "composer-provider") {
+    const engine = e.target.value;
+    if (state.text?.engines?.some(option => option.name === engine && option.available)) {
+      state.textOverride = {engine};
+      renderTextComposer();
+    }
+    return;
+  }
+  if (e.target.id === "text-model" || e.target.id === "text-claude-model") {
+    const engine = e.target.id === "text-model" ? "openrouter" : "claude-code";
+    state.textOverride = {engine, model: e.target.value || null};
     renderTextComposer();
     return;
   }
@@ -2439,10 +3021,33 @@ document.addEventListener("change", async (e) => {
 document.addEventListener("input", (e) => {
   const slider = e.target.closest("[data-mix]");
   if (slider) { previewMix(slider); return; }
+  if (e.target.id === "dp-name" && pendingDeletion) {
+    const {blocked, target} = pendingDeletion;
+    if (!deletingProjects.has(target.project))
+      $("#dp-confirm").disabled = Boolean(blocked) || e.target.value !== target.name;
+    return;
+  }
   const field = e.target.closest("[data-np]");
-  if (!field) return;
+  if (!field || !projectForm) return;
   const key = field.dataset.np;
-  draft[key] = field.type === "number" ? Number(field.value) : field.value;
+  const {draft, confirmation} = projectForm;
+  if (key === "retention_mode") {
+    const index = field.valueAsNumber;
+    const {id, label, description} = projectRetentionModes[index];
+    draft[key] = id;
+    field.setAttribute("aria-valuetext", label);
+    field.parentElement.dataset.level = String(index);
+    $("#np-retention-value").textContent = label;
+    $("#np-retention-description").textContent = description;
+  } else {
+    draft[key] = field.type === "number" && field.value ? field.valueAsNumber : field.value;
+  }
+  if (confirmation) {
+    projectForm.confirmation = null;
+    $("#np-review").hidden = true;
+    $("#np-review").replaceChildren();
+    $("#np-create").textContent = "Сохранить бриф";
+  }
   // Жанр и формат меняют состав полей — только они перерисовывают форму.
   if (key === "genre" || key === "format") {
     if (key === "genre") draft.visual_mode = "";
@@ -2450,6 +3055,7 @@ document.addEventListener("input", (e) => {
     renderNewProject();
     if (focused) $(`[data-np="${key}"]`).focus({preventScroll: true});
   }
+  if (key === "format" || key === "episodes") renderProjectEpisodeWarning();
 });
 
 function renderThemeControl() {
@@ -2477,7 +3083,7 @@ async function refreshWorkspace() {
   button.setAttribute("aria-busy", "true");
   try {
     await loadProjects();
-    if (state.project) await loadProject();
+    if (state.project) await loadProject({verifyTask: true});
     else await activateTab(state.tab);
     await loadEnvironment();
   } catch (error) {
@@ -2488,6 +3094,15 @@ async function refreshWorkspace() {
   }
 }
 
+document.addEventListener("visibilitychange", () => {
+  const panel = productionPanel();
+  if (document.visibilityState !== "visible" || !panel) return;
+  taskStatusKnown = false;
+  syncProjectActivity();
+  void pollTask({hydrate: true});
+  void panel.probeRun();
+});
+
 /* ── Старт ─────────────────────────────────────────── */
 (async () => {
   $$("[data-icon]").forEach((element) => {
@@ -2495,12 +3110,11 @@ async function refreshWorkspace() {
   });
   renderThemeControl();
   syncModality();
-  reflowComposer();
   fitComposer();
   try { await loadProjects(); }
   catch (error) { $("#tab-pipe").innerHTML = `<div class="empty err">${esc(error.message)}</div>`; }
   await loadEnvironment();
   await loadProject();
   await loadBalances();
-  await pollTask();          // вдруг задача уже идёт: сервер её пережил
+  if (!productionPanel()) await pollTask();
 })();

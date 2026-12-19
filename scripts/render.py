@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -50,6 +51,13 @@ COMPOSITIONS = {"16x9": "Episode16x9", "9x16": "Episode9x16"}
 def run_node(cmd: list[str], cwd: Path = MONTAGE_DIR) -> int:
     """Выполнить команду Remotion. Вывод идёт напрямую в консоль пользователя:
     рендер длинный, прогресс важнее аккуратного захвата."""
+    if os.environ.get(environment.DESKTOP_FLAG) == "1":
+        command = [str(ROOT / environment.DESKTOP_NODE), str(cwd / environment.REMOTION_CLI), *cmd[1:]]
+        browser = os.environ.get(environment.DESKTOP_BROWSER)
+        if browser and cmd[1] == "render":
+            command.extend([f"--browser-executable={browser}", "--chrome-mode=chrome-for-testing"])
+        return subprocess.run(command, cwd=str(cwd), stdin=subprocess.DEVNULL,
+                              env=environment.desktop_tool_env(ROOT, ROOT / "runtime/cache")).returncode
     npx = shutil.which("npx") or "npx"
     return subprocess.run([npx] + cmd, cwd=str(cwd)).returncode
 

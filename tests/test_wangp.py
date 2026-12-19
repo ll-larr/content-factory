@@ -6,6 +6,7 @@ from pathlib import Path
 import signal
 import sys
 import time
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -42,9 +43,6 @@ class Session:
     def list_model_metadata(self, **kwargs):
         return [{**self.get_model_schema("image-model")["metadata"], "availability": {"available": True}}]
 
-    def get_lora_dir(self, model):
-        return str(self.library / "image")
-
     def list_loras(self, model):
         return {"supported": True, "loras": ["tint.safetensors"]}
 
@@ -55,6 +53,11 @@ class Session:
 
     def close(self):
         pass
+
+
+class SessionWithLoraDir(Session):
+    def get_lora_dir(self, model):
+        return str(self.library / "image")
 
 
 class Job:
@@ -101,7 +104,22 @@ def init(*, root, output_dir, cli_args, console_output, console_isatty):
     assert cli_args[0] == "--offline" and cli_args[1] == "--loras"
     with (root / "init-count").open("a") as count:
         count.write("1")
-    return Session(root, output_dir, Path(cli_args[2]))
+    library = Path(cli_args[2])
+    if (root / "use-runtime-api").is_file():
+        import wgp
+
+        wgp.library = library
+        return Session(root, output_dir, library)
+    return SessionWithLoraDir(root, output_dir, library)
+'''
+
+
+FAKE_WGP = '''
+WanGP_version = "fixture-1"
+
+
+def get_lora_dir(model):
+    return str(library / "image")
 '''
 
 
@@ -122,13 +140,15 @@ def _start(provider):
 
 
 @pytest.fixture
-def worker(tmp_path, monkeypatch):
+def worker(tmp_path, monkeypatch, request):
     from test_production_plan import png
 
     root = tmp_path / "installation"
     (root / "shared").mkdir(parents=True)
-    (root / "wgp.py").write_text('WanGP_version = "fixture-1"\n', encoding="utf-8")
+    (root / "wgp.py").write_text(FAKE_WGP, encoding="utf-8")
     (root / "shared" / "api.py").write_text(FAKE_API, encoding="utf-8")
+    if getattr(request, "param", None) == "runtime":
+        (root / "use-runtime-api").touch()
     png(root / "sample.png")
     library = tmp_path / "weights"
     (library / "image").mkdir(parents=True)
@@ -202,6 +222,7 @@ def test_subprocess_reuses_session_and_recovers_lost_response_and_restart(worker
     assert (root / "init-count").read_text() == "11"
 
 
+@pytest.mark.parametrize("worker", ["session", "runtime"], indirect=True)
 def test_preflight_lora_and_cancel_preserve_final_status(worker):
     provider, root, library = worker
     assert _start(provider)["status"] == "idle"
@@ -284,6 +305,7 @@ def test_queued_job_is_not_replayed_when_the_previous_worker_died(worker):
     assert len(_submitted(root)) == 1
 
 
+@pytest.mark.parametrize("worker", ["session", "runtime"], indirect=True)
 def test_unlisted_lora_under_a_model_directory_is_not_admitted(worker):
     import hashlib
 
@@ -294,7 +316,41 @@ def test_unlisted_lora_under_a_model_directory_is_not_admitted(worker):
     digest = hashlib.sha256(adapter.read_bytes()).hexdigest()
     result = provider.prepare(_unit(lora=[{"file": "image/unlisted.safetensors", "strength": 0.6,
                                            "sha256": digest}]), "unlisted")
-    assert result["problems"]
+    assert "отсутствует в списке" in result["problems"][0]
+
+
+def test_lora_public_directory_takes_precedence_over_the_loaded_runtime(monkeypatch, tmp_path):
+    module = ModuleType("wgp")
+    module.__file__ = str(tmp_path / "wgp.py")
+    module.get_lora_dir = lambda model: pytest.fail("Вызван каталог из wgp.py при наличии метода сессии")
+    monkeypatch.setitem(sys.modules, "wgp", module)
+    session = SimpleNamespace(get_lora_dir=lambda model: Path("weights") / model)
+
+    assert wangp_request.lora_collection(session, "image", tmp_path) == (tmp_path / "weights/image").resolve()
+
+    session.get_lora_dir = lambda model: None
+    with pytest.raises(wangp_request.RequestError, match="не подтвердил каталог LoRA"):
+        wangp_request.lora_collection(session, "image", tmp_path)
+
+
+@pytest.mark.parametrize("origin", [None, "foreign/wgp.py", "installation/copy.py"])
+def test_lora_fallback_requires_the_already_loaded_wgp_from_the_installation(monkeypatch, tmp_path, origin):
+    root = tmp_path / "installation"
+    root.mkdir()
+    (root / "wgp.py").write_text('def get_lora_dir(model):\n    return "weights/image"\n', encoding="utf-8")
+    monkeypatch.syspath_prepend(str(root))
+    if origin is None:
+        monkeypatch.delitem(sys.modules, "wgp", raising=False)
+    else:
+        module = ModuleType("wgp")
+        module.__file__ = str(tmp_path / origin)
+        module.get_lora_dir = lambda model: pytest.fail("Вызван каталог из другого файла")
+        monkeypatch.setitem(sys.modules, "wgp", module)
+
+    with pytest.raises(wangp_request.RequestError, match="не подтвердил каталог LoRA"):
+        wangp_request.lora_collection(object(), "image", root)
+    if origin is None:
+        assert "wgp" not in sys.modules
 
 
 def test_model_requires_exactly_one_reference(worker):

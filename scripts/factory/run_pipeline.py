@@ -253,6 +253,7 @@ def _drive_full(root: Path, run: dict) -> None:
                 raise PipelineError("Подтвердите незавершённые входы серий: " + ", ".join(unfinished))
             return
         stage, episode = step
+        production.set_run_stage(root, run_id, stage, episode)
         plan = build_plan(root, episode) if episode is not None else None
         state = (stage, episode, plan["plan_sha"] if plan else None, frozenset(declined), tuple(
             (unit["item_id"], unit["status"], unit["input_sha"]) for unit in (plan["units"] if plan else [])))

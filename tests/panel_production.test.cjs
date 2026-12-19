@@ -5,7 +5,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const source = fs.readFileSync(path.join(__dirname, "../web/production.js"), "utf8");
+const source = ["workflow.js", "production.js"].map(file =>
+  fs.readFileSync(path.join(__dirname, "../web", file), "utf8")).join("\n");
 const json = (value) => JSON.parse(JSON.stringify(value));
 const project = "Вечерний вокзал";
 
@@ -18,28 +19,53 @@ function blankPlan(episode) {
   };
 }
 
-function fakePanel({plans, edits = {}, overview = {}, history, catalog, textStarted = true, checkProblem = ""} = {}) {
+function fakePanel({plans, edits = {}, overview = {}, history, catalog, worker, textStarted = true, checkProblem = "", textProblem = "",
+    task = null, text = {}, respond, timeline, fullscreenObserver} = {}) {
   const elements = new Map(), handlers = new Map(), reads = [], writes = [], messages = [];
+  const timers = new Map();
+  let nextTimer = 0;
   const veil = {hidden: true};
   const node = (id) => {
     if (!elements.has(id)) elements.set(id, {innerHTML: "", classList: {toggle() {}}});
     return elements.get(id);
   };
+  const pending = new Map(), refreshing = new Set();
+  const app = {project, episode: "ep01", tab: "pipe", text, task};
+  const busy = () => pending.size > 0 || refreshing.size > 0 || app.task?.status === "running";
+  const document = {
+    body: {classList: {add() {}, remove() {}}}, fullscreenElement: null,
+    addEventListener(type, cb) { handlers.set(type, cb); },
+    removeEventListener(type, cb) { if (handlers.get(type) === cb) handlers.delete(type); },
+  };
   const scope = vm.createContext({
-    document: {
-      body: {classList: {add() {}, remove() {}}},
-      addEventListener(type, cb) { handlers.set(type, cb); },
+    document, MutationObserver: fullscreenObserver,
+    URLSearchParams, veil, veilBody: node("veil"), window: {FactoryTimeline: timeline},
+    setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
+    state: app, refreshingProjects: refreshing, pendingProjectActions: pending, taskStatusKnown: true,
+    projectBusy: busy, taskIsActive: value => value?.status === "running",
+    beginProjectAction(name, details) {
+      if (busy()) return null;
+      pending.set(name, details);
+      panel.syncActivity();
+      return () => { pending.delete(name); panel.syncActivity(); };
     },
-    URLSearchParams, veil, veilBody: node("veil"),
-    clearTimeout() {}, setTimeout() {},
-    state: {project, episode: "ep01", tab: "pipe", text: {}},
+    syncProjectActivity: () => panel.syncActivity(),
+    setBusyControls() {}, renderProjectMode() {}, renderFactCheckComposer() {},
+    textSelection() {}, textActionProblem: id => id === "factcheck" ? checkProblem : textProblem,
     $: node, $$: (selector, root) => root?.querySelectorAll?.(selector) || [],
     esc: (value) => String(value ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"})[c]),
     money: (value) => `$${Number(value).toFixed(2)}`,
     openDialog(html) { veil.hidden = false; node("dialog").innerHTML = html; },
     closeDialog() { veil.hidden = true; },
     toast(message) { messages.push(message); },
-    renderTask() {}, fitComposer() {}, factCheckBlock() { return '<div id="factcheck"></div>'; },
+    renderTask() {}, fitComposer() {}, loadProject: async () => mount(),
+    trackTask(task) {
+      const previous = app.task;
+      app.task = task;
+      panel.taskChanged(previous, task);
+      panel.syncActivity();
+    },
     FACT_CHECK_NOTICE: "Codex + Jev. TypeSafe получает утверждения и отрывки, расходуются лимиты обоих сервисов.",
     factCheckServiceProblem: () => checkProblem,
     factCheckActionProblem: () => checkProblem,
@@ -54,12 +80,15 @@ function fakePanel({plans, edits = {}, overview = {}, history, catalog, textStar
       if (pathname.endsWith("/edits")) return {revision: "edits-1", ...edits};
       if (pathname.endsWith("/builds")) return {builds: []};
       if (pathname.endsWith("/history")) return typeof history === "function" ? history() : history;
-      if (pathname.endsWith("/catalog")) return catalog;
+      if (pathname.endsWith("/catalog")) return typeof catalog === "function" ? catalog() : catalog;
+      if (pathname.endsWith("/worker")) return worker();
       if (pathname.endsWith("/run")) return {run: null};
       throw new Error(`Unexpected GET ${route}`);
     },
     async post(route, payload) {
       writes.push([route, json(payload)]);
+      if (route === "/api/production/worker") return worker(payload.operation);
+      if (respond) return respond(route, payload);
       return {run: {run_id: "run-1", status: "active", mode: payload.mode, episodes: payload.episodes}};
     },
     async runTextStage(stage, request, episode) {
@@ -69,11 +98,14 @@ function fakePanel({plans, edits = {}, overview = {}, history, catalog, textStar
   });
   vm.runInContext(source, scope);
   const panel = vm.runInContext("FactoryProduction", scope);
+  const mount = () => panel.mount(project, "ep01", {theme: project, autonomy: "checkpoints", genre: {captions: "shorts_only"},
+    episodes: [{id: "ep01", duration: {target_sec: 40}}, {id: "ep02"}], fps: 24, resolution: "720p",
+    segment_seconds: 4, models: {}, ...overview});
   return {
-    panel, node, reads, writes, messages,
-    mount: () => panel.mount(project, "ep01", {theme: project, autonomy: "checkpoints", genre: {captions: "shorts_only"},
-      episodes: [{id: "ep01", duration: {target_sec: 40}}, {id: "ep02"}], fps: 24, resolution: "720p",
-      segment_seconds: 4, models: {}, ...overview}),
+    panel, node, reads, writes, messages, timers, mount, pending,
+    document, fullscreenChanged: () => handlers.get("fullscreenchange")?.(),
+    setTask: task => scope.trackTask(task),
+    describe: args => vm.runInContext("FactoryWorkflow", scope).describe(args),
     submit: (fields, episodes = [], kind = "launch") => handlers.get("submit")({
       target: {closest: () => form(fields, episodes, kind)}, preventDefault() {}, submitter: {},
     }),
@@ -81,6 +113,15 @@ function fakePanel({plans, edits = {}, overview = {}, history, catalog, textStar
       target: {closest: () => ({dataset: {prod: action, ...data}, closest: () => owner})},
       stopImmediatePropagation() {},
     }),
+    tab: (name) => {
+      scope.state.tab = name;
+      if (name === "models") return panel.models();
+    },
+    tick: () => {
+      const [id, callback] = timers.entries().next().value;
+      timers.delete(id);
+      return callback();
+    },
   };
 }
 
@@ -110,24 +151,160 @@ test("совпадающий ID виден у обоих провайдеров,
   assert.match(switched, />Сохранить пару<\/button>/);
 });
 
-test("пустой проект показывает текстовый шаг и настройки версии 2", async () => {
+const missingWanGP = {model: "local-missing", provider: "wangp", status: "local", execution: "local",
+  local_available: false, selectable: false, reason: "Локальная модель недоступна. Допустимые длительности [5, 10]"};
+const fallbackWanGP = {model: "saved", provider: "wangp", status: "local", execution: "local",
+  selectable: false, reason: "Нет подтверждения этой версии в локальном каталоге"};
+
+function wangpCatalog(status, candidates = []) {
+  return {workers: {wangp: {status, version: "13.141"}}, roles: [
+    {role: "image", label: "Изображения", current: {model: "saved", provider: "wangp"}, candidates},
+    {role: "video", label: "Видео", candidates: []},
+  ]};
+}
+
+test("работающий WanGP без готовых локальных моделей показывает подсказку об установке весов", async () => {
+  const cloud = {provider: "wavespeed", model: "cloud", selectable: true};
+  const browser = fakePanel({catalog: wangpCatalog("idle", [missingWanGP, fallbackWanGP, cloud])});
+  await browser.mount();
+  await browser.tab("models");
+
+  const html = browser.node("#tab-models").innerHTML;
+  assert.match(html, /data-status="idle">Готов к работе/);
+  assert.match(html, /Версия 13\.141/);
+  assert.match(html, /Проверьте или установите веса в WanGP и нажмите «Обновить список»/);
+  assert.match(html, /value="saved" selected disabled/);
+  assert.doesNotMatch(html, /Запустите WanGP/);
+  assert.equal(browser.timers.size, 0);
+  assert.deepEqual(browser.writes, []);
+});
+
+test("подсказка про веса WanGP учитывает готовность процесса и доступность фактических моделей", async () => {
+  const incompatible = {...missingWanGP, model: "incompatible", local_available: true, reason: "Допустимые длительности [5, 10]"};
+  const ready = {...missingWanGP, model: "ready", local_available: true, selectable: true, reason: ""};
+  const cases = [wangpCatalog("idle"), wangpCatalog("idle", [fallbackWanGP]), wangpCatalog("idle", [incompatible]),
+    wangpCatalog("idle", [missingWanGP, incompatible]), wangpCatalog("idle", [missingWanGP, ready]),
+    wangpCatalog("busy", [missingWanGP])];
+  let catalog;
+  const browser = fakePanel({catalog: () => catalog});
+  await browser.mount();
+  for (catalog of cases) {
+    await browser.tab("models");
+    assert.doesNotMatch(browser.node("#tab-models").innerHTML, /Проверьте или установите веса/, JSON.stringify(catalog));
+  }
+});
+
+test("проверка WanGP возобновляется на вкладке и завершается одним обновлением каталога", async () => {
+  let status = "starting";
+  let finishProbe;
+  const browser = fakePanel({catalog: () => wangpCatalog(status), worker: operation => {
+    if (operation) {
+      status = operation === "start" ? "starting" : "stopping";
+      return {status};
+    }
+    return new Promise(resolve => { finishProbe = resolve; });
+  }});
+  const catalogReads = () => browser.reads.filter(route => route.startsWith("/api/production/catalog?")).length;
+  const workerReads = () => browser.reads.filter(route => route.startsWith("/api/production/worker?")).length;
+  await browser.mount();
+  await browser.tab("models");
+  assert.match(browser.node("#tab-models").innerHTML, /data-status="starting"/);
+  assert.equal(browser.timers.size, 1);
+  await browser.tab("pipe");
+  await browser.tick();
+  assert.equal(workerReads(), 0);
+  assert.equal(browser.timers.size, 0);
+
+  await browser.tab("models");
+  assert.equal(browser.timers.size, 1);
+  await browser.click("refresh-models");
+  assert.equal(browser.timers.size, 1);
+  assert.equal(catalogReads(), 3);
+  const probe = browser.tick();
+  const refresh = browser.click("refresh-models");
+  assert.equal(workerReads(), 1);
+  assert.equal(catalogReads(), 3);
+  status = "idle";
+  finishProbe({status});
+  await Promise.all([probe, refresh]);
+  assert.match(browser.node("#tab-models").innerHTML, /data-status="idle"/);
+  assert.equal(catalogReads(), 4);
+  assert.equal(browser.timers.size, 0);
+
+  await browser.click("worker", {operation: "stop"});
+  assert.match(browser.node("#prod-worker").innerHTML, /data-status="stopping"/);
+  assert.equal(browser.timers.size, 1);
+  status = "stopped";
+  await browser.tab("models");
+  assert.match(browser.node("#tab-models").innerHTML, /data-status="stopped"/);
+  assert.match(browser.node("#tab-models").innerHTML, /Запустите WanGP/);
+  assert.equal(browser.timers.size, 0);
+
+  await browser.click("worker", {operation: "start"});
+  assert.match(browser.node("#prod-worker").innerHTML, /data-status="starting"/);
+  assert.equal(browser.timers.size, 1);
+  const starting = browser.tick();
+  status = "idle";
+  finishProbe({status});
+  await starting;
+  assert.match(browser.node("#tab-models").innerHTML, /data-status="idle"/);
+  assert.equal(browser.timers.size, 0);
+});
+
+test("обновление каталога сохраняет черновик пары и убирает подсказку о весах", async () => {
+  const cloud = {provider: "wavespeed", model: "cloud", selectable: true};
+  let candidates = [missingWanGP, fallbackWanGP, cloud];
+  const browser = fakePanel({catalog: () => wangpCatalog("idle", candidates)});
+  await browser.mount();
+  await browser.tab("models");
+
+  const draft = form({provider: {value: "wavespeed"}, model: {value: "cloud"}}, [], "model");
+  draft.dataset.modelRole = "image";
+  const root = browser.node("#tab-models");
+  root.querySelectorAll = selector => selector === "form[data-model-role]" ? [draft] : [];
+  const ready = {...missingWanGP, local_available: true, selectable: true, reason: ""};
+  candidates = [ready, fallbackWanGP, cloud];
+  await browser.click("refresh-models");
+
+  assert.match(root.innerHTML, /value="wavespeed" selected/);
+  assert.match(root.innerHTML, /value="cloud" selected/);
+  assert.doesNotMatch(root.innerHTML, /Проверьте или установите веса/);
+  assert.deepEqual(browser.writes, []);
+});
+
+test("конвейер выбирает шаг показанной серии, настройки открываются отдельно", async () => {
   const browser = fakePanel({overview: {
-    next: {kind: "text", run: "story", episode: "ep02"},
+    next: {kind: "text", run: "script", episode: "ep02"},
+    episodes: [{id: "ep01", duration: {target_sec: 40}, next: {kind: "text", run: "story"}}, {id: "ep02"}],
     languages: [{code: "ru", label: "Русский"}], language: "ru",
   }});
   await browser.mount();
-  assert.match(browser.node("#tab-pipe").innerHTML, /Разработать основу проекта/);
-  assert.match(browser.node("#tab-pipe").innerHTML, /id="factcheck"/);
+  assert.match(browser.node("#prod-content").innerHTML, /Подготовить идею и стиль/);
   assert.doesNotMatch(browser.node("#tab-pipe").innerHTML, /id="run-pipeline"/);
-  const plan = browser.node("#prod-content").innerHTML;
-  assert.match(plan, /name="language"/);
-  assert.match(plan, /name="episode_duration_sec" value="40"/);
-  assert.match(plan, /data-bypass hidden/);
-  assert.match(plan, /id="delete-project"/);
+  assert.match(browser.node("#prod-project-header").innerHTML, /id="delete-project"/);
+  await browser.click("production-settings");
+  const settings = browser.node("dialog").innerHTML;
+  assert.match(settings, /name="segment_seconds"/);
+  assert.match(settings, /data-edit-project>Редактировать бриф/);
+  assert.doesNotMatch(settings, /name="(?:language|visual_mode|episode_duration_sec|autonomy|bypass_permission)"/);
   browser.node("#prompt").value = " Тема сцены ";
-  await browser.click("next-text");
-  assert.deepEqual(browser.writes, [["text-runner", {stage: "story", request: "Тема сцены", episode: "ep02"}]]);
+  await browser.click("next-text", {stepId: "story"});
+  assert.deepEqual(browser.writes, [["text-runner", {stage: "story", request: "Тема сцены", episode: null}]]);
   assert.equal(browser.node("#prompt").value, "");
+});
+
+test("согласование показывает понятные статусы правок и скрывает пустую обратную связь", async () => {
+  const artifacts = [
+    {path: "bible/idea.md", state: "draft", written: true, feedback: "none"},
+    {path: "bible/season-arc.md", state: "draft", written: true, feedback: "pending"},
+    {path: "bible/style-guide.md", state: "draft", written: true, feedback: "recorded"},
+  ];
+  const browser = fakePanel({overview: {artifacts}});
+  await browser.mount();
+  const html = browser.node("#prod-content").innerHTML;
+  assert.match(html, /Есть правки автора/);
+  assert.match(html, /Правки учтены/);
+  assert.doesNotMatch(html, />none</);
 });
 
 test("полный запуск сообщает об отсутствии Jev только для серий, которым нужна проверка", async () => {
@@ -153,7 +330,7 @@ test("текстовый шаг сохраняет черновик при ош�
   const failed = fakePanel({overview, textStarted: false});
   await failed.mount();
   failed.node("#prompt").value = " Уточнение к сценарию ";
-  await failed.click("next-text");
+  await failed.click("next-text", {stepId: "story"});
   assert.equal(failed.node("#prompt").value, " Уточнение к сценарию ");
 
   let markStarted;
@@ -162,14 +339,14 @@ test("текстовый шаг сохраняет черновик при ош�
   await pending.mount();
   const prompt = pending.node("#prompt");
   prompt.value = "Первый текст";
-  const click = pending.click("next-text");
+  const click = pending.click("next-text", {stepId: "story"});
   prompt.value = "Следующее уточнение";
   markStarted(true);
   await click;
   assert.equal(prompt.value, "Следующее уточнение");
 });
 
-test("план показывает готовность и миниатюры принятых материалов без загрузки отрезков", async () => {
+test("этапы показывают миниатюры принятых материалов без загрузки отрезков", async () => {
   const {plan, preview} = blankPlan("ep01");
   const frame = "ep01/storyboard/station";
   const shot = "ep01/segments/arrival";
@@ -182,21 +359,26 @@ test("план показывает готовность и миниатюры �
     {item_id: shot, kind: "segment", role: "video", n: 1, status: "current", current: true, required: true,
       media_dependencies: {start_frame: [frame]}, selected: {file: "take_media/arrival.mp4"}},
     {item_id: "bible/characters/porter", kind: "character_ref", role: "image", character_id: "porter",
-      status: "current", current: true, required: false, selected: {file: portraitFile}},
+      status: "current", current: true, required: true, selected: {file: portraitFile}},
   ];
-  const browser = fakePanel({plans: {ep01: {plan, preview}}, edits: {characters: {porter: {name: "Проводник"}}}});
+  const browser = fakePanel({plans: {ep01: {plan, preview}}, edits: {characters: {porter: {name: "Проводник"}}},
+    overview: {genre: {has_characters: true}}});
   await browser.mount();
 
-  const html = browser.node("#prod-content").innerHTML;
+  await browser.click("step", {stepId: "storyboard_generate"});
   const frameUrl = browser.panel.mediaUrl(project, frameFile);
-  const portraitUrl = browser.panel.mediaUrl(project, portraitFile);
-  assert.match(html, /<progress value="2" max="2"/);
-  assert.equal(html.split(`src="${frameUrl}"`).length - 1, 2, "Кадр виден сам по себе и в строке отрезка");
-  assert.ok(html.includes(`src="${portraitUrl}"`));
-  assert.match(html, /loading="lazy"/);
-  assert.match(html, /Проводник/);
+  assert.ok(browser.node("#prod-content").innerHTML.includes(`src="${frameUrl}"`));
+  await browser.click("step", {stepId: "segments"});
+  const html = browser.node("#prod-content").innerHTML;
+  assert.ok(html.includes(`src="${frameUrl}"`), "Отрезок показывает стартовый кадр");
   assert.match(html, /data-prod="history" data-item="ep01\/segments\/arrival"/);
   assert.doesNotMatch(html, /<(?:audio|video)\b|arrival\.mp4/);
+  await browser.click("step", {stepId: "characters_generate"});
+  const portraitUrl = browser.panel.mediaUrl(project, portraitFile);
+  const portrait = browser.node("#prod-content").innerHTML;
+  assert.ok(portrait.includes(`src="${portraitUrl}"`));
+  assert.match(portrait, /loading="lazy"/);
+  assert.match(portrait, /Проводник/);
   assert.deepEqual(browser.writes, []);
 });
 
@@ -347,6 +529,272 @@ test("смета другой версии плана не открывает з
   assert.match(browser.node("[data-prod-message]").textContent, /план.*изменил|верси.*плана/i);
   await browser.submit({}, ["ep01"]);
   assert.equal(browser.writes.length, 0);
+});
+
+test("ручной режим открывает монтажный стол без сценарных стадий и позволяет посмотреть смету", async () => {
+  const mounts = [];
+  const timeline = {mount: options => mounts.push(options), unmount() {}, setBusy() {}};
+  const browser = fakePanel({timeline, overview: {autonomy: "manual", next: {kind: "text", run: "story"}}});
+  await browser.mount();
+  assert.equal(browser.node("#prod-content").innerHTML, "");
+  assert.equal(mounts[0].manual, true);
+  assert.equal(mounts[0].episode, "ep01");
+  assert.match(browser.node("#prod-navigation").innerHTML, /Монтажный стол/);
+  await browser.click("estimate", {viewOnly: ""});
+  assert.match(browser.node("dialog").innerHTML, /Смета · Ручной/);
+  assert.doesNotMatch(browser.node("#prod-quote").innerHTML, /type="submit"/);
+  await browser.submit({});
+  assert.deepEqual(browser.writes, []);
+});
+
+test("общий монитор остаётся на месте между этапами и материалами, устаревшая сборка не открывается сама", async () => {
+  for (const autonomy of ["checkpoints", "full"]) {
+    const mounts = [], unmounts = [], exits = [];
+    const timeline = {mount: options => mounts.push(options), unmount: root => unmounts.push(root),
+      closeFullscreen: root => exits.push(root), setBusy() {}};
+    const episode = {id: "ep01", final: ["episodes/ep01/final/ep01.mp4"], production: {render_current: true}};
+    const browser = fakePanel({timeline, overview: {autonomy, next: {kind: "text", run: "story"}, episodes: [episode]}});
+    await browser.mount();
+    const root = browser.node("#prod-timeline");
+    assert.equal(root.hidden, false);
+    assert.equal(mounts.length, 1);
+    assert.equal(mounts[0].root, root);
+    assert.equal(mounts[0].manual, false);
+    assert.match(browser.node("#tab-pipe").innerHTML, /id="prod-timeline" hidden><\/div>\s*<div id="prod-content"/);
+    await browser.mount();
+    assert.deepEqual(exits, []);
+    await browser.click("section", {section: "scenes"});
+    assert.deepEqual(exits, [root]);
+    assert.equal(root.hidden, false);
+    assert.equal(mounts.length, 1);
+    episode.production.render_current = false;
+    await browser.click("section", {section: "plan"});
+    assert.equal(root.hidden, true);
+    assert.deepEqual(unmounts, [root]);
+    await browser.click("step", {stepId: "render"});
+    assert.equal(root.hidden, false);
+    assert.equal(mounts.length, 2);
+  }
+});
+
+test("текущий шаг освобождает первый экран, а открытый полноэкранный просмотр продолжается до выхода", async () => {
+  for (const mode of ["native", "fallback"]) {
+    const mounts = [], unmounts = [];
+    let update, observing = false, focusReturns = 0;
+    class FullscreenObserver {
+      constructor(callback) { update = callback; }
+      observe() { observing = true; }
+      disconnect() { observing = false; }
+    }
+    const timeline = {mount: options => mounts.push(options), unmount: root => unmounts.push(root),
+      closeFullscreen() {}, setBusy() {}};
+    const {plan, preview} = blankPlan("ep01");
+    const audio = {kind: "audio_unit", item_id: "ep01/audio/music", status: "current", required: true, current: true};
+    Object.assign(plan, {mode: "stills", shots_plan_exists: true, audio_plan_exists: true,
+      units: [audio], assembly: {status: "ready"}});
+    const artifacts = ["bible/idea.md", "bible/season-arc.md", "bible/style-guide.md", "episodes/ep01/script.md"]
+      .map(path => ({path, state: "approved", written: true}));
+    const episode = {id: "ep01", next: null, final: ["episodes/ep01/final/ep01.mp4"], production: {render_current: true}};
+    const browser = fakePanel({timeline, fullscreenObserver: FullscreenObserver, plans: {ep01: {plan, preview}},
+      overview: {autonomy: "full", artifacts, episodes: [episode]}});
+    await browser.mount();
+    const root = browser.node("#prod-timeline");
+    assert.equal(root.hidden, false);
+
+    browser.setTask({id: "audio-job", project, kind: "stage", stage: "audio", episode: "ep01", status: "running"});
+    assert.equal(root.hidden, true);
+    assert.deepEqual(unmounts, [root]);
+    assert.match(browser.node("#prod-content").innerHTML, /data-step-id="audio"\s+data-step-state="running"\s+aria-pressed="true"/);
+    browser.setTask(null);
+    assert.equal(root.hidden, false);
+
+    const monitor = {dataset: {}}, video = {};
+    root.querySelector = selector => selector === ".tl-monitor" ? monitor : null;
+    root.contains = node => node === video;
+    browser.node("#workflow-step-title").focus = () => { focusReturns++; };
+    if (mode === "native") browser.document.fullscreenElement = video;
+    else monitor.dataset.fullscreen = mode;
+    audio.status = "review";
+    episode.next = {kind: "waiting", stage: "production_review"};
+    const opened = mounts.length;
+    await browser.mount();
+    assert.equal(root.hidden, false);
+    assert.equal(observing, true);
+    assert.equal(mounts.length, opened);
+    assert.deepEqual(unmounts, [root]);
+    assert.match(browser.node("#prod-content").innerHTML, /Дубль к приёмке/);
+
+    if (mode === "native") {
+      browser.document.fullscreenElement = null;
+      browser.fullscreenChanged();
+    } else {
+      delete monitor.dataset.fullscreen;
+      update();
+    }
+    assert.equal(root.hidden, true);
+    assert.equal(observing, false);
+    assert.equal(focusReturns, 1);
+    assert.deepEqual(unmounts, [root, root]);
+    await browser.click("step", {stepId: "render"});
+    assert.equal(root.hidden, false);
+    await browser.click("section", {section: "scenes"});
+    assert.equal(root.hidden, false);
+  }
+});
+
+test("материалы без видео открываются без пустого монитора, заглушка остаётся на шаге сборки", async () => {
+  const mounts = [];
+  const timeline = {mount: options => mounts.push(options), unmount() {}, setBusy() {}};
+  const browser = fakePanel({timeline, overview: {next: {kind: "text", run: "story"}}});
+  await browser.mount();
+  const root = browser.node("#prod-timeline");
+  await browser.click("section", {section: "scenes"});
+  assert.equal(root.hidden, true);
+  assert.deepEqual(mounts, []);
+  assert.match(browser.node("#prod-content").innerHTML, /Материалы серии/);
+  await browser.click("section", {section: "plan"});
+  await browser.click("step", {stepId: "render"});
+  assert.equal(root.hidden, false);
+  assert.equal(mounts.length, 1);
+  assert.equal(mounts[0].manual, false);
+});
+
+test("смета Авто отражает положение byPass permission и отделена от общей сметы", async () => {
+  for (const bypass of [true, false]) {
+    const overview = {autonomy: "full", bypass_permission: bypass,
+      next: {kind: "text", stage: "story"}};
+    const browser = fakePanel({overview});
+    await browser.mount();
+    assert.match(browser.node("#prod-content").innerHTML, /Смета и запуск/);
+    await browser.click("estimate", {viewOnly: ""});
+    assert.match(browser.node("dialog").innerHTML, /Смета · Авто/);
+    assert.doesNotMatch(browser.node("#prod-quote").innerHTML, /Подтвердить запуск/);
+    await browser.submit({}, ["ep01"]);
+    assert.equal(browser.writes.length, 0);
+
+    await browser.click("estimate");
+    const text = browser.node("dialog").innerHTML;
+    assert.match(text, bypass ? /byPass permission включён/ : /byPass permission выключен/);
+    await browser.submit({}, ["ep01"]);
+    assert.equal(browser.writes[0][1].mode, "full");
+    assert.equal(browser.writes[0][1].bypass_permission, bypass);
+    assert.deepEqual(browser.writes[0][1].grants, []);
+  }
+});
+
+test("приёмка нового дубля мешает показать 100% даже при наличии прошлой сборки", () => {
+  const {describe} = fakePanel();
+  const artifacts = ["bible/idea.md", "bible/season-arc.md", "bible/style-guide.md", "episodes/ep01/script.md"]
+    .map(path => ({path, state: "approved", written: true}));
+  const overview = {genre: {has_characters: false}, artifacts, episodes: [{id: "ep01",
+    next: {kind: "waiting", stage: "production_review"}, final: ["episodes/ep01/final/ep01.mp4"],
+    production: {render_current: true}}]};
+  const plan = {mode: "stills", shots_plan_exists: true, audio_plan_exists: true, assembly: {status: "ready"},
+    units: [{kind: "audio_unit", item_id: "ep01/audio/music", status: "review", required: true, current: true}]};
+  const reviewed = describe({overview, episode: "ep01", plan});
+  assert.equal(reviewed.focus.id, "audio");
+  assert.equal(reviewed.focus.status, "review");
+  assert.ok(reviewed.done < reviewed.rows.length);
+  assert.equal(reviewed.rows.at(-1).status, "waiting");
+  plan.units[0].status = "current";
+  overview.episodes[0].next = null;
+  const rendered = describe({overview, episode: "ep01", plan});
+  assert.equal(rendered.done, rendered.rows.length);
+});
+
+test("этап фактчека относится к выбранной серии, а правка источников возвращает согласование", () => {
+  const {describe} = fakePanel();
+  const artifacts = [
+    {path: "research.md", state: "approved", written: true},
+    ...["idea", "season-arc", "style-guide"].map(name => ({path: `bible/${name}.md`, state: "approved"})),
+    {path: "episodes/ep01/script.md", state: "draft", written: true},
+    {path: "episodes/ep02/script.md", state: "approved", written: true},
+  ];
+  const overview = {artifacts, genre: {requires_research: true, has_characters: false}, next: {kind: "text", stage: "script", episode: "ep02"},
+    episodes: [{id: "ep01", next: {kind: "text", stage: "factcheck", episode: "ep01"}, fact_check: {passed: false}},
+      {id: "ep02", next: null, fact_check: {passed: true}}]};
+  const selected = describe({overview, episode: "ep01"});
+  assert.equal(selected.focus.id, "factcheck");
+  assert.equal(selected.rows.find(row => row.id === "script").canApprove, false);
+  assert.equal(selected.rows.some(row => row.id === "characters"), false);
+  artifacts[0].state = "stale_self";
+  overview.episodes[0].next = {kind: "text", stage: "research"};
+  const changed = describe({overview, episode: "ep01"});
+  assert.equal(changed.focus.id, "research");
+  assert.equal(changed.focus.status, "review");
+});
+
+test("пустой снимок задачи безопасен, а активный прогон показывает стадию другой серии", async () => {
+  const browser = fakePanel({overview: {production_run: {run_id: "other", mode: "full", status: "active",
+    current_stage: "storyboard_generate", current_episode: "ep02", episodes: ["ep02"]}}});
+  await browser.mount();
+  assert.doesNotThrow(() => browser.setTask(null));
+  assert.match(browser.node("#prod-activity").innerHTML, /В работе · Кадры/);
+  assert.match(browser.node("#prod-activity").innerHTML, /data-episode-id="ep02"/);
+  assert.match(browser.node("#prod-activity").innerHTML, /data-prod="cancel-run"/);
+  assert.doesNotMatch(browser.node("#prod-content").innerHTML, /data-step-state="running"/);
+});
+
+test("конвейер предлагает настроить движок и не отмечает ожидающий сценария фактчек ошибкой", async () => {
+  const browser = fakePanel({textProblem: "Каталог моделей недоступен: ошибка соединения", overview: {
+    genre: {requires_research: true, has_characters: false},
+    episodes: [{id: "ep01", next: {kind: "text", stage: "research"}, fact_check: {passed: false}}],
+  }});
+  await browser.mount();
+  const html = browser.node("#prod-content").innerHTML;
+  assert.match(html, /data-step-id="research"\s+data-step-state="setup"/);
+  assert.match(html, /data-step-id="factcheck"\s+data-step-state="waiting"/);
+  assert.match(html, /data-go-tab="models"/);
+  assert.doesNotMatch(html, /data-prod="next-text"/);
+});
+
+test("фактчек с доступным Codex и недоступным Jev ведёт к настройке ключа", async () => {
+  const browser = fakePanel({
+    checkProblem: "Задайте TYPESAFE_API_KEY.",
+    text: {fact_check: {available: false}, engines: [{name: "codex", available: true}]},
+    overview: {
+      episodes: [{id: "ep01", next: {kind: "text", stage: "factcheck", episode: "ep01"}, fact_check: {passed: false}}],
+      artifacts: [{path: "episodes/ep01/script.md", state: "draft", written: true}],
+    },
+  });
+  await browser.mount();
+  assert.match(browser.node("#prod-content").innerHTML, /data-go-tab="keys"[\s\S]*Открыть ключи/);
+});
+
+test("сохранённый отменяемый прогон можно закрыть при отсутствии живой задачи", async () => {
+  const overview = {production_run: {run_id: "resume-stop", status: "cancel_requested", mode: "full", episodes: ["ep01"]}};
+  const browser = fakePanel({overview});
+  await browser.mount();
+  assert.match(browser.node("#prod-activity").innerHTML, /data-prod="cancel-run"[^>]*>Завершить остановку/);
+  await browser.click("cancel-run");
+  assert.match(browser.node("dialog").innerHTML, /Завершить остановку/);
+  browser.setTask({id: "active", kind: "production", project, status: "running", run_id: "resume-stop"});
+  assert.doesNotMatch(browser.node("#prod-activity").innerHTML, /Завершить остановку/);
+});
+
+test("повторный submit и приёмка блокируются с момента нажатия, ошибка позволяет повторить запуск", async () => {
+  let reject;
+  let requests = 0;
+  const browser = fakePanel({overview: {autonomy: "full", next: {kind: "text", stage: "story"}},
+    respond() {
+      requests++;
+      if (requests === 1) return new Promise((resolve, fail) => { reject = fail; });
+      return {run: {run_id: "retry", mode: "full", status: "active", episodes: ["ep01"]}};
+    }});
+  await browser.mount();
+  await browser.click("estimate");
+  const first = browser.submit({}, ["ep01"]);
+  assert.match(browser.node("#prod-activity").innerHTML, /Запускаем · Идея и стиль/);
+  await browser.submit({}, ["ep01"]);
+  await browser.click("accept-candidate", {item: "ep01/audio/music", take: "blocked"});
+  assert.equal(browser.writes.length, 1);
+  reject(new Error("Прервано соединение"));
+  await first;
+  assert.equal(browser.pending.size, 0);
+  assert.match(browser.node("[data-prod-message]").textContent, /Прервано соединение/);
+  await browser.submit({}, ["ep01"]);
+  assert.equal(browser.writes.length, 2);
+  assert.match(browser.node("#prod-activity").innerHTML, /В работе/);
 });
 
 test("заблокированная и уже заказанная работа не требует нового разрешения", async () => {

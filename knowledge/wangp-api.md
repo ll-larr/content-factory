@@ -1,6 +1,12 @@
 # WanGP в Content Factory
 
-Контракт сверён с ревизией `431c830f358e80944b150e011eef00b669f35d02`. Фабрика запускает фиксированный скрипт через `CONTENT_FACTORY_WANGP_PYTHON` в установке `CONTENT_FACTORY_WANGP_ROOT`. Процесс создаёт одну `shared.api.init` с `--offline`, собственным каталогом результата и при наличии `CONTENT_FACTORY_LORA_DIR` добавляет `--loras`. Просмотр проекта и смета процесс не запускают. [Python API](https://github.com/deepbeepmeep/WanGP/blob/431c830f358e80944b150e011eef00b669f35d02/docs/API.md) · [Режим без загрузок](https://github.com/deepbeepmeep/WanGP/blob/431c830f358e80944b150e011eef00b669f35d02/docs/CLI.md#L371-L381)
+Фабрика запускает отдельный процесс через `CONTENT_FACTORY_WANGP_PYTHON` в установке `CONTENT_FACTORY_WANGP_ROOT`. Процесс создаёт одну сессию `shared.api.init` с собственным каталогом результатов. При наличии `CONTENT_FACTORY_LORA_DIR` фабрика передаёт этот путь через `--loras`. Просмотр проекта и смета процесс не запускают.
+
+## Совместимость
+
+- Основной контракт сверён с [Python API](https://github.com/deepbeepmeep/WanGP/blob/431c830f358e80944b150e011eef00b669f35d02/docs/API.md) ревизии `431c830`. Если сборка поддерживает [режим без загрузок](https://github.com/deepbeepmeep/WanGP/blob/431c830f358e80944b150e011eef00b669f35d02/docs/CLI.md#L371-L381), фабрика передаёт `--offline`.
+- В WanGP 13.141 (`b8b18f8`) отсутствуют флаг `--offline` и дополнительная функция `validate_agent_resolution`. В этой версии фабрика запускает сессию без этого флага, ограничивает внешние соединения в процессе WanGP и сохраняет собственные проверки размеров кадра. Для LoRA используется каталог из загруженного модуля этой установки, если у сессии нет метода `get_lora_dir`.
+- Статус `idle` подтверждает готовность сессии. У каждой модели есть отдельный признак доступности. При `missing` или `partial` проверьте каталоги `checkpoints_paths` в `wgp_config.json` и установите недостающие файлы через WanGP. В панели нажмите **Модели → Обновить список**.
 
 ## Контракт запроса
 

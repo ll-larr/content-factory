@@ -3,9 +3,11 @@
 Съёмка серии — это минуты ожидания и списанные деньги. Задача принадлежит серверу,
 а не вкладке браузера: закрытая вкладка не должна обрывать оплаченную генерацию.
 """
+import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -94,6 +96,68 @@ def test_finished_task_keeps_output_and_exit_code(runner):
     assert snap["exit_code"] == 0
     assert "снято 3 из 3" in "\n".join(snap["lines"])
     assert snap["finished_at"] >= snap["started_at"]
+
+
+def test_background_task_starts_while_panel_reads_its_control_pipe(tmp_path):
+    panel_code = """
+import os
+import sys
+import threading
+import traceback
+
+sys.path.insert(0, sys.argv[1])
+from factory.tasks import TaskRunner
+
+reading = threading.Event()
+finished = threading.Event()
+
+def watch_control():
+    reading.set()
+    for command in sys.stdin:
+        if command.strip() == 'CF_STOP':
+            break
+
+threading.Thread(target=watch_control, daemon=True).start()
+runner = TaskRunner(heartbeat_seconds=0)
+runner.on_finished = lambda task: finished.set()
+worker_code = '''
+import os
+import sys
+print('worker started', flush=True)
+assert sys.stdin.buffer.read() == b''
+if os.name == 'nt':
+    from ctypes import windll
+    assert not windll.kernel32.GetConsoleWindow()
+print('worker stdin reached EOF', flush=True)
+'''
+try:
+    assert reading.wait(5), 'panel did not start reading the control pipe'
+    runner.start([sys.executable, '-B', '-c', worker_code], {'kind': 'timeline'})
+    assert finished.wait(8), runner.current()
+    task = runner.current()
+    assert task['status'] == 'done', task
+    assert task['lines'] == ['worker started', 'worker stdin reached EOF'], task
+except Exception:
+    runner.cancel()
+    traceback.print_exc()
+    sys.stderr.flush()
+    os._exit(1)
+# Exit the fixture while the daemon reader still holds the open launcher pipe.
+os._exit(0)
+"""
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    log = tmp_path / "panel.log"
+    with log.open("wb") as output, subprocess.Popen(
+        [sys.executable, "-B", "-X", "utf8", "-c", panel_code, str(scripts)],
+        stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as panel:
+        try:
+            panel.wait(timeout=20)
+        finally:
+            if panel.poll() is None:
+                panel.kill()
+    assert panel.returncode == 0, log.read_text(encoding="utf-8")
 
 
 def test_nonzero_exit_is_failed(runner):

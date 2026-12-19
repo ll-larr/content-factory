@@ -790,7 +790,7 @@ def _video_length(segment: dict, project, caps: dict) -> tuple[float, float, int
 
 
 def _read_plans(planner: _Planner, shots_override: dict | None = None,
-                audio_override: dict | None = None) -> tuple[dict | None, dict, bool]:
+                audio_override: dict | None = None) -> tuple[dict | None, dict, bool, bool]:
     shots = shots_override
     timeline = {key: [] for key in _ROLES}
     path = planner.directory / "shots.json"
@@ -803,18 +803,20 @@ def _read_plans(planner: _Planner, shots_override: dict | None = None,
             planner.problems.append(str(exc) if path.exists() else "Подготовьте раскадровку shots.json")
 
     if audio_override is not None:
-        return shots, audio_override, True
+        return shots, audio_override, True, shots is not None
     path = planner.directory / "audio.json"
     available = path.is_file() and inside(planner.root, path)
+    valid = False
     if available and shots is not None:
         try:
             timeline = load_audio_plan(path, shots, schema_version=2 if planner.v2 else 1,
                                        strict_legacy_lipsync=False)
+            valid = True
         except (AudioPlanError, OSError, ValueError) as exc:
             planner.problems.append(f"audio.json: {exc}")
     elif planner.v2 and shots is not None:
         planner.problems.append("Сохраните звуковой план audio.json. Для выпуска без звука согласуйте пустой план")
-    return shots, timeline, available
+    return shots, timeline, available, valid
 
 
 def _casting(planner: _Planner, frames: list[dict], segments: list[dict]) -> tuple[list[str], dict, dict]:
@@ -1036,6 +1038,7 @@ def _voice_assignments(planner: _Planner) -> list[dict]:
 def _empty_plan(episode: str) -> dict:
     blocked = {"status": "blocked", "input_sha": None, "deps": [], "problems": []}
     return {"episode": episode, "mode": None, "shots_plan_exists": False, "audio_plan_exists": False,
+            "audio_plan_valid": False,
             "schema_version": None, "plan_sha": None, "segments": [], "units": [],
             "voice_assignments": [], "archive_assets": {}, "problems": [], "warnings": [],
             **{name: [] for name in _ROLES},
@@ -1065,13 +1068,13 @@ def build_plan(project_dir: Path, episode: str, *, project_override=None, shots_
         result["problems"].append(str(exc))
         return result
 
-    shots, audio, audio_exists = _read_plans(planner, shots_override, audio_override)
+    shots, audio, audio_exists, audio_valid = _read_plans(planner, shots_override, audio_override)
     frames = sorted(shots["frames"], key=lambda entry: entry["n"]) if shots else []
     portraits, cast, cast_problems = _casting(planner, frames, shots.get("segments", []) if shots else [])
     planner.portraits(portraits)
     result.update(schema_version=2 if planner.v2 else 1, shots_plan_exists=shots is not None,
-                  audio_plan_exists=audio_exists, problems=planner.problems, warnings=planner.warnings,
-                  archive_assets=planner.archive_assets)
+                  audio_plan_exists=audio_exists, audio_plan_valid=audio_valid,
+                  problems=planner.problems, warnings=planner.warnings, archive_assets=planner.archive_assets)
     if shots is None:
         _required(planner, list(planner.units))
         result.update(units=list(planner.units.values()), plan_sha=_plan_sha(planner, None, audio))

@@ -5,11 +5,13 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function panel({withReferences = false, response} = {}) {
+function panel({withReferences = false, withProduction = false, response} = {}) {
   const events = new Map(), requests = [], elements = new Map();
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
       addEventListener(type, cb) { events.set(id + ":" + type, cb); },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
       contains() { return false; },
       remove() {}, scrollIntoView() {}, classList: {toggle() {}},
     });
@@ -26,12 +28,19 @@ function panel({withReferences = false, response} = {}) {
       if (url === "/api/projects") return new Promise(() => {}); // не инициализировать проекты
       const body = params?.headers?.["Content-Type"] === "application/octet-stream" ? params.body : params && JSON.parse(params.body);
       requests.push([url, body]);
-      if (response) return {ok: true, json: async () => response(url, body)};
+      if (response) {
+        const data = response(url, body);
+        return {ok: true, json: async () => data};
+      }
       return {ok: true, json: async () => ({rows: [], problems: [], total: 0,
         task: {status: "running"}})};
     },
   });
   if (withReferences) vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/references.js"), "utf8"), ctx);
+  if (withProduction) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/workflow.js"), "utf8"), ctx);
+    vm.runInContext("const FactoryProduction = {mount() {}, syncActivity() {}, taskChanged() {}}", ctx);
+  }
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8"), ctx);
   const state = vm.runInContext("state", ctx);
   Object.assign(state, {project: "pilot", episode: "ep02", data: {
@@ -42,11 +51,100 @@ function panel({withReferences = false, response} = {}) {
     target: {closest: id => id === selector ? {} : null}});
   return {state, requests, element, click, eval: code => vm.runInContext(code, ctx),
     change: (id, value) => events.get("document:change")({target: {id, value}}),
+    keydown: event => events.get("document:keydown")(event),
+    changeControl: target => events.get("document:change")({target}),
+    projectInput: field => events.get("document:input")({target: {closest: selector => selector === "[data-np]" ? field : null}}),
     referenceInput: (event, target) => events.get(`#references-body:${event}`)({target}),
     referenceAction: action => events.get("#references-body:click")({target: {closest: () => ({dataset: {refAction: action}})}}),
     next: () => click("#run-pipeline"),
     confirm: () => events.get("#confirm-run:click")()};
 }
+
+const briefOptions = {
+  genres: [{id: "animation", label: "Мультфильм", animated: true}, {id: "educational", label: "Образовательный"}],
+  formats: [{id: "wide_16x9"}, {id: "shorts_9x16"}],
+  languages: [{id: "ru", label: "Русский"}],
+};
+
+test("новый проект хранит режим удержания и остальные поля при смене жанра и формата", async () => {
+  const app = panel({response(url, body) {
+    assert.equal(url, "/api/new");
+    if (body) throw new Error("Контрольный отказ записи");
+    return briefOptions;
+  }});
+  await app.eval('openNewProject("shorts_9x16", {isConnected: true, closest: () => null})');
+  const form = app.element("#np-body");
+  const original = form.innerHTML;
+  assert.match(original, /step="1" value="1" aria-valuetext="Естественное"/);
+  const input = (np, value, options = {}) => app.projectInput({dataset: {np}, value, ...options});
+  input("name", "История одного маяка");
+  input("theme", "Первый шторм нового смотрителя.");
+  input("duration_sec", "82", {type: "number", valueAsNumber: 82});
+  const attributes = {};
+  input("retention_mode", "3", {type: "range", valueAsNumber: 3, parentElement: {dataset: {}},
+    setAttribute(name, value) { attributes[name] = value; }});
+  assert.equal(form.innerHTML, original, "Перемещение ползунка не заменяет форму");
+  assert.equal(attributes["aria-valuetext"], "Максимальное");
+  assert.match(app.element("#np-retention-description").textContent, /Интрига с первых секунд/);
+
+  input("genre", "educational");
+  input("format", "wide_16x9");
+  assert.match(form.innerHTML, /step="1" value="3" aria-valuetext="Максимальное"/);
+  input("format", "shorts_9x16");
+  await app.eval("createProject()");
+  assert.deepEqual(app.requests.at(-1), ["/api/new", {name: "История одного маяка",
+    theme: "Первый шторм нового смотрителя.", genre: "educational", format: "shorts_9x16", language: "ru",
+    audience: "", retention_mode: "maximum", visual_mode: "", duration_sec: 82}]);
+});
+
+test("старый бриф без режима удержания показывает и отправляет Естественное", async () => {
+  const fields = {name: "Маяк", theme: "Шторм", genre: "animation", format: "shorts_9x16",
+    language: "ru", audience: "", visual_mode: "", duration_sec: 95};
+  const app = panel({response(url, body) {
+    if (url === "/api/new") return briefOptions;
+    if (url === "/api/project-edit?project=pilot") return {project: "pilot", revision: "saved", fields};
+    if (url === "/api/project-status?project=pilot") return {busy: false};
+    assert.equal(url, "/api/project-edit");
+    throw new Error("Контрольный отказ записи");
+  }});
+  await app.eval('openNewProject(undefined, {isConnected: true, closest: () => null}, "pilot")');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(app.element("#np-body").innerHTML, /step="1" value="1" aria-valuetext="Естественное"/);
+  await app.eval("createProject()");
+  assert.deepEqual(app.requests.at(-1), ["/api/project-edit", {
+    project: "pilot", revision: "saved", fields: {...fields, retention_mode: "natural"}, confirm_archive: null,
+  }]);
+});
+
+test("v2 меняет режимы только настройкой проекта и выключает byPass permission при выходе из Авто", async () => {
+  const saved = {schema_version: 2, autonomy: "full", bypass_permission: true, episodes: [{id: "ep02"}],
+    budget: {limit: null, spent: 0}};
+  const app = panel({withProduction: true, response(url, body) {
+    if (url === "/api/settings") {
+      Object.assign(saved, body);
+      return {...saved};
+    }
+    if (url === "/api/project/pilot") return {...saved};
+    throw new Error(`Unexpected request ${url}`);
+  }});
+  Object.assign(app.state.data, saved);
+  app.eval("taskStatusKnown = true");
+  app.eval("renderProjectMode()");
+  assert.equal(app.element("#bypass-permission").checked, true);
+  await app.changeControl({name: "project-autonomy", checked: true, value: "manual"});
+  assert.equal(app.element("#bypass-permission").disabled, true);
+  assert.equal(app.element("#bypass-permission").checked, false);
+  await app.changeControl({name: "project-autonomy", checked: true, value: "full"});
+  assert.equal(app.element("#bypass-permission").disabled, false);
+  assert.equal(app.element("#bypass-permission").checked, false);
+  await app.changeControl({id: "bypass-permission", checked: true});
+  assert.equal(app.element("#bypass-permission").checked, true);
+  assert.deepEqual(app.requests.filter(([, body]) => body), [
+    ["/api/settings", {project: "pilot", autonomy: "manual", bypass_permission: false}],
+    ["/api/settings", {project: "pilot", autonomy: "full"}],
+    ["/api/settings", {project: "pilot", bypass_permission: true}],
+  ]);
+});
 
 test("смета и запуск следующего шага относятся к серии из ответа сервера", async () => {
   const p = panel();
@@ -153,10 +251,11 @@ test("смена модели обновляет полный заголовок
     });
     loadText();
   `);
-  assert.equal(p.element("#composer-limits").textContent, "За 1 млн токенов · вход $3.00 · выход $15.00");
+  assert.equal(p.element("#composer-rate").textContent, "За 1 млн токенов · вход $3.00 · выход $15.00");
+  assert.equal(p.element("#composer-limits").hidden, true);
   await p.change("text-model", "two");
   assert.match(p.element("#composer-ctx").innerHTML, /title="Вторая модель с полным именем"/);
-  assert.equal(p.element("#composer-limits").textContent, "За 1 млн токенов · вход $0.0050 · выход $0.00");
+  assert.equal(p.element("#composer-rate").textContent, "За 1 млн токенов · вход $0.0050 · выход $0.00");
 });
 
 test("старый выбор OpenRouter не запускает стадию при пустом каталоге", async () => {
@@ -178,6 +277,7 @@ test("недоступный движок проекта остаётся выб
   ], models: [{id: "model"}]};
   p.eval("renderTextComposer()");
   assert.equal(p.element("#send").disabled, true);
+  assert.match(p.element("#composer-ctx").innerHTML, /<option value="codex" selected disabled>/);
   assert.match(p.element("#composer-limits").textContent, /codex login/);
   assert.equal(await p.eval('runTextStage("script", "Черновик")'), false);
   assert.deepEqual(p.requests, []);
@@ -185,7 +285,7 @@ test("недоступный движок проекта остаётся выб
   codex.available = true;
   codex.reason = "";
   p.state.data.text = {engine: "claude-code", model: "sonnet"};
-  p.state.textOverride = {engine: "codex"};
+  await p.change("composer-provider", "codex");
   assert.equal(await p.eval('runTextStage("script", "Черновик")'), true);
   assert.deepEqual(p.requests[0], ["/api/text", {
     project: "pilot", episode: "ep02", stage: "script", request: "Черновик",
@@ -250,7 +350,8 @@ test("ручной Codex наследует проект и отправляет
   await p.change("text-codex-model", "codex-fast");
   const controls = p.element("#composer-ctx").innerHTML;
   assert.match(controls, /<option value="codex-fast" selected>/);
-  assert.match(controls, /По умолчанию · Низкое/);
+  assert.match(controls, /title="Усилие Codex · По умолчанию · Низкое/);
+  assert.match(controls, /<option value="" selected>Авто/);
   assert.doesNotMatch(controls, /<option value="xhigh"/);
   await p.eval('runTextStage("script", "")');
   assert.deepEqual(p.requests[1][1], {project: "pilot", episode: "ep02", stage: "script", request: "",
@@ -261,6 +362,96 @@ test("ручной Codex наследует проект и отправляет
   assert.deepEqual(p.requests[2][1], {project: "pilot", episode: "ep02", stage: "script", request: "",
     engine: "codex", model: null, effort: null, codex_override: true});
   assert.equal(p.state.data.text.model, "codex-pro");
+});
+
+test("Claude предлагает алиасы сервера и сохраняет модель из брифа в вариантах", async () => {
+  const p = panel({response(url) {
+    if (url === "/api/text?project=pilot") return {stages: [{id: "script", label: "Сценарий"}],
+      engines: [{name: "claude-code", available: true}]};
+    if (url === "/api/models?project=pilot") return {text: {models: ["sonnet", "opus"]}};
+    if (url === "/api/text") return {task: {status: "running"}};
+    throw new Error(`Unexpected request ${url}`);
+  }});
+  p.state.data.text = {engine: "claude-code", model: "configured-claude"};
+  const controls = () => p.element("#composer-ctx").innerHTML;
+  await p.eval("loadText()");
+  assert.match(controls(), /id="text-claude-model"/);
+  assert.match(controls(), /<option value="configured-claude" selected>/);
+  await p.change("text-claude-model", "sonnet");
+  assert.match(controls(), /<option value="sonnet" selected>/);
+  assert.match(controls(), /<option value="configured-claude">/);
+  await p.eval('runTextStage("script", "Сценарий")');
+  await p.change("text-claude-model", "configured-claude");
+  await p.eval('runTextStage("script", "Сценарий")');
+  assert.equal(p.state.data.text.model, "configured-claude");
+  assert.deepEqual(p.requests.slice(0, 2).map(([url]) => url), ["/api/text?project=pilot", "/api/models?project=pilot"]);
+  assert.deepEqual(p.requests.slice(2).map(([url, body]) => [url, body.engine, body.model]), [
+    ["/api/text", "claude-code", "sonnet"], ["/api/text", "claude-code", "configured-claude"],
+  ]);
+});
+
+test("Claude без проектной модели оставляет выбор за CLI или передаёт выбранный алиас", async () => {
+  const p = panel();
+  p.state.text = {stages: [{id: "script", label: "Сценарий"}], engines: [{name: "claude-code", available: true}]};
+  p.state.data.text = {engine: "claude-code", model: null};
+  p.eval('claudeModels = ["opus"]; renderTextComposer()');
+  assert.match(p.element("#composer-ctx").innerHTML, /<option value="" selected>Модель CLI/);
+  await p.change("text-claude-model", "opus");
+  await p.eval('runTextStage("script", "")');
+  await p.change("text-claude-model", "");
+  await p.eval('runTextStage("script", "")');
+  assert.deepEqual(p.requests.map(([url, body]) => [url, body.model]), [["/api/text", "opus"], ["/api/text", null]]);
+});
+
+test("композитор v2 блокирует запуск до конца задачи и сохраняет следующий черновик", async () => {
+  let finishRequest;
+  const posting = new Promise(resolve => { finishRequest = resolve; });
+  const p = panel({withProduction: true, response(url) {
+    assert.equal(url, "/api/text");
+    return posting;
+  }});
+  Object.assign(p.state.data, {schema_version: 2, autonomy: "manual"});
+  p.state.text = {stages: [{id: "script", label: "Сценарий"}], engines: [
+    {name: "codex", available: true}, {name: "openrouter", available: true}],
+  models: [{id: "router-text"}], codex_models: codexModels};
+  p.eval("taskStatusKnown = true; renderTextComposer()");
+  await p.change("text-codex-model", "codex-pro");
+  await p.change("text-codex-effort", "high");
+  const prompt = p.element("#prompt");
+  prompt.value = "Сценарий отправлен";
+  const launched = p.click("#send");
+  assert.equal(p.element(".composer").hidden, false);
+  assert.equal(p.element("#send").disabled, true);
+  assert.notEqual(prompt.disabled, true);
+  prompt.value = "Следующий сценарий";
+  await p.change("composer-provider", "openrouter");
+  await p.click("#send");
+  assert.deepEqual(p.requests, [["/api/text", {project: "pilot", episode: "ep02", stage: "script",
+    request: "Сценарий отправлен", engine: "codex", model: "codex-pro", effort: "high", codex_override: true}]]);
+  finishRequest({task: {project: "pilot", stage: "script", status: "running"}});
+  await launched;
+  assert.equal(prompt.value, "Следующий сценарий");
+  assert.equal(p.element("#send").disabled, true);
+  p.eval("showTask(null)");
+  assert.equal(p.element("#send").disabled, false);
+  assert.match(p.element("#composer-ctx").innerHTML, /<option value="openrouter" selected>/);
+});
+
+test("Ctrl+Enter в текстовом задании открывает выбор стадии, если стадия не распознана", async () => {
+  const p = panel();
+  p.element("#veil").hidden = true;
+  p.state.text = {stages: [{id: "script", label: "Сценарий"}], engines: [{name: "codex", available: true}]};
+  const prompt = p.element("#prompt");
+  prompt.value = "Добавь диалог в финал";
+  let submission;
+  p.element("#send").click = () => { submission = p.click("#send"); };
+  let prevented = false;
+  p.keydown({target: {id: "prompt"}, key: "Enter", ctrlKey: true, preventDefault() { prevented = true; }});
+  await submission;
+  assert.equal(prevented, true);
+  assert.equal(p.element("#composer-stages").open, true);
+  assert.equal(prompt.value, "Добавь диалог в финал");
+  assert.deepEqual(p.requests, []);
 });
 
 test("Codex сохраняет неизвестную модель и даёт выбрать модель и усилие при пустом каталоге", async () => {
@@ -336,6 +527,37 @@ test("ручной сброс модели и усилия Codex действу�
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 const referenceFile = name => ({name, kind: "image", width: 640, height: 360, duration_sec: null,
   frames: [{path: `references/abc/${name}`, at_sec: null}]});
+
+test("референсы показывают ручную модель Claude и возвращают фокус к выбору модели или справке", async () => {
+  const p = panel({withReferences: true, response(url) {
+    if (url === "/api/task") return {task: null};
+    assert.match(url, /^\/api\/references\?/);
+    return {references: []};
+  }});
+  p.state.data.text = {engine: "claude-code", model: "configured-claude"};
+  p.state.textOverride = {engine: "claude-code", model: "sonnet"};
+  p.state.text = {engines: [{name: "claude-code", available: true}]};
+  const model = "#composer-ctx :is(#text-codex-model, #text-model, #text-claude-model):enabled";
+  const help = "#prompt-help > summary";
+  let focused;
+  p.element(model).focus = () => { focused = model; };
+  p.element(help).focus = () => { focused = help; };
+  p.eval('claudeModels = ["sonnet"]; renderTextComposer(); FactoryReferences.open()');
+  await nextTurn();
+  assert.match(p.element("#references-body").innerHTML, /Claude Code · sonnet/);
+  assert.doesNotMatch(p.element("#references-body").innerHTML, /configured-claude/);
+  p.referenceAction("engine");
+  assert.equal(p.element("#veil").hidden, true);
+  assert.equal(focused, model);
+  p.state.text.engines[0].available = false;
+  p.eval(`const lookup = document.querySelector;
+    document.querySelector = selector => [${JSON.stringify(model)}, "#composer-provider:enabled"].includes(selector)
+      ? null : lookup(selector);
+    renderTextComposer(); FactoryReferences.open();`);
+  await nextTurn();
+  p.referenceAction("engine");
+  assert.equal(focused, help);
+});
 
 test("добавление файлов сохраняет порядок и проект при смене открытого проекта", async () => {
   let release;

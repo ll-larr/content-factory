@@ -1,16 +1,17 @@
 """Текстовые стадии: промпт из скилла и разбор ответа модели.
 
-Методика не переписывается в код: системным промптом становится тело самого
-скилла. Правка скилла обязана менять оба движка сразу.
+Методику из скиллов получает каждый текстовый движок.
 """
 import json
 from pathlib import Path
 
 import pytest
+import text_stage
 
 from factory.text import stages
 
 REPO = Path(__file__).resolve().parents[1]
+RETENTION_HEADING = "## Удержание внимания"
 
 ANSWER = """Готово, вот файлы.
 
@@ -94,14 +95,130 @@ def test_unknown_stage_is_rejected(project):
 
 def test_stage_absent_in_genre_is_rejected(project):
     """У познавательного нет персонажей — стадию нельзя даже собрать."""
-    path = project / "project.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data["genre"] = "educational"
-    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    _update_brief(project, genre="educational")
 
     with pytest.raises(stages.StageError) as e:
         stages.build_prompt("characters", project, REPO, request="")
     assert "educational" in str(e.value)
+
+
+def _update_brief(project, **changes):
+    path = project / "project.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.update(changes)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_brief_without_retention_mode_uses_natural(project, version):
+    _update_brief(project, schema_version=version)
+    old_brief = stages.build_prompt("script", project, REPO, episode="ep01")
+
+    _update_brief(project, retention_mode="natural")
+    assert old_brief == stages.build_prompt("script", project, REPO, episode="ep01")
+    assert f"{RETENTION_HEADING} — Естественное" in old_brief.system
+
+
+@pytest.mark.parametrize(("mode", "label", "rule"), [
+    ("natural", "Естественное", "Дополнительная интрига необязательна"),
+    ("enhanced", "Усиленное", "цепочку связанных вопросов и промежуточных ответов"),
+    ("maximum", "Максимальное", "цепочкой коротких самостоятельных ответов"),
+])
+def test_pitch_gets_only_selected_retention_mode(project, mode, label, rule):
+    _update_brief(project, retention_mode=mode)
+    prompt = stages.build_prompt("pitch", project, REPO)
+
+    assert f"{RETENTION_HEADING} — {label}" in prompt.system
+    for candidate in ("Дополнительная интрига необязательна",
+                      "цепочку связанных вопросов и промежуточных ответов",
+                      "цепочкой коротких самостоятельных ответов"):
+        assert (candidate in prompt.system) == (candidate == rule)
+    assert "name: factory-story-loops" not in prompt.system
+    assert "На ночном рынке девочка" not in prompt.system
+    assert prompt.outputs == ()
+
+
+@pytest.mark.parametrize(("stage_id", "rule"), [
+    ("pitch", "В каждом варианте обозначь цель"),
+    ("story", "Подготовь значимые развязки ранними деталями"),
+    ("script", "какой исход он предскажет по ранней"),
+    ("storyboard", "момент раскрытия из утверждённого сценария"),
+    ("audio_plan", "Сохрани утверждённые реплики"),
+])
+def test_retention_targets_stage_and_preserves_output_contract(project, stage_id, rule):
+    _update_brief(project, schema_version=2, retention_mode="maximum")
+    args = {"episode": "ep01", "request": "Дай дождю звучать тише"}
+    enabled = stages.build_prompt(stage_id, project, REPO, **args)
+    _update_brief(project, retention_mode="off")
+    off = stages.build_prompt(stage_id, project, REPO, **args)
+
+    heading = f"\n\n{RETENTION_HEADING} — Максимальное\n\n"
+    prefix, _, after_heading = enabled.system.partition(heading)
+    rules, format_heading, format_rules = after_heading.partition("\n\n## Формат ответа")
+    rules = " ".join(rules.split())
+    assert rule in rules
+    assert "Текущий запрос автора имеет приоритет" in rules
+    assert "хронометраж" in rules and "существующие ID" in rules
+    assert prefix + format_heading + format_rules == off.system
+    assert enabled.user == off.user and args["request"] in enabled.user
+    assert enabled.outputs == off.outputs
+
+
+@pytest.mark.parametrize(("stage_id", "genre", "mode"), [
+    ("script", "animation", "off"),
+    ("characters", "animation", "maximum"),
+    ("research", "educational", "maximum"),
+    ("factcheck", "educational", "maximum"),
+])
+def test_disabled_or_excluded_stage_preserves_old_prompt_without_reading_retention_skill(
+        project, monkeypatch, stage_id, genre, mode):
+    _update_brief(project, genre=genre, retention_mode=mode)
+    read_skill = stages.skill_body
+    skill = stages.STAGES[stage_id].skill
+
+    def read_stage_skill(repo_root, name):
+        assert name == skill
+        return read_skill(repo_root, name)
+
+    monkeypatch.setattr(stages, "skill_body", read_stage_skill)
+    prompt = stages.build_prompt(stage_id, project, REPO, episode="ep01")
+
+    genre_card = REPO / "knowledge" / "genres" / f"{genre}.md"
+    assert prompt.system == "\n\n".join([
+        read_skill(REPO, skill),
+        "## Жанр проекта\n\n" + genre_card.read_text(encoding="utf-8"),
+        stages._format_rules(),
+    ])
+    assert RETENTION_HEADING not in prompt.user
+
+
+def test_retention_applies_educational_and_shorts_rules(project):
+    _update_brief(project, type="shorts", genre="educational", duration_sec=30,
+                  retention_mode="maximum")
+    prompt = stages.build_prompt("script", project, REPO, episode="ep01")
+    rules = prompt.system.split(RETENTION_HEADING, 1)[1].split("## Формат ответа", 1)[0]
+
+    assert "В первые секунды" in rules
+    assert "проверяемый вопрос" in rules and "обозначай неопределённость" in rules
+    assert "Сосредоточь короткую историю на одном ясном вопросе или цели" in rules
+    assert '"duration_sec": 30' in prompt.user
+
+
+@pytest.mark.parametrize("genre", ["animation", "anime", "live_action", "educational"])
+@pytest.mark.parametrize("stage_id", ["pitch", "story", "script", "storyboard", "audio_plan"])
+def test_retention_selects_genre_rules_for_current_stage(project, genre, stage_id):
+    _update_brief(project, genre=genre, retention_mode="enhanced")
+    prompt = stages.build_prompt(stage_id, project, REPO, episode="ep01")
+    rules = prompt.system.split(RETENTION_HEADING, 1)[1].split("## Формат ответа", 1)[0]
+
+    for rule_genre, marker in (
+        ("animation", "на визуальной загадке или действии"),
+        ("anime", "передавая их через паузы и реакции"),
+        ("live_action", "из конфликта интересов и скрытых мотивов"),
+        ("educational", "Выбирай проверяемый вопрос"),
+    ):
+        expected = genre == rule_genre and (genre == "educational" or stage_id in ("pitch", "story", "script"))
+        assert (marker in rules) == expected
 
 
 # --- разбор ответа ---------------------------------------------------------
@@ -162,6 +279,28 @@ class SavingEngine:
 
     def complete(self, system, user, *, model=None, effort=None):
         return self.answer
+
+
+@pytest.mark.parametrize("engine_name", ["claude-code", "codex", "openrouter"])
+def test_text_stage_cli_sends_same_retention_prompt_to_each_engine(project, monkeypatch, engine_name):
+    _update_brief(project, retention_mode="enhanced")
+    expected = stages.build_prompt("pitch", project, REPO)
+    sent = []
+
+    class Engine(SavingEngine):
+        def complete(self, system, user, **kwargs):
+            sent.append((system, user))
+            return "Варианты питча"
+
+    def pick_engine(name):
+        assert name == engine_name
+        return Engine()
+
+    monkeypatch.setattr(text_stage, "pick_engine", pick_engine)
+    monkeypatch.setattr(text_stage, "load_env", lambda _: None)
+    assert text_stage.main(["--project", str(project), "--stage", "pitch", "--engine", engine_name]) == 0
+    assert sent == [(expected.system, expected.user)]
+    assert f"{RETENTION_HEADING} — Усиленное" in expected.system
 
 
 def test_answer_is_saved_next_to_the_project(project):

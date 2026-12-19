@@ -4,10 +4,13 @@ from __future__ import annotations
 from fractions import Fraction
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+from types import ModuleType
 
 
 try:
@@ -229,6 +232,29 @@ def _timing(params: dict, meta: dict, definition: dict, clip: dict | None) -> tu
     return fps, count, duration
 
 
+def lora_collection(session, model: str, root: Path) -> Path:
+    """Определить каталог модели по уже открытой сессии WanGP."""
+    try:
+        get_dir = getattr(session, "get_lora_dir", None)
+        if get_dir is None:
+            # В этой версии list_loras использует уже загруженный wgp.py.
+            module = sys.modules.get("wgp")
+            if not isinstance(module, ModuleType):
+                raise ValueError
+            origin = Path(vars(module).get("__file__", ""))
+            if not origin.is_absolute() or origin.resolve() != root.resolve() / "wgp.py":
+                raise ValueError
+            get_dir = vars(module).get("get_lora_dir")
+        if not callable(get_dir):
+            raise ValueError
+        directory = os.fspath(get_dir(model))
+        if not isinstance(directory, str) or not directory.strip():
+            raise ValueError
+        return (root / directory).resolve()
+    except Exception:
+        raise RequestError("WanGP не подтвердил каталог LoRA для выбранной модели") from None
+
+
 def _loras(session, model: str, root: Path, library: Path | None, entries, limit: int) -> tuple[list, str, dict]:
     if not entries:
         return [], "", {}
@@ -237,7 +263,7 @@ def _loras(session, model: str, root: Path, library: Path | None, entries, limit
     available = _dict(session.list_loras(model))
     if available.get("supported") is not True:
         raise RequestError("WanGP не подтверждает поддержку LoRA для выбранной модели")
-    collection = (root / session.get_lora_dir(model)).resolve()
+    collection = lora_collection(session, model, root)
     declared = available.get("loras")
     known_files = None
     if "loras" in available:

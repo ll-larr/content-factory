@@ -125,12 +125,22 @@ def test_pipeline_uses_stored_run_and_stops_at_correct_checkpoint(project, tmp_p
             stage = next(stage for stage in outputs if f"# Задание: {stages.STAGES[stage].label}\n" in user)
             assert "Формат ответа" in system and "Ожидаемые файлы" in user
             assert "voice_queue" not in user and "actor-voice-1" not in user
+            if mode == "bypass":
+                if stage == "characters":
+                    assert "## Удержание внимания" not in system
+                else:
+                    assert "## Удержание внимания — Максимальное" in system
             text_calls.append(stage)
             return "\n".join(f"=== FILE: {name} ===\n{content}\n=== END FILE ==="
                              for name, content in outputs[stage].items())
 
     def write_stage(stage, run_id=None):
         stages.write_files(stage, root, outputs[stage], episode=None if stage == "story" else EP, run_id=run_id)
+
+    def set_retention_mode(value):
+        form = webapp.project_edit_form(root.parent, root.name)
+        changed = webapp.edit_project(root.parent, root.name, {"retention_mode": value}, form["revision"])
+        assert changed["retention_mode"] == value and "review" not in changed and "archive" not in changed
 
     def fake_invoke(project_dir, run_id, script, args):
         assert production.get_run(project_dir, run_id)["status"] == "active"
@@ -170,6 +180,8 @@ def test_pipeline_uses_stored_run_and_stops_at_correct_checkpoint(project, tmp_p
             webapp.review_all(root, EP, "accept")
     else:
         webapp.set_project_settings(root, {"bypass_permission": mode == "bypass"})
+        if mode == "bypass":
+            set_retention_mode("maximum")
         manual = None
         if mode == "full":
             for stage in ("story", "script", "characters", "storyboard", "audio_plan"):
@@ -215,6 +227,8 @@ def test_pipeline_uses_stored_run_and_stops_at_correct_checkpoint(project, tmp_p
             preview_file.parent.mkdir(parents=True, exist_ok=True)
             preview_file.write_bytes(b"stub-audio")
             assert webapp.media_path(root, preview["file"]) == preview_file
+            set_retention_mode("off")
+            assert next_stage(root) is None
             assert takes.active_build(root, EP)["build_id"] == prior_build
             saved = json.loads((root / "project.json").read_bytes())["voice_profiles"]
             assert saved["hero-z"]["profile_id"] == "actor-voice-1" and saved["hero-a"]["profile_id"] == "actor-voice-2"

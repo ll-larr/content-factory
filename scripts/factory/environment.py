@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -56,6 +57,23 @@ REQUIREMENTS: tuple[dict, ...] = (
 # node стоит, а `npx remotion` всё равно падает.
 MONTAGE_MODULES = "montage/node_modules"
 MONTAGE_INSTALL = "npm install --prefix montage"
+DESKTOP_FLAG = "CONTENT_FACTORY_DESKTOP"
+DESKTOP_BROWSER = "CONTENT_FACTORY_REMOTION_BROWSER"
+DESKTOP_NODE = Path("runtime/node/node.exe")
+REMOTION_CLI = Path("node_modules/@remotion/cli/remotion-cli.js")
+
+
+def desktop_tool_env(root: Path, cache: Path) -> dict[str, str]:
+    """Окружение встроенных Node.js и браузера, с отдельным профилем приложения."""
+    profile, temporary = cache / "profile", cache / "tmp"
+    env = {name: os.environ[name] for name in ("SystemRoot", "windir", "COMSPEC", "PATHEXT",
+                                             "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")
+           if name in os.environ}
+    system_root = Path(env.get("SystemRoot", r"C:\Windows"))
+    env.update(APPDATA=str(profile), LOCALAPPDATA=str(profile), USERPROFILE=str(profile),
+               TEMP=str(temporary), TMP=str(temporary),
+               PATH=os.pathsep.join((str(root / DESKTOP_NODE.parent), str(system_root / "System32"))))
+    return env
 
 
 def _version(tool: str) -> str:
@@ -77,13 +95,22 @@ def _version(tool: str) -> str:
 
 def check(repo_root: Path | str = Path(".")) -> list[dict]:
     """Состояние каждой зависимости: найдена ли, где, зачем нужна."""
+    root = Path(repo_root)
+    desktop = os.environ.get(DESKTOP_FLAG) == "1"
     rows = []
     for spec in REQUIREMENTS:
-        path = shutil.which(spec["id"])
+        if desktop and spec["id"] == "npx":
+            continue  # Настольный запуск вызывает Remotion напрямую через Node.
+        if desktop and spec["id"] == "node":
+            executable = (root / DESKTOP_NODE).absolute()
+            path = str(executable) if executable.is_file() else None
+        else:
+            path = shutil.which(spec["id"])
         rows.append({**spec, "found": path is not None, "path": path or "",
-                     "version": _version(spec["id"]) if path else ""})
+                     "version": _version(path) if path else ""})
 
-    modules = Path(repo_root) / MONTAGE_MODULES
+    modules = root / MONTAGE_MODULES
+    installed = (root / "montage" / REMOTION_CLI).is_file() if desktop else modules.is_dir()
     rows.append({
         "id": "montage_modules",
         "label": "зависимости монтажа",
@@ -91,8 +118,8 @@ def check(repo_root: Path | str = Path(".")) -> list[dict]:
         "breaks": "монтаж эпизода",
         "install": {os_name: MONTAGE_INSTALL
                     for os_name in ("windows", "macos", "linux")},
-        "found": modules.is_dir(),
-        "path": str(modules) if modules.is_dir() else "",
+        "found": installed,
+        "path": str(modules) if installed else "",
         "version": "",
     })
     return rows

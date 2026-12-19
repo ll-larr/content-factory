@@ -799,7 +799,8 @@ def research_required(project_dir: Path) -> bool:
 
 
 def next_stage(project_dir: Path, *, episodes: list[str] | None = None,
-               excluded_units: set[str] = frozenset()) -> tuple[str, str | None] | None:
+               excluded_units: set[str] = frozenset(),
+               snapshots: dict[str, tuple[dict, bool]] | None = None) -> tuple[str, str | None] | None:
     """Первый незакрытый шаг. Порядок: research (там, где жанр его требует),
     story, затем эпизоды ПО ПОРЯДКУ, в каждом script → factcheck → characters →
     storyboard (спека §7: автономный режим идёт по всем)."""
@@ -828,6 +829,7 @@ def next_stage(project_dir: Path, *, episodes: list[str] | None = None,
     # независимые текстовые стадии следующих серий.
     ready = []
     versioned = versioned_project(project_dir)
+    snapshots = snapshots or {}
     for ep in episode_ids(project_dir) if episodes is None else episodes:
         script = project_dir / f"episodes/{ep}/script.md"
         script_state = artifact_state(project_dir, script)
@@ -857,7 +859,9 @@ def next_stage(project_dir: Path, *, episodes: list[str] | None = None,
         # Непригодный план съёмки — работа этапа storyboard, а не повод идти
         # дальше: тот же вердикт выносит `_paid_stage`, и спрашиваем его одной
         # функцией, чтобы два места не разошлись в ответе про один файл.
-        if not _shots_usable(project_dir, ep):
+        snapshot = snapshots.get(ep)
+        shots_ready = snapshot[0]["shots_plan_exists"] if snapshot else _shots_usable(project_dir, ep)
+        if not shots_ready:
             if versioned and (project_dir / "episodes" / ep / "shots.json").exists():
                 return ("production_blocked", ep)
             return ("storyboard", ep)
@@ -871,7 +875,8 @@ def next_stage(project_dir: Path, *, episodes: list[str] | None = None,
     # Общие референсы появляются раньше, поскольку они нужны для раскадровки.
     waiting = None
     for ep in ready:
-        paid = _production_stage(project_dir, ep, excluded_units) if versioned else _paid_stage(project_dir, ep)
+        paid = (_production_stage(project_dir, ep, excluded_units, snapshots.get(ep))
+                if versioned else _paid_stage(project_dir, ep))
         if paid in ("production_review", "production_blocked"):
             waiting = waiting or (paid, ep)
             continue
@@ -906,22 +911,27 @@ def production_gate(project_dir: Path, stage: str, episode: str | None,
             for problem in unit["problems"]] or ["Для этой стадии нет готовых к запуску материалов"]
 
 
-def _production_stage(project_dir: Path, episode: str, excluded: set[str]) -> str | None:
+def production_render_current(project_dir: Path, episode: str, plan: dict, manifest: Manifest) -> bool:
     from factory.montage import render_is_current
-    from factory.production_plan import build_plan
-    from factory.shots import load_shots
 
-    plan = build_plan(project_dir, episode)
+    return plan["assembly"]["status"] == "ready" and render_is_current(
+        project_dir, episode, {}, manifest, plan)
+
+
+def _production_stage(project_dir: Path, episode: str, excluded: set[str],
+                      snapshot: tuple[dict, bool] | None = None) -> str | None:
+    from factory.production_plan import build_plan
+
+    plan = snapshot[0] if snapshot else build_plan(project_dir, episode)
     for unit in plan["units"]:
         if unit["required"] and unit["status"] == "ready" and unit["item_id"] not in excluded:
             stage = unit_stage(unit)
             if genre_stage_problem(project_dir, stage) is None:
                 return stage
     if plan["assembly"]["status"] == "ready":
-        shots = load_shots(project_dir / "episodes" / episode / "shots.json", project_dir, episode,
-                           check_ref_files=False)
-        manifest = Manifest(project_dir / "manifest.json")
-        return None if render_is_current(project_dir, episode, shots, manifest, plan) else "render"
+        current = snapshot[1] if snapshot else production_render_current(
+            project_dir, episode, plan, Manifest(project_dir / "manifest.json"))
+        return None if current else "render"
     if any(unit["required"] and unit["status"] == "review" for unit in plan["units"]):
         return "production_review"
     return "production_blocked"
@@ -1043,16 +1053,17 @@ def _edited_since_commit(path: Path) -> bool:
     (находка D-1 первого живого прогона). Frontmatter служебный, его пишет машина;
     правка человека — это изменение значимого тела.
     """
-    root = subprocess.run(["git", "rev-parse", "--show-toplevel"],
-                          capture_output=True, encoding="utf-8", errors="replace")
-    # Вне git-репозитория (и при любой другой невозможности определить корень)
-    # git отдаёт ненулевой код вместе с ошибкой в stderr — считаем «не правлен»,
-    # как и раньше.
-    if root.returncode != 0 or root.stderr.strip():
+    try:
+        root = subprocess.run(["git", "rev-parse", "--show-toplevel"],
+                              capture_output=True, encoding="utf-8", errors="replace")
+        if root.returncode != 0 or root.stderr.strip():
+            return False
+        rel = Path(os.path.relpath(path, root.stdout.strip())).as_posix()
+        result = subprocess.run(["git", "show", f"HEAD:{rel}"],
+                                capture_output=True, encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        # Git здесь нужен только для подсказки о правке текста.
         return False
-    rel = Path(os.path.relpath(path, root.stdout.strip())).as_posix()
-    result = subprocess.run(["git", "show", f"HEAD:{rel}"],
-                            capture_output=True, encoding="utf-8", errors="replace")
     # Файла нет в HEAD (новый, ещё не коммитился) — тот же принцип: непустой
     # stderr значит git не смог отдать версию, сравнивать не с чем.
     if result.returncode != 0 or result.stderr.strip():

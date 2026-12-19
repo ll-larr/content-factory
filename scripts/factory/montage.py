@@ -393,8 +393,9 @@ def render_is_current(project_dir: Path, episode: str, shots: dict, manifest, pl
             rendered = dest.stat().st_mtime_ns
             return all(f.stat().st_mtime_ns <= rendered for f in files if f.is_file())
         knowledge = Path(__file__).resolve().parents[2] / "knowledge"
+        snapshot = plan if versioned and "assembly" in plan else None
         edit_list = build_edit_list(project, project_dir, episode, shots, manifest,
-                                    fmt=fmt, plan=plan, knowledge_dir=knowledge)
+                                    fmt=fmt, plan=plan, knowledge_dir=knowledge, production_plan=snapshot)
         recorded = json.loads(info.read_text(encoding="utf-8"))
         signature = recorded["signature"]
         if (signature != render_signature(project, project_dir, edit_list)

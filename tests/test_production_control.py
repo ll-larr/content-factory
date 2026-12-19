@@ -261,6 +261,19 @@ def test_explicit_migrate_activates_local_roles_and_preserves_old_final(project,
     assert any(unit["kind"] == "voice_sample" for unit in build_plan(root, EP)["units"])
 
 
+def test_wangp_catalog_separates_local_availability_from_project_compatibility(project, monkeypatch):
+    monkeypatch.setattr(webapp, "_installed_wangp", lambda: [
+        {"model": "missing", "roles": ["image"], "available": False},
+        {"model": "incompatible", "roles": ["video"], "available": True,
+         "capabilities": {"allowed_durations": [999]}},
+    ])
+    rows = {option["model"]: option for role in webapp.model_roles(project)
+            for option in role["candidates"] if option["provider"] == "wangp"}
+    assert rows["missing"]["local_available"] is False and rows["missing"]["selectable"] is False
+    assert rows["incompatible"]["local_available"] is True and rows["incompatible"]["selectable"] is False
+    assert "local_available" not in rows["model-image"]
+
+
 def test_worker_actions_and_lora_selection_are_explicit(project, monkeypatch):
     root = project
     calls = []

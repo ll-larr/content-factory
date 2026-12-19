@@ -1,8 +1,8 @@
 """Текстовые стадии: что читаем, что пишем и каким промптом просим.
 
 Системный промпт объединяет тело скилла (`.claude/skills/factory-*/SKILL.md`
-без frontmatter) и карточку жанра. Правки в скилле действуют для Claude Code,
-Codex и OpenRouter.
+без frontmatter), карточку жанра и применимые правила удержания внимания.
+Правки в скиллах действуют для Claude Code, Codex и OpenRouter.
 
 Здесь только доставка: собрать промпт, разобрать ответ, разложить файлы. Ни одного
 решения о том, каким должен быть сценарий, в этом модуле нет.
@@ -23,7 +23,7 @@ import yaml
 from factory import references
 from factory.artifact import ArtifactError, split_frontmatter
 from factory.genres import GenreError, load_genre, stage_allowed
-from factory.project import ProjectError, load_project
+from factory.project import Project, ProjectError, load_project
 from factory.safety import inside, is_safe_name
 
 # Разделители файловых блоков. Не JSON: длинный текст с кавычками и переводами
@@ -66,6 +66,24 @@ _TEXT_META_FIELDS = ("kind", "id", "name", "title", "characters", "duration", "d
 _APPROVAL_FIELDS = ("content_sha", "approved_by", "approved_at", "approved_run_id", "approved_mode",
                     "approval_reason", "depends_on")
 _REFERENCE_STAGES = {"pitch", "story", "script", "characters", "storyboard", "audio_plan"}
+_RETENTION_SKILL = "factory-story-loops"
+_RETENTION_BY_STAGE = {
+    "pitch": "Питч",
+    "story": "Библия и арка",
+    "script": "Сценарий",
+    "storyboard": "Раскадровка",
+    "audio_plan": "План звука",
+}
+_RETENTION_BY_MODE = {
+    "natural": "Естественное",
+    "enhanced": "Усиленное",
+    "maximum": "Максимальное",
+}
+_RETENTION_STORY_GENRES = {
+    "animation": "Мультфильм",
+    "anime": "Аниме",
+    "live_action": "Игровое кино",
+}
 _REFERENCE_VERSION = "reference_guidance"
 _REFERENCE_BUDGET = 16000
 _REFERENCE_RULES = (
@@ -219,11 +237,15 @@ def build_prompt(stage_id: str, project_dir: Path | str, repo_root: Path | str,
     genre_body = (Path(repo_root) / "knowledge" / "genres" /
                   f"{genre['id']}.md").read_text(encoding="utf-8")
 
-    system = "\n\n".join([
+    system_parts = [
         skill_body(repo_root, stage.skill),
         "## Жанр проекта\n\n" + genre_body,
-        _format_rules(),
-    ])
+    ]
+    retention = _retention_rules(repo_root, stage_id, project)
+    if retention:
+        system_parts.append(retention)
+    system_parts.append(_format_rules())
+    system = "\n\n".join(system_parts)
     if project.schema_version == 2 and stage_id in _V2_SCHEMA:
         system += ("\n\n## Формат Content Factory 0.2\n\n" + _V2_SCHEMA[stage_id]
                    + " При правке сохраняй существующие ID и используй свежий ID для нового материала.")
@@ -245,6 +267,37 @@ def build_prompt(stage_id: str, project_dir: Path | str, repo_root: Path | str,
 
         user = _redact(user)
     return Prompt(system=system, user=user, stage=stage, outputs=outputs)
+
+
+def _retention_rules(repo_root: Path | str, stage_id: str, project: Project) -> str:
+    stage = _RETENTION_BY_STAGE.get(stage_id)
+    if stage is None or project.retention_mode == "off":
+        return ""
+
+    mode = _RETENTION_BY_MODE[project.retention_mode]
+    selected = ["Общие правила", mode]
+    if project.genre == "educational":
+        selected.append("Познавательное видео")
+    elif stage_id in ("pitch", "story", "script") and project.genre in _RETENTION_STORY_GENRES:
+        selected.append(_RETENTION_STORY_GENRES[project.genre])
+    if project.format == "shorts_9x16":
+        selected.append("Shorts")
+    selected.append(stage)
+
+    body = skill_body(repo_root, _RETENTION_SKILL)
+    # Каждый раздел второго уровня в скилле можно включать отдельно.
+    sections = {}
+    for block in ("\n" + body).split("\n## ")[1:]:
+        title, _, rules = block.partition("\n")
+        sections[title.strip()] = rules.strip()
+
+    parts = [f"## Удержание внимания — {mode}"]
+    for title in selected:
+        rules = sections.get(title)
+        if not rules:
+            raise StageError(f"скилл {_RETENTION_SKILL}: пустой или отсутствующий раздел {title!r}")
+        parts.append(rules)
+    return "\n\n".join(parts)
 
 
 def _reference_scope(stage_id: str, episode: str | None) -> str | None:

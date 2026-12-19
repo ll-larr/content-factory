@@ -10,6 +10,8 @@ from pathlib import Path
 VALID_QUALITY = {"high": 5, "budget": 10}  # режим -> секунд на отрезок (спека §4)
 VALID_STRICTNESS = {"low", "medium", "high"}
 VALID_RESOLUTIONS = {"720p", "1080p"}
+RETENTION_MODES = ("off", "natural", "enhanced", "maximum")
+DEFAULT_RETENTION_MODE = "natural"
 
 
 def valid_resolution(value, schema_version: int) -> bool:
@@ -133,6 +135,12 @@ class ProjectError(ValueError):
     pass
 
 
+def checked_retention_mode(value: object) -> str:
+    if not isinstance(value, str) or value not in RETENTION_MODES:
+        raise ProjectError(f"Для retention_mode допустимы {', '.join(RETENTION_MODES)}")
+    return value
+
+
 def _text_option(value, label: str) -> str | None:
     if value is None:
         return None
@@ -214,6 +222,7 @@ class Project:
     max_rejections: int
     resolution: str
     raw: dict
+    retention_mode: str = DEFAULT_RETENTION_MODE
 
     @property
     def schema_version(self) -> int:
@@ -414,6 +423,7 @@ def load_project(path: Path) -> Project:
         raise ProjectError(f"unsupported project schema_version: {version!r}")
     if "bypass_permission" in data and type(data["bypass_permission"]) is not bool:
         raise ProjectError("bypass_permission must be true or false")
+    retention_mode = checked_retention_mode(data.get("retention_mode", DEFAULT_RETENTION_MODE))
 
     ptype = data.get("type")
     if ptype not in REQUIRED_BY_TYPE:
@@ -483,5 +493,5 @@ def load_project(path: Path) -> Project:
         visual_mode=visual_mode, theme=data["theme"],
         language=data.get("language", "en"), models=data["models"],
         quality_mode=quality, review_strictness=strictness,
-        max_rejections=max_rejections, resolution=resolution, raw=data,
+        max_rejections=max_rejections, resolution=resolution, raw=data, retention_mode=retention_mode,
     )

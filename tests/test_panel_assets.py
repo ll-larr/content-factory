@@ -53,6 +53,7 @@ def test_astryx_theme_fonts_and_icons(get):
         assert _asset(get, "/astryx/" + source.removeprefix("./"), "font/woff2").startswith(b"wOF2")
 
     assert b"window.cfIcon" in _asset(get, "/icons.js", "text/javascript")
+    assert b"FactoryWorkflow" in _asset(get, "/workflow.js", "text/javascript")
 
 
 @pytest.mark.parametrize(("name", "aspect"), [("wide", (16, 9)), ("short", (9, 16))])

@@ -28,10 +28,13 @@ from factory.providers import voicestudio, wangp
 from factory.shots import load_shots
 from factory.tasks import TaskRunner
 from factory.text import engine, stages
+from factory.timeline import Timeline
 from factory_cli_entry import _mod as cli
 
 
 EMPTY, FILLED, LEGACY, EDUCATIONAL = "01-Новый проект", "02-Вечерний вокзал", "03-Архив", "04-Источники"
+WIDE_MANUAL = "05-Рассвет над каналом"
+CREATED = "Проверка короткого ролика"
 EP = "ep01"
 VOICE, REVIEW = f"{EP}/audio/v1", f"{EP}/audio/v2"
 MUSIC = f"{EP}/audio/music"
@@ -72,16 +75,21 @@ class PreviewPrice:
     download = fail_outside
 
 
-REFERENCE_PROCESS = """
+NO_NETWORK = """
 import socket
+
+def fail(*args, **kwargs):
+    raise RuntimeError('No network or provider tasks are allowed in smoke fixture workers')
+
+socket.socket.connect = socket.socket.connect_ex = socket.create_connection = fail
+"""
+
+
+REFERENCE_PROCESS = NO_NETWORK + """
 import sys
 import time
 from pathlib import Path
 
-def fail(*args, **kwargs):
-    raise RuntimeError('No network is allowed in the reference fixture')
-
-socket.socket.connect = socket.socket.connect_ex = socket.create_connection = fail
 script, signal, answer = sys.argv[1:4]
 sys.path.insert(0, str(Path(script).parent))
 import analyze_references
@@ -116,18 +124,53 @@ raise SystemExit(analyze_references.main(sys.argv[4:]))
 """
 
 
-class ReferenceFixtureTasks(TaskRunner):
+BUILD_PROCESS = NO_NETWORK + """
+import sys
+from pathlib import Path
+
+script, directory = sys.argv[1:3]
+sys.path.insert(0, str(Path(script).parent))
+import timeline_worker
+
+timeline_worker.generate = fail
+raise SystemExit(timeline_worker.main([directory]))
+"""
+
+
+class SmokeTasks(TaskRunner):
     def __init__(self, work: Path) -> None:
         super().__init__()
         self.work = work
         self.starts = 0
 
     def start(self, cmd, meta=None, *, finalize=None):
-        if (meta or {}).get("kind") != "references" or Path(cmd[1]).name != "analyze_references.py":
+        metadata = meta or {}
+        if (metadata.get("kind") == "references" and len(cmd) >= 2 and cmd[0] == sys.executable
+                and Path(cmd[1]).resolve() == REPO / "scripts" / "analyze_references.py"):
+            self.starts += 1
+            signal = self.work / f"reference-{self.starts}.ready"
+            local = [sys.executable, "-c", REFERENCE_PROCESS, cmd[1], str(signal), REFERENCE_INSTRUCTIONS, *cmd[2:]]
+            return super().start(local, meta, finalize=finalize)
+        if metadata.get("kind") == "timeline":
+            return self.start_build(cmd, metadata, finalize)
+        fail_outside()
+
+    def start_build(self, cmd, meta, finalize):
+        worker = REPO / "scripts" / "timeline_worker.py"
+        prefix = [sys.executable, "-I", "-X", "utf8", str(worker)]
+        project_name = meta.get("project")
+        if (meta.get("timeline_action") != "build" or project_name not in {CREATED, WIDE_MANUAL} or meta.get("episode") != EP
+                or len(cmd) != 6 or cmd[:5] != prefix):
             fail_outside()
-        self.starts += 1
-        signal = self.work / f"reference-{self.starts}.ready"
-        local = [sys.executable, "-c", REFERENCE_PROCESS, cmd[1], str(signal), REFERENCE_INSTRUCTIONS, *cmd[2:]]
+        directory = Path(cmd[5]).resolve(strict=True)
+        if directory.parent != self.work / "jobs" or not directory.name.startswith("factory-timeline-job-"):
+            fail_outside()
+        job = json.loads((directory / "job.json").read_bytes())
+        project = self.work / "projects" / project_name
+        if job.get("action") != "build" or not job.get("clips") or any(
+                not Path(clip["path"]).resolve(strict=True).is_relative_to(project) for clip in job["clips"]):
+            fail_outside()
+        local = [*prefix[:4], "-c", BUILD_PROCESS, str(worker), str(directory)]
         return super().start(local, meta, finalize=finalize)
 
     def cancel(self, *args, **kwargs):
@@ -165,7 +208,7 @@ def install_safety_guards(work: Path) -> None:
         "provider": "voicestudio", "available": True, "name": "Тестовый движок", "roles": ["tts"],
         "capabilities": {"supports_direction": True}}], "profiles": PROFILES}
     production.get_provider = estimate.get_provider = lambda *_: PreviewPrice()
-    serve.RUNNER = ReferenceFixtureTasks(work)
+    serve.RUNNER = SmokeTasks(work)
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -275,7 +318,8 @@ def prepare_filled(projects: Path, assets: Path) -> tuple[Path, dict]:
                                          selection_revision=candidate["selection_revision"])["take_id"]
     plan = build_plan(root, EP)
     project = takes.load_episode_project(root, EP, manifest)
-    sheet = build_edit_list(project, root, EP, load_shots(directory / "shots.json", root), manifest, production_plan=plan)
+    sheet = build_edit_list(project, root, EP, load_shots(directory / "shots.json", root), manifest,
+                            fmt="9x16", production_plan=plan)
     takes.record_build(manifest, EP, project, plan, sheet, media1,
                        plan_files=takes.capture_plan_files(root, EP), signature=render_signature(project, root, sheet))
     candidate = offer(REVIEW, assets / "porter-alt.wav")
@@ -320,10 +364,42 @@ def prepare_educational(projects: Path) -> None:
     tables(root, approve_script=False)
 
 
+def prepare_wide_manual(projects: Path, media: Path) -> None:
+    webapp.create_project(projects, {"name": WIDE_MANUAL, "theme": "Лодка на канале в раннем утреннем свете",
+        "genre": "animation", "format": "wide_16x9", "language": "ru", "audience": "6+",
+        "episodes": 1, "episode_duration_sec": 6})
+    root = projects / WIDE_MANUAL
+    brief = json.loads((root / "project.json").read_bytes())
+    brief["autonomy"] = "manual"
+    brief["models"]["text"] = {"engine": "codex", "model": None, "effort": None}
+    write_json(root / "project.json", brief)
+
+    timeline = Timeline(root, EP)
+    revision = timeline.view()["revision"]
+    for label, boat in (("Лодка у берега.png", 140), ("Лодка на середине канала.png", 360)):
+        shot = media / label
+        ffmpeg("-f", "lavfi", "-i", "color=c=0x29354e:s=640x360,"
+            "drawbox=x=0:y=142:w=640:h=36:color=0xc28b6b:t=fill,"
+            "drawbox=x=0:y=178:w=640:h=182:color=0x224760:t=fill,"
+            "drawbox=x=0:y=114:w=155:h=93:color=0x182b3e:t=fill,"
+            "drawbox=x=22:y=141:w=104:h=6:color=0xe6b680:t=fill,"
+            "drawbox=x=466:y=98:w=174:h=109:color=0x182b3e:t=fill,"
+            "drawbox=x=495:y=134:w=109:h=6:color=0xe6b680:t=fill,"
+            "drawbox=x=35:y=231:w=570:h=3:color=0x537a83:t=fill,"
+            "drawbox=x=75:y=297:w=490:h=4:color=0x537a83:t=fill,"
+            f"drawbox=x={boat}:y=255:w=123:h=14:color=0xf0b77a:t=fill,"
+            f"drawbox=x={boat + 29}:y=242:w=58:h=13:color=0xeddace:t=fill",
+            "-frames:v", "1", "-threads", "1", shot)
+        revision = timeline.upload(label, shot.read_bytes(), revision)["revision"]
+
+
 def serve_fixtures(work: Path) -> None:
     if not work.is_relative_to(Path(tempfile.gettempdir()).resolve()) or not work.name.startswith("content-factory-smoke-work-"):
         raise ValueError("The smoke server only accepts a work directory allocated in the system temp folder")
     projects, media = work / "projects", work / "fixtures"
+    jobs = work / "jobs"
+    jobs.mkdir()
+    tempfile.tempdir = str(jobs)
     media.mkdir()
     wide = video(media / "wide.mp4", "color=c=0x14324d:s=320x180:r=24,drawbox=x=0:y=138:w=320:h=4:color=0x89a1bb:t=fill")
     video(media / "platform.mp4", "color=c=0x14324d:s=180x320:r=24,"
@@ -349,6 +425,7 @@ def serve_fixtures(work: Path) -> None:
     filled, expected = prepare_filled(projects, media)
     prepare_legacy(projects, wide)
     prepare_educational(projects)
+    prepare_wide_manual(projects, media)
     serve.PROJECTS_ROOT = projects
     audit = []
     lock = Lock()
@@ -374,16 +451,38 @@ def serve_fixtures(work: Path) -> None:
             with lock:
                 audit.append(path)
             if path not in {"/api/production/edit", "/api/production/decide", "/api/models",
-                            "/api/references/upload", "/api/references", "/api/cancel"}:
-                return self._error(403, "This smoke server permits fixture edits, take decisions and local references only")
+                            "/api/references/upload", "/api/references", "/api/cancel",
+                            "/api/new", "/api/project-edit", "/api/delete", "/api/settings",
+                            "/api/timeline", "/api/timeline/upload"}:
+                return self._error(403, "This smoke server only permits fixture edits, local references and local assembly")
             return super().do_POST()
+
+        def _post_json(self, path, payload):
+            project = payload.get("project")
+            action = payload.get("action")
+            timeline_edit = (project == CREATED and action in {"add", "edit", "move", "build"}
+                             or project == WIDE_MANUAL and action == "build")
+            if ((path == "/api/new" and payload.get("name") != CREATED)
+                    or (path in {"/api/project-edit", "/api/delete"} and project != CREATED)
+                    or (path == "/api/settings" and (project not in {CREATED, FILLED, EDUCATIONAL}
+                        or not set(payload) <= {"project", "autonomy", "bypass_permission"}))
+                    or (path == "/api/timeline" and (not timeline_edit or payload.get("episode") != EP))):
+                return self._error(403, "This operation is outside the browser fixture")
+            return super()._post_json(path, payload)
+
+        def _upload_timeline(self, query, data):
+            options = self._reference_query(query, {"project", "episode", "name", "revision", "clip_id"})
+            if options.get("project") != CREATED or options.get("episode") != EP:
+                return self._error(403, "Manual montage only uses the disposable browser project")
+            return super()._upload_timeline(query, data)
 
         def log_message(self, _format, *_args):
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), SmokeHandler) as server:
         print(json.dumps({"url": f"http://127.0.0.1:{server.server_port}", "empty": EMPTY, "filled": FILLED, "legacy": LEGACY,
-                          "educational": EDUCATIONAL,
+                          "educational": EDUCATIONAL, "created": CREATED, "wide_manual": WIDE_MANUAL,
+                          "second_frame": str(media / "window.png"),
                           "episode": EP, "voice": VOICE, "review": REVIEW, "music": MUSIC,
                           "original": ORIGINAL, "changed": CHANGED, "ref_photo": str(ref_photo), "ref_video": str(ref_video),
                           "reference_instructions": REFERENCE_INSTRUCTIONS, **expected}, ensure_ascii=False), flush=True)

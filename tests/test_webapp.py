@@ -275,6 +275,9 @@ class FakeRunner:
         self.busy = busy
         self.started = None
 
+    def is_running(self):
+        return self.busy
+
     def start(self, cmd, meta=None):
         if self.busy:
             from factory.tasks import TaskBusyError
@@ -852,6 +855,25 @@ def test_unknown_autonomy_is_refused(root):
     with pytest.raises(webapp.WebappError):
         webapp.set_project_settings(root / "pilot", {"autonomy": "как-нибудь"},
                                     KNOWLEDGE)
+
+
+def test_manual_settings_apply_only_in_versioned_projects_and_clear_bypass(root):
+    project = root / "pilot"
+    with pytest.raises(webapp.WebappError):
+        webapp.set_project_settings(project, {"autonomy": "manual"}, KNOWLEDGE)
+
+    # A migrated project can keep a v1 brief while its manifest is already v2.
+    with Manifest(project / "manifest.json").edit() as live:
+        live.data["schema_version"] = 2
+    webapp.set_project_settings(project, {"autonomy": "full", "bypass_permission": True}, KNOWLEDGE)
+    with pytest.raises(webapp.WebappError):
+        webapp.set_project_settings(project, {"autonomy": "manual", "bypass_permission": True}, KNOWLEDGE)
+
+    saved = webapp.set_project_settings(project, {"autonomy": "manual"}, KNOWLEDGE)
+    assert saved["autonomy"] == "manual"
+    assert saved["bypass_permission"] is False
+    saved = webapp.set_project_settings(project, {"autonomy": "full"}, KNOWLEDGE)
+    assert saved["bypass_permission"] is False
 
 
 # --- длительность отрезка и серии ------------------------------------------

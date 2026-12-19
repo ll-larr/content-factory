@@ -1,10 +1,13 @@
 """Изолированный процесс WanGP. Точка входа работает в окружении WanGP."""
 from __future__ import annotations
 
+import ast
+from ipaddress import ip_address
 import math
 import os
 from pathlib import Path
 import re
+import socket
 import sys
 import time
 from uuid import uuid4
@@ -14,7 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "factory" / "providers"
 
 from local_state import (LockBusy, PENDING, StateError, digest, file_digest, lock_file,
                          private_directory, read_record, write_atomic, write_record)
-from wangp_request import RequestError, _facts, capabilities, prepare_request, recover_record, result_source, roles
+from wangp_request import (RequestError, _facts, capabilities, lora_collection, prepare_request,
+                           recover_record, result_source, roles)
 
 
 def _failure(error: object) -> str:
@@ -26,6 +30,68 @@ def _failure(error: object) -> str:
     if "offline" in text or "filenotfound" in text:
         return "WanGP: отсутствует обязательный локальный компонент. Проверьте конфигурацию модели"
     return "WanGP завершил задание с ошибкой. Проверьте локальную установку и параметры модели"
+
+
+class _OfflineNetworkError(PermissionError):
+    pass
+
+
+def _block_external_connections(event: str, args: tuple) -> None:
+    if event in {"socket.connect", "socket.sendto", "socket.sendmsg"}:
+        sock, address = args
+        if sock.family not in {socket.AF_INET, socket.AF_INET6} or address is None:
+            return
+        host = address[0]
+    elif event == "socket.getnameinfo":
+        host = args[0][0]
+    elif event in {"socket.getaddrinfo", "socket.gethostbyaddr", "socket.gethostbyname"}:
+        host = args[0]
+    else:
+        return
+
+    if isinstance(host, bytes):
+        host = host.decode("ascii", errors="replace")
+    if host is None or (isinstance(host, str) and host.casefold().rstrip(".") == "localhost"):
+        return
+    try:
+        address = ip_address(host)
+    except ValueError:
+        pass
+    else:
+        mapped = getattr(address, "ipv4_mapped", None)
+        if address.is_loopback or (mapped is not None and mapped.is_loopback):
+            return
+    raise _OfflineNetworkError("WanGP offline")
+
+
+def _supports_offline_flag(root: Path) -> bool:
+    try:
+        parser_source = (root / "shared" / "cli_args.py").read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return True  # API с собственным разбором аргументов получает штатный флаг.
+    for node in ast.walk(ast.parse(parser_source)):
+        if isinstance(node, ast.Call):
+            name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", None)
+            if name in {"add", "add_argument"} and any(
+                    isinstance(arg, ast.Constant) and arg.value == "--offline" for arg in node.args):
+                return True
+    return False
+
+
+def _startup_failure(error: Exception | SystemExit) -> str:
+    if isinstance(error, SystemExit):
+        if error.code == 2:
+            return "WanGP отклонил параметры запуска. Проверьте конфигурацию и версию WanGP"
+        return "WanGP прервал инициализацию Python API. Проверьте его окружение и зависимости"
+    if isinstance(error, _OfflineNetworkError):
+        return "WanGP запросил сетевое подключение при запуске. Проверьте наличие локальных компонентов"
+    if isinstance(error, FileNotFoundError):
+        return "Для запуска WanGP не хватает локального файла. Проверьте комплектность установки"
+    if isinstance(error, (ImportError, SyntaxError)):
+        return "Не удалось загрузить Python API WanGP. Проверьте версию WanGP и зависимости его окружения"
+    if isinstance(error, StateError):
+        return "Не удалось восстановить очередь WanGP. Проверьте состояние локального журнала"
+    return "Не удалось инициализировать Python API WanGP. Проверьте локальную установку и окружение"
 
 
 class Progress:
@@ -99,7 +165,7 @@ class Worker:
         result = self.session.list_loras(model)
         if result.get("supported") is not True:
             return []
-        collection = (self.root / self.session.get_lora_dir(model)).resolve()
+        collection = lora_collection(self.session, model, self.root)
         rows = {}
         for item in result.get("loras", []):
             source = (collection / item).resolve() if isinstance(item, str) else None
@@ -258,24 +324,40 @@ class Worker:
         self.cancel_sent = False
         self._status("idle")
 
-    def serve(self):
+    def _initialize(self):
+        native_offline = _supports_offline_flag(self.root)
+        os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", GRADIO_ANALYTICS_ENABLED="False")
+        if not native_offline:
+            # В старом API прямые загрузки по URL обходят настройки Hugging Face.
+            os.environ.update(NO_PROXY="*", no_proxy="*")
+            sys.addaudithook(_block_external_connections)
+
+        sys.path.insert(0, str(self.root))
+        from shared.api import init
+
+        if (self.root / "shared" / "resolutions.py").is_file():
+            from shared import resolutions
+
+            validator = getattr(resolutions, "validate_agent_resolution", None)
+            if callable(validator):
+                self.validate_resolution = validator
+
+        flags = ["--offline"] if native_offline else []
+        if self.library:
+            flags += ["--loras", str(self.library)]
+        self.session = init(root=self.root, output_dir=self.state / "media",
+                            cli_args=flags, console_output=False, console_isatty=False)
+
+    def serve(self) -> int:
         self._status("starting")
         try:
             self._recover()
-            # WanGP sys.path и тяжёлые зависимости существуют только в worker.
-            sys.path.insert(0, str(self.root))
-            from shared.api import init
+            self._initialize()
+        except (Exception, SystemExit) as exc:
+            self._status("unavailable", error=_startup_failure(exc))
+            return 2 if isinstance(exc, SystemExit) and exc.code == 2 else 1
 
-            if (self.root / "shared" / "resolutions.py").is_file():
-                from shared.resolutions import validate_agent_resolution
-
-                self.validate_resolution = validate_agent_resolution
-
-            flags = ["--offline"]
-            if self.library:
-                flags += ["--loras", str(self.library)]
-            self.session = init(root=self.root, output_dir=self.state / "media",
-                                cli_args=flags, console_output=False, console_isatty=False)
+        try:
             self._status("idle")
             while self.status != "stopping":
                 self._commands()
@@ -289,20 +371,25 @@ class Worker:
             self.session.close()
             self._status("stopped")
         except Exception as exc:
-            message = "Не удалось загрузить Python API WanGP. Проверьте его окружение и версию"
-            self._status("unavailable", error=message if self.session is None else _failure(exc))
+            self._status("unavailable", error=_failure(exc))
+            return 1
+        return 0
 
 
 def main(argv: list[str]) -> int:
     state, root, *library_arg = map(Path, argv)
     private_directory(state)
     with lock_file(state / "worker.lock", timeout=0):
-        source = (root / "wgp.py").read_text(encoding="utf-8")
+        worker = Worker(state, root, library_arg[0] if library_arg else None, "unknown")
+        try:
+            source = (root / "wgp.py").read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError) as exc:
+            worker._status("unavailable", error=_startup_failure(exc))
+            return 1
         version = re.search(r'^WanGP_version\s*=\s*["\']([A-Za-z0-9._-]+)["\']', source, re.MULTILINE)
-        worker = Worker(state, root, library_arg[0] if library_arg else None,
-                        version[1] if version else "unknown")
-        worker.serve()
-    return 0
+        if version:
+            worker.version = version[1]
+        return worker.serve()
 
 
 if __name__ == "__main__":

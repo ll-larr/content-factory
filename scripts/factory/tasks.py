@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
@@ -37,6 +38,7 @@ JOURNAL_SIZE = 400
 # панели: живой прогон 2026-09-09 оборвался по таймауту движка после четверти
 # часа тишины, и до этого момента на экране не было ничего.
 HEARTBEAT_SECONDS = 60
+_TREE_TASKS = {"references", "timeline"}
 
 
 class TaskBusyError(RuntimeError):
@@ -86,6 +88,15 @@ class TaskRunner:
             return self._continuing or (self._task is not None
                                         and self._task["status"] == "running")
 
+    @contextmanager
+    def guard_change(self, project_id: str):
+        """Синхронизировать правку проекта с регистрацией и завершением задачи."""
+        with self._lock:
+            if (self._task and self._task["project"] == project_id
+                    and (self._continuing or self._task["status"] == "running")):
+                raise TaskBusyError("В проекте идёт задача. Дождитесь её окончания или остановите её.")
+            yield
+
     # --- запуск ---
 
     def start(self, cmd: list[str], meta: dict | None = None, *,
@@ -112,6 +123,7 @@ class TaskRunner:
                 "stage": meta.get("stage"),
                 **({"run_id": meta["run_id"]} if meta.get("run_id") else {}),
                 **({"reference_id": meta["reference_id"]} if meta.get("reference_id") else {}),
+                **({"timeline_action": meta["timeline_action"]} if meta.get("timeline_action") else {}),
                 "status": "running",
                 "lines": deque(maxlen=self._journal_size),
                 "exit_code": None,
@@ -125,11 +137,14 @@ class TaskRunner:
             # stderr в тот же поток: человек читает ОДИН журнал, разделять
             # потоки ему нечем, а трейсбек провайдера — такая же часть истории,
             # как и «снято 3 из 3».
+            # На Windows сервер читает команды лаунчера из stdin. Отдельный
+            # пустой ввод позволяет задаче запуститься, пока сервер ждёт команду.
             proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
                 env=self._child_env(),
-                start_new_session=task["kind"] == "references" and os.name != "nt")
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                start_new_session=task["kind"] in _TREE_TASKS and os.name != "nt")
 
             self._proc = proc
             self._task = task
@@ -184,7 +199,8 @@ class TaskRunner:
                     try:
                         problem = finalize(code == 0 and not self._cancelling)
                     except Exception:  # noqa: BLE001
-                        problem = "Не удалось завершить разбор референса."
+                        problem = ("Не удалось сохранить результат ручного монтажа." if task["kind"] == "timeline"
+                                   else "Не удалось завершить разбор референса.")
                     if problem:
                         task["lines"].append(_redact(problem))
                         code = code or 1
@@ -243,7 +259,7 @@ class TaskRunner:
         """Прервать текущую задачу. Возвращает False, если прерывать нечего."""
         with self._lock:
             if task_id is not None and (self._task is None or self._task["id"] != task_id
-                                        or self._task["kind"] != "references"):
+                                        or self._task.get("run_id")):
                 return False
             if self._continuing:
                 self._cancelling = True
@@ -253,13 +269,13 @@ class TaskRunner:
             if self._task is None or self._task["status"] != "running":
                 return False
             proc, task = self._proc, self._task
-            if self._cancelling and task["kind"] == "references":
+            if self._cancelling and task["kind"] in _TREE_TASKS:
                 return False
             self._cancelling = True
             task["lines"].append("— прервано человеком из панели")
-            if proc is not None and terminate and task["kind"] == "references":
+            if proc is not None and terminate and task["kind"] in _TREE_TASKS:
                 # Финализатор освобождает временный каталог после остановки дерева.
-                self._terminate_reference(proc)
+                self._terminate_tree(proc)
                 return True
 
         if proc is not None and terminate:
@@ -267,8 +283,8 @@ class TaskRunner:
         return True
 
     @staticmethod
-    def _terminate_reference(proc: subprocess.Popen) -> None:
-        """Прервать скрипт разбора вместе с запущенным им CLI."""
+    def _terminate_tree(proc: subprocess.Popen) -> None:
+        """Прервать локальную задачу вместе с запущенным ей CLI."""
         try:
             if os.name != "nt":
                 os.killpg(proc.pid, signal.SIGTERM)

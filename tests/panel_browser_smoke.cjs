@@ -16,11 +16,20 @@ const readline = require("node:readline");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const repo = path.resolve(__dirname, "..");
-const firstUnit = '[data-prod="section"][data-section="plan"]';
 const episodePlan = "#prod-content";
+const workflowDetail = "#workflow-detail";
+const projectHeader = "#prod-project-header";
+const readEstimate = `${projectHeader} button[data-prod="estimate"][data-view-only]`;
+const stepEstimate = `${workflowDetail} button[data-prod="estimate"]`;
+const stepButton = name => `.workflow-step[data-step-id="${name}"]`;
 const dialog = "#veil:not([hidden]) [role=dialog]";
 const frames = [[1440, 960], [390, 844]];
 const compactFrames = [[768, 900], [360, 800]];
+const wideFrame = [2560, 1280];
+const laptopFrame = [1366, 768];
+const composerProvider = "#composer-provider";
+const selectedProvider = (name, available = true) =>
+  `${composerProvider}:has(option[value="${name}"]:checked:${available ? "enabled" : "disabled"})`;
 const engineNames = ["claude-code", "codex", "openrouter"];
 const codexLogin = "Войдите в аккаунт ChatGPT через codex login.";
 const jevKeyHint = "Задайте TYPESAFE_API_KEY.";
@@ -200,7 +209,7 @@ function controls(browser) {
     }, [selector, text]));
   }
 
-  async function click(selector) {
+  async function click(selector, {button = "left", count = 1} = {}) {
     await present(selector);
     const point = await poll(`${selector} can be clicked`, () => evaluate(key => {
       const element = Array.from(document.querySelectorAll(key)).find(node => node.getClientRects().length);
@@ -211,8 +220,10 @@ function controls(browser) {
       const y = limits.top + limits.height / 2;
       return element.contains(document.elementFromPoint(x, y)) ? {x, y} : null;
     }, [selector]));
-    await browser.call("Input.dispatchMouseEvent", {type: "mousePressed", ...point, button: "left", clickCount: 1});
-    await browser.call("Input.dispatchMouseEvent", {type: "mouseReleased", ...point, button: "left", clickCount: 1});
+    for (let clickCount = 1; clickCount <= count; clickCount++) {
+      await browser.call("Input.dispatchMouseEvent", {type: "mousePressed", ...point, button, clickCount});
+      await browser.call("Input.dispatchMouseEvent", {type: "mouseReleased", ...point, button, clickCount});
+    }
   }
 
   async function change(selector, value) {
@@ -231,7 +242,7 @@ function controls(browser) {
 
   const value = selector => evaluate(key => document.querySelector(key)?.value, [selector]);
   const tab = name => click(`.tab[data-tab="${name}"]`);
-  const section = (name, container = "#ladder") => click(`${container} [data-prod="section"][data-section="${name}"]`);
+  const section = name => click(`#prod-navigation [data-prod="section"][data-section="${name}"]`);
   const project = name => click(`[data-project=${JSON.stringify(name)}]`);
   const scrollTop = () => evaluate(() => {
     document.getElementById("workspace").scrollTo(0, 0);
@@ -251,7 +262,13 @@ function controls(browser) {
     assert.equal(await value(selector), text, `Could not type into ${selector}`);
   }
   const escape = () => press("Escape", 27);
-  return { evaluate, present, click, change, fill, value, tab, section, project, scrollTop, noDialog, cancel, press, escape };
+  async function upload(selector, files) {
+    const {root} = await browser.call("DOM.getDocument", {depth: 1});
+    const {nodeId} = await browser.call("DOM.querySelector", {nodeId: root.nodeId, selector});
+    assert.ok(nodeId, `No fallback file input matches ${selector}`);
+    await browser.call("DOM.setFileInputFiles", {nodeId, files});
+  }
+  return { evaluate, present, click, change, fill, value, tab, section, project, scrollTop, noDialog, cancel, press, escape, upload };
 }
 
 async function snapshot(browser, destination, bounds) {
@@ -261,8 +278,394 @@ async function snapshot(browser, destination, bounds) {
   if (bounds) assert.deepEqual([pixels.readUInt32BE(16), pixels.readUInt32BE(20)], bounds);
 }
 
-async function exercise(browser, fixture, artifacts, report, {expectCreation, setCodex, expectTextPost,
-  expectReferencePosts, releaseReference}) {
+async function prepareFullscreen(browser, gui, report, name) {
+  // Headless Chrome can receive DevTools input even when its page is not focused.
+  await browser.call("Page.bringToFront");
+  const emulated = !await gui.evaluate(() => document.hasFocus());
+  if (emulated) {
+    await browser.call("Emulation.setFocusEmulationEnabled", {enabled: true});
+  }
+  const page = await gui.evaluate(() => ({enabled: document.fullscreenEnabled, focused: document.hasFocus(),
+    visibility: document.visibilityState}));
+  report.fullscreen[name] = {...page, emulated};
+}
+
+async function pauseOnDecodedFrame(gui, selector, fraction) {
+  const time = await gui.evaluate(async (key, offset) => {
+    const video = document.querySelector(key);
+    const decoded = () => new Promise(resolve => video.requestVideoFrameCallback(resolve));
+    video.muted = true;
+    await video.play();
+    await decoded();
+    video.pause();
+    const frame = decoded();
+    const seeked = new Promise(resolve => video.addEventListener("seeked", resolve, {once: true}));
+    video.currentTime = video.duration * offset;
+    await Promise.all([seeked, frame]);
+    return video.currentTime;
+  }, [selector, fraction]);
+  await poll("a decoded video frame is ready for the screenshot", () => gui.evaluate(key => {
+    const video = document.querySelector(key);
+    return video.paused && !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+  }, [selector]));
+  // The native controls fade out the buffering indicator after the frame is available.
+  await delay(350);
+  return time;
+}
+
+async function checkDock(gui, report, name, ...modelControls) {
+  const selectors = ["#prompt", composerProvider, "#send", "#composer-stages > summary", "#references-open", ...modelControls];
+  const layout = await gui.evaluate(keys => {
+    const dock = document.querySelector(".composer").getBoundingClientRect();
+    const workspace = document.getElementById("workspace").getBoundingClientRect();
+    const controls = keys.map(key => {
+      const control = document.querySelector(key);
+      if (!control) return {key};
+      const {top, left, bottom, right, width, height} = control.getBoundingClientRect();
+      const hit = document.elementFromPoint(left + width / 2, top + height / 2);
+      return {key, top, left, bottom, right, width, height, reachable: control.contains(hit)};
+    });
+    return {width: innerWidth, height: innerHeight, top: dock.top, bottom: dock.bottom,
+      workspaceBottom: workspace.bottom, controls};
+  }, [selectors]);
+  report.layout[name] = {...report.layout[name], dock: layout};
+  assert.ok(layout.top >= layout.workspaceBottom - 2 && Math.abs(layout.height - layout.bottom) <= 2,
+    `The composer is outside its bottom row in ${name}: ${JSON.stringify(layout)}`);
+  for (const control of layout.controls) {
+    assert.ok(control.reachable && control.height > 0 && control.width > 0 && control.left >= -1 &&
+      control.right <= layout.width + 1 && control.top >= layout.top - 1 && control.bottom <= layout.height + 1,
+    `The composer control ${control.key} is outside the visible viewport in ${name}: ${JSON.stringify(control)}`);
+  }
+}
+
+async function exerciseManual(browser, gui, fixture, report, {timeline, task, viewport, fit, writeShot}) {
+  const editor = "#prod-timeline .tl-shell";
+  const action = name => `${editor} [data-tl-action="${name}"]`;
+  const build = action("build");
+  const file = `${editor} [data-tl-slot="file"]`;
+  const prompt = "Отражение фонарей в тёмной воде канала";
+  await gui.present(editor, "Дорожка кадров");
+  await gui.present(`${editor} .tl-lane-empty`, "Добавьте первый кадр");
+  assert.equal(await gui.evaluate(() => document.querySelector("#prod-content .workflow") !== null), false);
+  await gui.present(`${build}:disabled`);
+  await gui.fill("#tl-prompt", prompt);
+  await gui.click(`${editor} [data-tl-slot="add"]:enabled`);
+  await gui.present(`${editor} .tl-clip-card`, prompt);
+  const [unready] = (await timeline()).clips;
+  assert.equal(unready.prompt, prompt);
+  assert.equal(unready.kind, "prompt");
+  assert.equal(unready.image_id, null);
+  await gui.present(`${build}:disabled`);
+
+  await browser.call("Page.setInterceptFileChooserDialog", {enabled: true});
+  await gui.click(action("replace"));
+  await gui.upload(file, [fixture.ref_photo]);
+  await poll("the selected prompt has its uploaded image", async () => {
+    const data = await timeline();
+    return data.ready_count === 1 && data.clips[0].id === unready.id;
+  });
+  await gui.present(`${editor} .tl-clip-card[aria-pressed="true"] img`);
+  await gui.click(action("import"));
+  await gui.upload(file, [fixture.second_frame]);
+  await gui.present(`${editor} .tl-clip-card[aria-pressed="true"]`, path.basename(fixture.second_frame));
+  await browser.call("Page.setInterceptFileChooserDialog", {enabled: false});
+  const twoClips = await timeline();
+  const second = twoClips.clips[1];
+  assert.equal(twoClips.ready_count, 2);
+  assert.equal(second.kind, "import");
+  assert.notEqual(twoClips.clips[0].image_id, second.image_id);
+  await gui.change("#tl-duration:enabled", "1.4");
+  await poll("the selected clip duration is saved", async () => (await timeline()).clips[1].duration_sec === 1.4);
+  await gui.click(action("left"));
+  const ordered = await poll("the changed clip order is saved", async () => {
+    const data = await timeline();
+    return data.clips[0].id === second.id && data.clips[1].id === unready.id ? data : null;
+  });
+  await gui.present(`${action("left")}:disabled`);
+  await poll("the timeline displays the saved clip order", () => gui.evaluate((first, second) => {
+    const [a, b] = Array.from(document.querySelectorAll(".tl-clip-card"), node => node.dataset.clipId);
+    return a === first && b === second;
+  }, ordered.clips.map(clip => clip.id)));
+  await gui.present(`${editor} .tl-readiness[value="2"][max="3"]`);
+  await gui.scrollTop();
+  await fit("desktop-manual-frames");
+  await writeShot("desktop-manual-frames", frames[0]);
+  report.actions.push("manual timeline saves a prompt, substitutes a real image, imports a second image, and persists the order and duration");
+
+  const previous = await task();
+  await gui.click(`${build}:enabled`, {count: 2});
+  await poll("local ffmpeg task completes", async () => {
+    const current = await task();
+    if (!current || current.id === previous?.id) return false;
+    assert.equal(current.kind, "timeline");
+    assert.equal(current.timeline_action, "build");
+    if (current.status === "failed") throw new Error(`Local ffmpeg assembly failed: ${current.lines.join("\n")}`);
+    return current.status === "done";
+  });
+  const completed = await timeline();
+  assert.equal(completed.build.fresh, true);
+  assert.equal(completed.build.duration_sec, ordered.duration_sec);
+  const player = `${editor} .tl-screen video`;
+  await gui.present(player);
+  const video = await poll("Chrome decodes the manual 9:16 MP4", () => gui.evaluate(key => {
+    const element = document.querySelector(key);
+    return element?.videoWidth ? {width: element.videoWidth, height: element.videoHeight,
+      duration: element.duration, src: element.getAttribute("src")} : null;
+  }, [player]));
+  assert.deepEqual([video.width, video.height], [completed.build.format.width, completed.build.format.height]);
+  assert.equal(video.width * 16, video.height * 9);
+  assert.ok(Math.abs(video.duration - ordered.duration_sec) < 0.06, `Player duration ${video.duration} should match the saved timeline`);
+  const download = `${editor} a[download="${fixture.episode}-montage.mp4"]`;
+  await gui.present(download, "MP4");
+  assert.equal(await gui.evaluate(key => document.querySelector(key).getAttribute("href"), [download]), video.src);
+  const media = new URL(video.src, fixture.url);
+  assert.equal(media.origin, fixture.url);
+  assert.equal(media.pathname, "/api/timeline/media");
+  const range = await fetch(media, {headers: {Range: "bytes=0-31"}});
+  assert.equal(range.status, 206);
+  assert.equal(range.headers.get("content-type"), "video/mp4");
+  assert.equal(Buffer.from(await range.arrayBuffer()).toString("ascii", 4, 8), "ftyp");
+  await gui.evaluate(async key => {
+    const element = document.querySelector(key);
+    element.muted = true;
+    await element.play();
+  }, [player]);
+  await poll("the manual video plays", () => gui.evaluate(key => document.querySelector(key).currentTime > 0.1, [player]));
+  await gui.evaluate(key => document.querySelector(key).pause(), [player]);
+  await gui.present(`${editor} .tl-readiness[value="3"][max="3"]`);
+  await gui.scrollTop();
+  await writeShot("desktop-manual-mp4", frames[0]);
+  await viewport(frames[1]);
+  await gui.scrollTop();
+  await fit("mobile-manual-frames");
+  await writeShot("mobile-manual-frames", frames[1]);
+  await gui.evaluate(() => document.querySelector(".tl-deck").scrollIntoView({block: "end"}));
+  await writeShot("mobile-manual-track", frames[1]);
+  await viewport(frames[0]);
+  await gui.change("#tl-duration:enabled", "1.7");
+  await gui.click(`${action("video-view")}:enabled`);
+  await gui.present(`${editor} .tl-outdated`, "Предыдущая сборка");
+  const outdated = await timeline();
+  assert.equal(outdated.build.fresh, false);
+  assert.equal(outdated.build.id, completed.build.id);
+  assert.equal(await gui.evaluate(key => document.querySelector(key).getAttribute("src"), [player]), video.src);
+  report.manualVideo = {width: video.width, height: video.height, duration: video.duration};
+  report.actions.push("local ffmpeg assembles a playable portrait MP4, serves a byte range, and keeps the previous export after an edit");
+}
+
+async function exerciseWidePreview(browser, gui, fixture, report, {timeline, task, viewport, fit, writeShot, state, noToasts}) {
+  const editor = "#prod-timeline .tl-manual";
+  const monitor = `${editor} .tl-monitor`;
+  const mediaFrame = `${monitor} .tl-frame`;
+  const player = `${mediaFrame} video`;
+  const fullscreen = `${monitor} [data-tl-action="fullscreen"]`;
+  const action = name => `${editor} [data-tl-action="${name}"]`;
+  const draft = "Сделай отражение лодки заметнее.";
+  const frameDraft = "Продолжение прохода камеры над водой";
+  const model = "#text-codex-model";
+  const effort = "#text-codex-effort";
+  const previewLayout = () => gui.evaluate((editorKey, monitorKey, frameKey) => {
+    const rect = element => element.getBoundingClientRect().toJSON();
+    const stage = document.querySelector(editorKey);
+    const target = document.querySelector(monitorKey);
+    const frame = document.querySelector(frameKey);
+    const media = frame.querySelector("img, video");
+    return {width: innerWidth, height: innerHeight, stage: rect(stage), monitor: rect(target), frame: rect(frame),
+      screen: rect(target.querySelector(".tl-screen")), workspace: rect(document.getElementById("workspace")),
+      media: rect(media), fit: getComputedStyle(media).objectFit, mode: target.dataset.fullscreen,
+      native: document.fullscreenElement === target, anyFullscreen: Boolean(document.fullscreenElement)};
+  }, [editor, monitor, mediaFrame]);
+  const fitFrame = layout => {
+    const {frame, media, monitor, screen, fit} = layout;
+    assert.ok(Math.abs(frame.width / frame.height - 16 / 9) < 0.035, `Preview aspect changed: ${JSON.stringify(frame)}`);
+    assert.ok(screen.width >= monitor.width - 4,
+      `The screen leaves a gap inside the monitor: ${JSON.stringify({screen, monitor})}`);
+    assert.ok(frame.height >= Math.min(screen.height, screen.width * 9 / 16) * 0.9,
+      `The displayed image does not fill the monitor: ${JSON.stringify({frame, screen})}`);
+    assert.ok(fit === "contain" && Math.abs(media.width - frame.width) <= 4 &&
+      Math.abs(media.height - frame.height) <= 4, `The media is cropped or does not fill the frame: ${JSON.stringify({media, frame, fit})}`);
+  };
+  const checkPreview = async (name, minHeight = 0) => {
+    await fit(name, true);
+    await checkDock(gui, report, name, model, effort);
+    const layout = await previewLayout();
+    report.layout[name].preview = layout;
+    const {stage, workspace, frame, width} = layout;
+    assert.ok(stage.width >= workspace.width * 0.94 || (width < 900 && workspace.width - stage.width <= 24),
+      `The workspace leaves excessive side margins in ${name}: ${JSON.stringify({stage, workspace})}`);
+    assert.ok(frame.top >= workspace.top - 1 && frame.bottom <= workspace.bottom + 1,
+      `The preview needs scrolling in ${name}: ${JSON.stringify({frame, workspace})}`);
+    assert.ok(frame.height >= minHeight && (minHeight > 0 || frame.width >= width * 0.8),
+      `The visible preview is too small in ${name}: ${JSON.stringify(frame)}`);
+    fitFrame(layout);
+  };
+  const assertFullscreen = async (mode, name) => {
+    const layout = await poll("the monitor enters fullscreen", async () => {
+      const current = await previewLayout();
+      return current.mode ? current : null;
+    });
+    report.layout[name] = {preview: layout};
+    report.fullscreen.events = await gui.evaluate(() => window.__smokeFullscreenEvents);
+    assert.equal(layout.mode, mode, `Unexpected fullscreen mode: ${JSON.stringify(report.fullscreen)}`);
+    const click = report.fullscreen.events.findLast(event => event.type === "click");
+    assert.ok(click?.trusted && click.active, `Fullscreen must begin with trusted browser input: ${JSON.stringify(click)}`);
+    assert.equal(layout.native, mode === "native");
+    assert.equal(layout.anyFullscreen, mode === "native");
+    assert.ok(layout.monitor.width >= layout.width - 2 && layout.monitor.height >= layout.height - 2 &&
+      layout.screen.bottom >= layout.monitor.bottom - 2,
+      `The monitor does not cover fullscreen: ${JSON.stringify(layout)}`);
+    fitFrame(layout);
+    await gui.present(fullscreen, "Выйти из полноэкранного режима");
+  };
+
+  await viewport(wideFrame);
+  await gui.project(fixture.wide_manual);
+  await gui.present(`${projectHeader} h1`, fixture.wide_manual);
+  await gui.present('input[name="project-autonomy"][value="manual"]:checked + span');
+  const original = await timeline();
+  assert.equal(original.format.aspect, "16:9");
+  assert.equal(original.ready_count, 2);
+  assert.equal(original.build, null);
+  await poll("a real landscape image is loaded in the monitor", () => gui.evaluate(key => {
+    const shot = document.querySelector(`${key} img`);
+    return shot?.naturalWidth > 0 && shot.naturalWidth * 9 === shot.naturalHeight * 16;
+  }, [mediaFrame]));
+  await gui.present(selectedProvider("codex"));
+  await gui.present(`${model}:enabled`, codexVision.label);
+  await checkPreview("desktop-wide-manual-frame", wideFrame[1] * 0.6);
+  await noToasts();
+  await writeShot("desktop-wide-manual-frame", wideFrame);
+  report.actions.push("a real 16:9 frame and the model controls are visible as soon as the wide manual project opens");
+
+  const before = await state();
+  const previous = await task();
+  await gui.click(`${action("build")}:enabled`);
+  await poll("local landscape assembly completes", async () => {
+    const current = await task();
+    if (!current || current.id === previous?.id) return false;
+    assert.equal(current.project, fixture.wide_manual);
+    assert.equal(current.timeline_action, "build");
+    if (current.status === "failed") throw new Error(current.lines.join("\n"));
+    return current.status === "done";
+  });
+  const assembled = await timeline();
+  assert.equal(assembled.build.fresh, true);
+  assert.deepEqual(assembled.clips, original.clips);
+  assert.deepEqual((await state()).posts, [...before.posts, "/api/timeline"]);
+  await gui.present(`${action("video-view")}[aria-pressed="true"]`);
+  const video = await poll("Chrome decodes the manual 16:9 MP4", () => gui.evaluate(key => {
+    const value = document.querySelector(key);
+    return value?.videoWidth ? {width: value.videoWidth, height: value.videoHeight, duration: value.duration,
+      src: value.getAttribute("src")} : null;
+  }, [player]));
+  assert.deepEqual([video.width, video.height], [assembled.build.format.width, assembled.build.format.height]);
+  assert.equal(video.width * 9, video.height * 16);
+  assert.ok(Math.abs(video.duration - assembled.duration_sec) < 0.06, "The landscape MP4 duration must match the timeline");
+  const source = new URL(video.src, fixture.url);
+  assert.equal(source.origin, fixture.url);
+  assert.equal(source.pathname, "/api/timeline/media");
+  assert.equal(source.searchParams.get("id"), assembled.build.id);
+  report.wideVideo = {width: video.width, height: video.height, duration: video.duration};
+  await gui.evaluate(key => { window.__smokeWideVideo = document.querySelector(key); }, [player]);
+  const time = await pauseOnDecodedFrame(gui, player, 0.62);
+
+  await gui.scrollTop();
+  await checkPreview("desktop-wide-manual", wideFrame[1] * 0.6);
+  await writeShot("desktop-wide-manual", wideFrame);
+  await viewport(laptopFrame);
+  await gui.scrollTop();
+  await checkPreview("desktop-standard-manual", 340);
+  await writeShot("desktop-standard-manual", laptopFrame);
+  for (const size of [frames[1], compactFrames[1]]) {
+    await viewport(size);
+    await gui.scrollTop();
+    const name = `mobile-wide-manual-${size[0]}`;
+    await checkPreview(name);
+    await writeShot(name, size);
+  }
+  await gui.evaluate(() => { document.getElementById("workspace").scrollTop = 500; });
+  assert.ok(await gui.evaluate(() => document.getElementById("workspace").scrollTop > 0));
+  await checkDock(gui, report, "mobile-wide-manual-scrolled", model, effort);
+  await gui.fill("#prompt", draft);
+  await gui.evaluate(key => document.querySelector(key).focus({preventScroll: true}), [model]);
+  await gui.press("End", 35);
+  assert.equal(await gui.value(model), codexText.id, "Selecting a real model with the keyboard must update the dock");
+  await gui.present(`${effort}[title*="Низкое (low)"]`, "low");
+  await gui.scrollTop();
+  await checkDock(gui, report, "mobile-model-choice", model, effort);
+  await writeShot("mobile-model-choice", compactFrames[1]);
+  assert.equal(await gui.value("#prompt"), draft);
+  report.actions.push("the landscape video fits normal desktop and 390/360 mobile, and the bottom dock stays reachable while scrolling and selecting a model");
+
+  await viewport(wideFrame);
+  await gui.fill("#tl-prompt", frameDraft);
+  await gui.scrollTop();
+  const selectedClip = `${editor} .tl-clip-card[aria-pressed="true"]`;
+  const selected = await gui.evaluate(key => document.querySelector(key)?.dataset.clipId, [selectedClip]);
+  assert.ok(selected);
+  const checkRestored = async name => {
+    await poll("fullscreen exit returns the editor", async () => {
+      const current = await previewLayout();
+      return !current.anyFullscreen && !current.mode;
+    });
+    await gui.present(fullscreen, "На весь экран");
+    await gui.present(`${fullscreen}:focus`);
+    await checkPreview(name, wideFrame[1] * 0.6);
+    const restored = await gui.evaluate(key => {
+      const current = document.querySelector(key);
+      return {samePlayer: current === window.__smokeWideVideo, src: current.getAttribute("src"),
+        time: current.currentTime, paused: current.paused};
+    }, [player]);
+    assert.equal(restored.samePlayer, true, "Fullscreen must keep the actual video element");
+    assert.equal(restored.src, video.src);
+    assert.ok(restored.paused && Math.abs(restored.time - time) < 0.075, `The video lost its paused position: ${JSON.stringify(restored)}`);
+    assert.equal(await gui.value("#tl-prompt"), frameDraft);
+    assert.equal(await gui.value("#prompt"), draft);
+    assert.equal(await gui.value(model), codexText.id);
+    assert.equal(await gui.evaluate(key => document.querySelector(key)?.dataset.clipId, [selectedClip]), selected);
+  };
+
+  await prepareFullscreen(browser, gui, report, "manualPage");
+  await gui.evaluate(key => {
+    const target = document.querySelector(key);
+    const details = () => ({mode: target.dataset.fullscreen, enabled: document.fullscreenEnabled,
+      element: document.fullscreenElement?.className, focused: document.hasFocus(),
+      active: navigator.userActivation.isActive, visibility: document.visibilityState});
+    const events = window.__smokeFullscreenEvents = [];
+    for (const type of ["fullscreenerror", "fullscreenchange"]) {
+      document.addEventListener(type, event => events.push({type, trusted: event.isTrusted, ...details()}));
+    }
+    target.addEventListener("click", event => {
+      if (event.target.closest('[data-tl-action="fullscreen"]')) events.push({type: "click", trusted: event.isTrusted, ...details()});
+    }, {capture: true});
+  }, [monitor]);
+  await gui.present(fullscreen, "На весь экран");
+  await gui.click(fullscreen);
+  await assertFullscreen("native", "desktop-wide-fullscreen");
+  await writeShot("desktop-wide-fullscreen");
+  await gui.escape();
+  await checkRestored("desktop-wide-escape-return");
+  await gui.click(fullscreen);
+  await assertFullscreen("native", "desktop-wide-fullscreen-button");
+  await gui.click(fullscreen);
+  await checkRestored("desktop-wide-button-return");
+  report.actions.push("a real Chrome user gesture enters native fullscreen and Esc or the visible button restores the editor and the same paused MP4");
+
+  await gui.evaluate(key => {
+    document.querySelector(key).requestFullscreen = () => Promise.reject(new DOMException("Denied by fixture", "NotAllowedError"));
+  }, [monitor]);
+  await gui.click(fullscreen);
+  await assertFullscreen("fallback", "desktop-wide-fullscreen-fallback");
+  await writeShot("desktop-wide-fullscreen-fallback", wideFrame);
+  await gui.escape();
+  await checkRestored("desktop-wide-fallback-return");
+  await gui.evaluate(key => { delete document.querySelector(key).requestFullscreen; }, [monitor]);
+  assert.deepEqual(await timeline(), assembled);
+  report.actions.push("a denied Fullscreen API request uses the viewport fallback and Esc returns without changing the saved timeline");
+}
+
+async function exercise(browser, fixture, artifacts, report, {expectCreation, enableCreatedEngine, setCodex, expectTextPost,
+  expectReferencePosts, releaseReference, expectLaunch, finishLaunch}) {
   const gui = controls(browser);
   const images = report.screenshots;
   const writeShot = async (label, size) => {
@@ -316,6 +719,36 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
     return sizes;
   };
   const noToasts = () => poll("status toasts clear", () => gui.evaluate(() => !document.querySelector(".toast")));
+  const composer = () => gui.present(".composer:not([hidden]) #prompt");
+  const step = async (name, status) => {
+    const button = stepButton(name);
+    await gui.click(button);
+    await gui.present(`${button}[aria-pressed="true"]${status ? `[data-step-state="${status}"]` : ""}`);
+  };
+  const modeRadio = mode => `input[name="project-autonomy"][value="${mode}"]`;
+  const bypass = "#bypass-permission[role=switch]";
+  const expectMode = async mode => {
+    await gui.present(`#project-mode:not([hidden]) label:has(${modeRadio(mode)}:checked:enabled)`);
+    assert.equal(await gui.evaluate(() => document.querySelectorAll('#project-mode input[name="project-autonomy"]:checked').length), 1);
+  };
+  const setMode = async mode => {
+    await gui.click(`#project-mode label:has(${modeRadio(mode)}:enabled)`);
+    await expectMode(mode);
+  };
+  const openMaterials = async () => {
+    const details = `${workflowDetail} .workflow-materials`;
+    if (await gui.evaluate(key => !document.querySelector(key)?.open, [details])) await gui.click(`${details} > summary`);
+    await gui.present(`${details}[open]`);
+  };
+  async function fixtureRead(apiPath, values = {}) {
+    const query = new URLSearchParams(values);
+    const reply = await fetch(`${fixture.url}${apiPath}?${query}`);
+    assert.equal(reply.status, 200, `Cannot read the fixture at ${apiPath}`);
+    return reply.json();
+  }
+  const overview = project => fixtureRead(`/api/project/${encodeURIComponent(project)}`);
+  const savedBrief = project => fixtureRead("/api/project-edit", {project});
+  const timeline = (project = fixture.created) => fixtureRead("/api/timeline", {project, episode: fixture.episode});
   const noPermission = () => gui.evaluate(() => {
     const grants = Array.from(document.querySelectorAll("[data-grant]"));
     const fields = Array.from(document.querySelectorAll("[data-grant-fields]"));
@@ -384,13 +817,136 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
       Math.abs(width - height * (9 / 16)) <= 1 && (!objectFit || objectFit === "contain")),
     `Wrong bounds in ${label}: ${JSON.stringify(bounds)}`);
   };
-  const chooseFormat = async (format, label, size) => {
+  const retention = `${dialog} #np-retention`;
+  const resetRetention = `${dialog} #np-retention-reset`;
+  const retentionFill = `${dialog} .np-retention-fill`;
+  const projectTheme = `${dialog} [data-np="theme"]`;
+  const setRetentionMedia = (motion, colors = "none") => browser.call("Emulation.setEmulatedMedia", {features: [
+    {name: "prefers-color-scheme", value: "dark"},
+    {name: "prefers-reduced-motion", value: motion},
+    {name: "forced-colors", value: colors},
+  ]});
+  const assertProjectThemePlaceholder = async () => {
+    const {placeholder, size, viewportWidth} = await gui.evaluate(key => {
+      const field = document.querySelector(key);
+      // Measure the wrapping even when the edit field contains a saved brief.
+      const sample = field.cloneNode();
+      sample.value = field.placeholder;
+      field.after(sample);
+      const {scrollHeight, scrollWidth, clientHeight, clientWidth} = sample;
+      sample.remove();
+      return {placeholder: field.placeholder, size: {scrollHeight, scrollWidth, clientHeight, clientWidth}, viewportWidth: innerWidth};
+    }, [projectTheme]);
+    assert.equal(placeholder, "О чём фильм или ролик? Это поможет модели лучше понять сюжет.");
+    assert.ok(size.scrollHeight <= size.clientHeight + 1 && size.scrollWidth <= size.clientWidth + 1,
+      `The project theme placeholder must fit at ${viewportWidth}px: ${JSON.stringify(size)}`);
+  };
+  const retentionLabels = [
+    ["Выключено", "без специальных приёмов"],
+    ["Естественное", "естественный темп"],
+    ["Усиленное", "к следующему вопросу"],
+    ["Максимальное", "Интрига с первых секунд"],
+  ];
+  const assertRetention = async index => {
+    const [label, description] = retentionLabels[index];
+    await gui.present(`${retention}[aria-valuetext="${label}"]`);
+    assert.equal(await gui.value(retention), String(index));
+    await gui.present(`${dialog} #np-retention-value`, label);
+    await gui.present(`${dialog} #np-retention-description`, description);
+  };
+  const retentionFrame = () => gui.evaluate(key => {
+    const fill = document.querySelector(key);
+    const scale = fill.parentElement;
+    const center = element => {
+      const {left, width} = element.getBoundingClientRect();
+      return left + width / 2;
+    };
+    return {
+      fill: fill.getBoundingClientRect().right,
+      thumb: center(fill.firstElementChild),
+      ticks: Array.from(scale.querySelectorAll(":scope > span"), center),
+      height: scale.closest(".np-retention").getBoundingClientRect().height,
+      moving: fill.getAnimations().length > 0,
+    };
+  }, [retentionFill]);
+  const assertRetentionRest = async index => {
+    await assertRetention(index);
+    const frame = await retentionFrame();
+    assert.equal(frame.moving, false, "A settled or freshly rendered slider must have no animation");
+    assert.ok(Math.abs(frame.thumb - frame.fill) <= 1 && Math.abs(frame.thumb - frame.ticks[index]) <= 1,
+      `The fill and thumb must reach tick ${index}: ${JSON.stringify(frame)}`);
+    return frame;
+  };
+  const assertRetentionMotion = async (from, to, interact, capture = false) => {
+    const start = await assertRetentionRest(from);
+    // Freeze the actual CSS transition at its first frame regardless of CDP or host speed.
+    await gui.evaluate(key => {
+      const fill = document.querySelector(key);
+      fill.addEventListener("transitionrun", () => fill.getAnimations()[0].pause(), {once: true});
+    }, [retentionFill]);
+    await interact();
+    await assertRetention(to);
+    const timing = await poll("the retention transition can be sampled", () => gui.evaluate(async key => {
+      const [motion] = document.querySelector(key).getAnimations();
+      if (motion?.playState !== "paused") return null;
+      await motion.ready;
+      const {delay, duration} = motion.effect.getTiming();
+      motion.currentTime = duration / 4;
+      return {delay, duration};
+    }, [retentionFill]));
+    assert.equal(timing.delay, 0);
+    assert.ok(timing.duration >= 160 && timing.duration <= 220);
+    const during = await retentionFrame();
+    const [left, right] = [during.ticks[from], during.ticks[to]].sort((a, b) => a - b);
+    assert.ok(left + 1 < during.thumb && during.thumb < right - 1 && Math.abs(during.thumb - during.fill) <= 1,
+      `The fill and thumb must move together between ticks ${from} and ${to}: ${JSON.stringify(during)}`);
+    if (capture) await writeShot("desktop-retention-in-motion", frames[0]);
+    await gui.evaluate(async key => {
+      const [motion] = document.querySelector(key).getAnimations();
+      motion.play();
+      await motion.finished;
+    }, [retentionFill]);
+    const end = await assertRetentionRest(to);
+    assert.equal(during.height, start.height, "Moving the retention control must keep its layout steady");
+    assert.equal(end.height, start.height, "The settled control must have the same height");
+    if (capture) {
+      report.layout.retentionMotion = {timing, start, during, end};
+      await writeShot("desktop-retention-keyboard", frames[0]);
+    }
+  };
+  const retentionPoint = async index => {
+    const {x, y, hittable, height} = await gui.evaluate((key, tick) => {
+      const slider = document.querySelector(key);
+      slider.scrollIntoView({block: "center", inline: "nearest"});
+      const dot = slider.parentElement.querySelector(".np-retention-scale").children[tick];
+      const bounds = dot.getBoundingClientRect();
+      const x = bounds.left + bounds.width / 2;
+      const y = bounds.top + bounds.height / 2;
+      return {x, y, hittable: document.elementFromPoint(x, y) === slider, height: slider.getBoundingClientRect().height};
+    }, [retention, index]);
+    assert.ok(hittable && height >= 44, `Retention tick ${index} must be reachable inside a 44px touch target`);
+    return {x, y};
+  };
+  const tapRetention = async index => {
+    await browser.call("Input.dispatchTouchEvent", {type: "touchStart", touchPoints: [await retentionPoint(index)]});
+    await browser.call("Input.dispatchTouchEvent", {type: "touchEnd", touchPoints: []});
+  };
+  const chooseFormat = async (format, label, size, checkHeight = false) => {
     await gui.click(formatCard(format));
     await gui.present(`${dialog} #np-title`);
     await gui.present(`${dialog} [data-np="name"]`);
     await gui.present(`${dialog} #np-create`);
     assert.equal(await gui.value(`${dialog} [data-np="format"]`), format);
+    await assertRetention(1);
+    await assertProjectThemePlaceholder();
     await fit(label);
+    if (checkHeight) {
+      const fits = await gui.evaluate(key => {
+        const element = document.querySelector(key);
+        return element.scrollHeight <= element.clientHeight + 1;
+      }, [dialog]);
+      assert.ok(fits, `The new project form should fit vertically in ${label}`);
+    }
     if (size) await writeShot(label, size);
     await gui.escape();
     await gui.noDialog();
@@ -401,8 +957,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
     assert.equal(await gui.evaluate(() => localStorage.getItem("content-factory.theme")), theme);
   };
 
-  await browser.call("Emulation.setEmulatedMedia", {features: [{name: "prefers-color-scheme", value: "dark"},
-    {name: "prefers-reduced-motion", value: "reduce"}]});
+  await setRetentionMedia("reduce");
   await viewport(frames[0]);
   await loadPage("Page.navigate", {url: fixture.url});
   await assertWelcome();
@@ -412,6 +967,9 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await posterLayout("desktop-start", false);
   await writeShot("desktop-start", frames[0]);
   await chooseFormat("wide_16x9", "desktop-create", frames[0]);
+  await viewport(laptopFrame);
+  await gui.scrollTop();
+  await chooseFormat("wide_16x9", "laptop-retention-create", laptopFrame, true);
 
   await viewport(frames[1]);
   await gui.scrollTop();
@@ -419,13 +977,14 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await fit("mobile-start");
   await posterLayout("mobile-start", true, true);
   await writeShot("mobile-start", frames[1]);
-  await chooseFormat("shorts_9x16", "mobile-create", frames[1]);
+  await chooseFormat("shorts_9x16", "mobile-create", frames[1], true);
   for (const size of compactFrames) {
     await viewport(size);
     await gui.scrollTop();
     await fit(`start-${size[0]}`);
     await posterLayout(`start-${size[0]}`, size[0] === 360, size[0] === 360);
-    await chooseFormat("shorts_9x16", `create-${size[0]}`);
+    if (size[0] === 360) await chooseFormat("shorts_9x16", "mobile-retention-360-create", size, true);
+    else await chooseFormat("shorts_9x16", `create-${size[0]}`);
   }
   for (const width of [901, 944]) {
     await viewport([width, 900]);
@@ -451,26 +1010,105 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   report.actions.push("both formats open the correct create form, Escape restores focus and dark mode survives reload");
 
   const projectInput = {
-    name: "Проверка короткого ролика", theme: "Утренняя прогулка вдоль канала.",
-    format: "shorts_9x16", duration_sec: 37, language: "en",
+    name: fixture.created, theme: "Утренняя прогулка вдоль канала.",
+    format: "shorts_9x16", duration_sec: 37, language: "en", retention_mode: "maximum",
   };
-  await gui.click(formatCard(projectInput.format));
-  await gui.fill(`${dialog} [data-np="name"]`, projectInput.name);
-  await gui.fill(`${dialog} [data-np="theme"]`, projectInput.theme);
-  await gui.fill(`${dialog} [data-np="duration_sec"]`, String(projectInput.duration_sec));
-  await gui.change(`${dialog} [data-np="language"]`, projectInput.language);
+  await setRetentionMedia("no-preference");
+  try {
+    await gui.click(formatCard(projectInput.format));
+    await assertRetentionRest(1);
+    await gui.fill(`${dialog} [data-np="name"]`, projectInput.name);
+    await gui.fill(projectTheme, projectInput.theme);
+    await gui.fill(`${dialog} [data-np="duration_sec"]`, String(projectInput.duration_sec));
+    await gui.change(`${dialog} [data-np="language"]`, projectInput.language);
+    const {root} = await browser.call("DOM.getDocument", {depth: 1});
+    const {nodeId} = await browser.call("DOM.querySelector", {nodeId: root.nodeId, selector: retention});
+    const {nodes: [sliderNode]} = await browser.call("Accessibility.getPartialAXTree", {nodeId, fetchRelatives: false});
+    assert.equal(sliderNode.role.value, "slider");
+    assert.equal(sliderNode.name.value, "Удержание внимания");
+    await gui.click(resetRetention);
+    await gui.press("Tab", 9, {modifiers: 8});
+    await gui.present(`${retention}:focus-visible`);
+    await assertRetentionMotion(1, 3, () => gui.press("End", 35), true);
+    await assertRetentionMotion(3, 2, () => gui.press("ArrowLeft", 37));
+    await assertRetentionMotion(2, 0, () => gui.press("Home", 36));
+    await assertRetentionMotion(0, 1, () => gui.press("ArrowRight", 39));
+    await assertRetentionMotion(1, 2, async () => {
+      const point = await retentionPoint(2);
+      await browser.call("Input.dispatchMouseEvent", {type: "mousePressed", ...point, button: "left", clickCount: 1});
+      await browser.call("Input.dispatchMouseEvent", {type: "mouseReleased", ...point, button: "left", clickCount: 1});
+    });
+    await assertRetentionMotion(2, 1, () => gui.click(resetRetention));
+    await assertRetentionMotion(1, 3, async () => {
+      const start = await retentionPoint(1);
+      const end = await retentionPoint(3);
+      await browser.call("Input.dispatchMouseEvent", {type: "mousePressed", ...start, button: "left", buttons: 1, clickCount: 1});
+      await browser.call("Input.dispatchMouseEvent", {type: "mouseMoved", ...end, button: "left", buttons: 1});
+      await browser.call("Input.dispatchMouseEvent", {type: "mouseReleased", ...end, button: "left", clickCount: 1});
+    });
+
+    const genreField = `${dialog} [data-np="genre"]`;
+    const formatField = `${dialog} [data-np="format"]`;
+    const originalGenre = await gui.value(genreField);
+    await gui.change(genreField, "educational");
+    await gui.change(formatField, "wide_16x9");
+    await assertRetentionRest(3);
+    await gui.change(formatField, projectInput.format);
+    await gui.change(genreField, originalGenre);
+    await assertRetentionRest(3);
+  } finally {
+    await setRetentionMedia("reduce");
+  }
+  await gui.click(resetRetention);
+  await assertRetentionRest(1);
+  await gui.press("Tab", 9, {modifiers: 8});
+  await gui.press("End", 35);
+  await assertRetentionRest(3);
+  assert.equal(await gui.evaluate(key => getComputedStyle(document.querySelector(key)).transitionDuration, [retentionFill]), "0s");
+  await setRetentionMedia("reduce", "active");
+  try {
+    const {forcedColors, fill, track, thumbBorder} = await gui.evaluate(key => {
+      const element = document.querySelector(key);
+      return {
+        forcedColors: matchMedia("(forced-colors: active)").matches,
+        fill: getComputedStyle(element).backgroundColor,
+        track: getComputedStyle(element.parentElement).backgroundColor,
+        thumbBorder: getComputedStyle(element.firstElementChild).borderColor,
+      };
+    }, [retentionFill]);
+    assert.ok(forcedColors && fill !== track && thumbBorder !== track, "Forced colors preserve the fill and thumb outline");
+    await writeShot("desktop-retention-forced-colors", frames[0]);
+  } finally {
+    await setRetentionMedia("reduce");
+  }
   const created = expectCreation(projectInput);
-  await gui.click(`${dialog} #np-form #np-create[type="submit"]`);
+  await gui.click(`${dialog} #np-form #np-create[type="submit"]`, {count: 2});
   await created();
   await gui.noDialog();
-  await gui.present(`[data-project=${JSON.stringify(fixture.empty)}][aria-current="true"]`);
-  await gui.present("#tab-pipe .prod-hero", "Новый проект без исполнителей");
-  await gui.present(episodePlan, "Подготовьте раскадровку");
-  assert.equal(await gui.evaluate(() => document.querySelectorAll("[data-project]").length), 4);
-  assert.deepEqual((await state()).posts, []);
-  await gui.present(".toast", fixture.empty);
+  const createdCard = `[data-project=${JSON.stringify(fixture.created)}]`;
+  const filledCard = `[data-project=${JSON.stringify(fixture.filled)}]`;
+  const activeCreated = `${createdCard}[aria-current="true"]`;
+  const activeFilled = `${filledCard}[aria-current="true"]`;
+  await gui.present(activeCreated);
+  await gui.present(`${projectHeader} h1`, projectInput.name);
+  await gui.present(projectHeader, projectInput.theme);
+  await gui.present(`${episodePlan} .workflow .workflow-progress`);
+  assert.equal((await savedBrief(fixture.created)).fields.retention_mode, projectInput.retention_mode);
+  const createdEpisode = (await overview(fixture.created)).episodes[0];
+  assert.equal(createdEpisode.next?.kind, "text");
+  assert.deepEqual(createdEpisode.cast, []);
+  assert.equal(createdEpisode.production.render_current, false);
+  await gui.present(`${stepButton(createdEpisode.next.stage)}[aria-pressed="true"]`);
+  await gui.present(`${workflowDetail} .workflow-engine [data-go-tab="models"]`, "Открыть модели");
+  await expectMode("checkpoints");
+  await gui.present(`${bypass}:disabled:not(:checked)`);
+  assert.equal(await gui.evaluate(() => document.querySelectorAll("[data-project]").length), 6);
+  assert.deepEqual((await state()).posts, ["/api/new"]);
+  await gui.present(".toast", fixture.created);
   await noToasts();
-  report.actions.push("the native create form sends the short video draft and opens the returned project without reloading");
+  report.actions.push("the native create form persists the short video draft and opens the new project without a duplicate POST or reload");
+  report.actions.push("the retention thumb and fill move together on keyboard input, track clicks, dragging and reset, and appear at the saved level on open or redraw");
+  report.actions.push("reduced motion settles retention immediately, and the slider remains distinguishable in forced colors");
   await gui.scrollTop();
   await fit("desktop-empty-plan");
   await writeShot("desktop-empty-plan", frames[0]);
@@ -482,14 +1120,214 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   assert.equal(await gui.value('form[data-model-role="image"] select[name="model"]'), "");
   await gui.press("ArrowLeft", 37);
   await gui.present('#nav-pipe[aria-selected="true"]:focus');
-  await gui.present(episodePlan, "Подготовьте раскадровку");
+  await gui.present(`${stepButton(createdEpisode.next.stage)}[aria-pressed="true"]`);
   report.actions.push("left and right arrows move focus and activate the adjacent tab");
   report.actions.push("new project opens without selected media models");
 
   await gui.project(fixture.filled);
-  await gui.present("#tab-pipe .prod-hero", "Вечерний вокзал");
-  await gui.present(episodePlan, "актуальны");
-  await portraitMedia(".prod-plan-unit .prod-thumb[data-portrait]:has(img)", "portrait plan thumbs", 72);
+  await gui.present(`${projectHeader} h1`, "Вечерний вокзал");
+  await gui.click("#theme");
+  await assertTheme("dark");
+  const projectMenu = '#project-menu[role="menu"]';
+  const gear = `.project-card:has(${createdCard}) [data-project-settings]`;
+  await gui.click(`${createdCard}[aria-current="false"]`, {button: "right"});
+  await gui.present(projectMenu, "Редактировать бриф");
+  await gui.present(`${gear}[aria-expanded="true"]`);
+  await gui.present(activeFilled);
+  await gui.press("ArrowDown", 40);
+  await gui.present(`${projectMenu} [data-project-action="delete"]:focus`);
+  await gui.press("ArrowUp", 38);
+  const editBrief = `${projectMenu} [data-project-action="edit"][aria-disabled="false"]`;
+  await gui.present(`${editBrief}:focus`);
+  await gui.click(editBrief);
+  await gui.present(`${dialog} #np-title`, "Настройки проекта");
+  await assertRetention(3);
+  await gui.present(`${dialog} #np-retention-scope`, "Готовые материалы сохраняются");
+  await assertProjectThemePlaceholder();
+  assert.equal(await gui.value(projectTheme), projectInput.theme);
+  const revisedBrief = {name: "Канал на рассвете", theme: "Прогулка вдоль канала после дождя."};
+  await gui.fill(`${dialog} [data-np="name"]`, revisedBrief.name);
+  await gui.fill(projectTheme, revisedBrief.theme);
+  await browser.call("Emulation.setTouchEmulationEnabled", {enabled: true, maxTouchPoints: 1});
+  try {
+    await setRetentionMedia("no-preference");
+    await viewport(frames[1]);
+    await assertProjectThemePlaceholder();
+    await assertRetentionMotion(3, 2, () => tapRetention(2));
+    await fit("mobile-retention-390-dark");
+    await writeShot("mobile-retention-390-dark", frames[1]);
+    const narrow = compactFrames[1];
+    await viewport(narrow);
+    await assertProjectThemePlaceholder();
+    await assertRetentionMotion(2, 3, () => tapRetention(3));
+    await fit("mobile-retention-360-dark");
+    await writeShot("mobile-retention-360-dark", narrow);
+    await assertRetentionMotion(3, 2, () => tapRetention(2));
+  } finally {
+    await setRetentionMedia("reduce");
+    await browser.call("Emulation.setTouchEmulationEnabled", {enabled: false});
+  }
+  await gui.click(`${dialog} #np-create[type="submit"]`);
+  await gui.noDialog();
+  await viewport(frames[0]);
+  await gui.click("#theme");
+  await assertTheme("light");
+  await gui.present(createdCard, revisedBrief.name);
+  await gui.present(activeFilled);
+  assert.equal((await overview(fixture.created)).theme, revisedBrief.theme);
+  assert.equal((await savedBrief(fixture.created)).fields.retention_mode, "enhanced");
+  await gui.click(gear);
+  await gui.click(editBrief);
+  await assertRetention(2);
+  await gui.escape();
+  await gui.noDialog();
+  await gui.click(gear);
+  await gui.present(projectMenu, "Удалить проект");
+  await gui.click(`${projectMenu} [data-project-action="delete"][aria-disabled="false"]`);
+  await gui.present(`${dialog} #dp-form`);
+  await gui.fill("#dp-name", projectInput.name);
+  await gui.present("#dp-confirm:disabled");
+  await gui.escape();
+  await gui.noDialog();
+  await gui.present(`${gear}:focus`);
+  await gui.present(activeFilled);
+  assert.deepEqual((await state()).posts, ["/api/new", "/api/project-edit"]);
+  report.actions.push("the inactive project has a context menu and gear, its brief saves in place, and the delete form requires its current title");
+  report.actions.push("a saved retention level reopens correctly, animates on taps at 390px and 360px in dark mode, and persists after saving the edit");
+  report.actions.push("the project theme placeholder fits in both forms on desktop and mobile");
+
+  enableCreatedEngine();
+  await gui.project(fixture.created);
+  await gui.present(activeCreated);
+  await gui.present(`${projectHeader} h1`, revisedBrief.name);
+  await expectMode("checkpoints");
+  await setMode("full");
+  await gui.present(`${bypass}:enabled:not(:checked)`);
+  await gui.click(`#project-bypass:has(${bypass}:enabled) > span`);
+  await gui.present(`${bypass}:enabled:checked`);
+  const savedAuto = await overview(fixture.created);
+  assert.equal(savedAuto.autonomy, "full");
+  assert.equal(savedAuto.bypass_permission, true);
+  await gui.present(`${stepEstimate}:enabled`, "Смета и запуск");
+  await gui.scrollTop();
+  await fit("desktop-auto");
+  await writeShot("desktop-auto", frames[0]);
+  await gui.click(stepEstimate);
+  await gui.present(`${dialog} h3`, "Смета · Авто");
+  await gui.present(`${dialog} .lead`, "byPass permission включён");
+  await gui.present(`${dialog} .prod-quote-total`, "Без оплаты внешнему API");
+  await gui.cancel();
+  await loadPage("Page.reload", {ignoreCache: true});
+  await gui.project(fixture.created);
+  await expectMode("full");
+  await gui.present(`${bypass}:enabled:checked`);
+  await setMode("checkpoints");
+  await gui.present(`${bypass}:disabled:not(:checked)`);
+  assert.equal((await overview(fixture.created)).bypass_permission, false);
+  await setMode("full");
+  await gui.present(`${bypass}:enabled:not(:checked)`);
+  await gui.click(stepEstimate);
+  await gui.present(`${dialog} .lead`, "Прогон остановится у дублей");
+  await gui.present(`${dialog} .prod-quote-total`, "Без оплаты внешнему API");
+  await gui.cancel();
+  report.actions.push("the header persists Auto and byPass after reload, cancels the quote, and resets byPass on leaving Auto");
+  await setMode("manual");
+  await gui.present(`${bypass}:disabled:not(:checked)`);
+  assert.equal((await overview(fixture.created)).autonomy, "manual");
+  await gui.present('#prod-navigation [data-section="plan"][aria-pressed="true"]', "Монтажный стол");
+  await exerciseManual(browser, gui, fixture, report, {timeline, task, viewport, fit, writeShot});
+  const timelineBeforeRetention = await timeline();
+  const fieldsBeforeRetention = (await savedBrief(fixture.created)).fields;
+  await gui.click(gear);
+  await gui.click(editBrief);
+  await assertRetention(2);
+  await gui.click(resetRetention);
+  await assertRetention(1);
+  await gui.click(`${dialog} #np-create:enabled`);
+  await gui.noDialog();
+  assert.deepEqual((await savedBrief(fixture.created)).fields, {...fieldsBeforeRetention, retention_mode: "natural"});
+  assert.deepEqual(await timeline(), timelineBeforeRetention);
+  report.actions.push("changing only retention keeps the saved timeline and its video export without an archive confirmation");
+  await gui.click(`${projectHeader} #delete-project:enabled`);
+  await gui.present(`${dialog} h3`, revisedBrief.name);
+  await gui.fill("#dp-name", revisedBrief.name);
+  await gui.click("#dp-confirm:enabled", {count: 2});
+  await gui.noDialog();
+  await poll("only the disposable project is removed", async () => {
+    const {projects} = await fixtureRead("/api/projects");
+    return [fixture.empty, fixture.filled, fixture.legacy, fixture.educational, fixture.wide_manual]
+      .every(project => projects.includes(project)) && projects.length === 5;
+  });
+  await poll("the project card disappears", () => gui.evaluate(key => !document.querySelector(key), [createdCard]));
+  assert.deepEqual((await state()).posts, ["/api/new", "/api/project-edit", ...Array(5).fill("/api/settings"), "/api/timeline",
+    "/api/timeline/upload", "/api/timeline/upload", "/api/timeline", "/api/timeline", "/api/timeline", "/api/timeline",
+    "/api/project-edit", "/api/delete"]);
+  report.actions.push("the header trash removes only the confirmed disposable project and deduplicates a double click");
+
+  await exerciseWidePreview(browser, gui, fixture, report, {
+    timeline: () => timeline(fixture.wide_manual), task, viewport, fit, writeShot, state, noToasts,
+  });
+
+  await gui.project(fixture.filled);
+  await gui.present(`${projectHeader} h1`, "Вечерний вокзал");
+  await gui.present(`${episodePlan} .workflow-progress`);
+  await viewport(wideFrame);
+  const autoMonitor = "#prod-timeline .tl-auto .tl-monitor";
+  const autoButton = `${autoMonitor} [data-tl-action="fullscreen"]`;
+  const beforeAuto = (await state()).posts;
+  await expectMode("checkpoints");
+  await setMode("full");
+  const {episodes} = await overview(fixture.filled);
+  const {builds} = await fixtureRead("/api/production/builds", {project: fixture.filled, episode: fixture.episode});
+  const episode = episodes.find(item => item.id === fixture.episode);
+  const activeBuild = builds.find(build => build.active);
+  assert.equal(activeBuild?.format, "9x16");
+  await step("render");
+  const automaticPlayer = `${autoMonitor} video[src*="${activeBuild.build_id}"]`;
+  const automaticSource = await poll("the automatic preview decodes the recorded build", () => gui.evaluate(key => {
+    const video = document.querySelector(key);
+    return video?.videoWidth === 180 && video.videoHeight === 320 ? video.getAttribute("src") : null;
+  }, [automaticPlayer]));
+  assert.equal(new URL(automaticSource, fixture.url).searchParams.get("id"), activeBuild.build_id);
+  const autoCaption = `${autoMonitor} .tl-auto-caption`;
+  assert.equal(await gui.evaluate(key => document.querySelector(key).textContent.trim(), [autoCaption]),
+    episode.production.render_current ? "Текущая сборка" : "Предыдущая сборка");
+  await gui.present(`${autoMonitor} .tl-ratio`, "9:16");
+  await gui.scrollTop();
+  await pauseOnDecodedFrame(gui, `${autoMonitor} video`, 0.46);
+  await portraitMedia(`${autoMonitor} video`, "automatic portrait preview", 520);
+  await fit("desktop-wide-auto", true);
+  await checkDock(gui, report, "desktop-wide-auto");
+  await writeShot("desktop-wide-auto", wideFrame);
+  await prepareFullscreen(browser, gui, report, "automaticPage");
+  await gui.click(autoButton);
+  await poll("the automatic monitor enters native fullscreen", () => gui.evaluate(key =>
+    document.fullscreenElement?.matches(key), [autoMonitor]));
+  await writeShot("desktop-wide-auto-fullscreen");
+  await gui.click(autoButton);
+  await poll("the automatic monitor exits fullscreen", () => gui.evaluate(key =>
+    !document.fullscreenElement && document.querySelector(`${key} video`)?.getAttribute("src"), [autoMonitor]));
+  assert.equal(await gui.evaluate(key => document.querySelector(`${key} video`).getAttribute("src"), [autoMonitor]), automaticSource);
+  await setMode("checkpoints");
+  await step("render");
+  await gui.present(`${autoButton}:enabled`, "На весь экран");
+  await gui.scrollTop();
+  await pauseOnDecodedFrame(gui, `${autoMonitor} video`, 0.46);
+  await fit("desktop-wide-checkpoints", true);
+  await checkDock(gui, report, "desktop-wide-checkpoints");
+  await writeShot("desktop-wide-checkpoints", wideFrame);
+  assert.deepEqual((await state()).posts, [...beforeAuto, "/api/settings", "/api/settings"]);
+  report.actions.push("the automatic build opens in native fullscreen and remains accessible under checkpoints with its portrait aspect ratio");
+
+  const projectPosts = (await state()).posts;
+  await viewport(frames[0]);
+  await step("storyboard_generate", "done");
+  const planThumbs = `${workflowDetail} .prod-plan-unit .prod-thumb[data-portrait]:has(img)`;
+  await poll("production plan loads selected frame thumbnails", () => gui.evaluate(key => !!document.querySelector(key), [planThumbs]));
+  await openMaterials();
+  await portraitMedia(planThumbs, "portrait plan thumbs", 72);
+  await gui.present(`${workflowDetail} .workflow-materials[open]`, "Пустая вечерняя платформа");
+  await noToasts();
   await gui.scrollTop();
   await fit("desktop-plan");
   await writeShot("desktop-plan", frames[0]);
@@ -515,7 +1353,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   assert.equal(await gui.value(provider), fixture.model.provider);
   assert.equal(await gui.value(model), fixture.model.model);
   assert.deepEqual((await state()).model, fixture.model);
-  assert.deepEqual((await state()).posts, []);
+  assert.deepEqual((await state()).posts, projectPosts);
   report.actions.push("same ID appears for two providers, switching clears the choice, cancellation preserves the pair");
   report.actions.push("theme changes preserve unsaved model settings and send no POST requests");
 
@@ -534,7 +1372,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await gui.scrollTop();
   await writeShot("desktop-keys", frames[0]);
   await gui.tab("pipe");
-  await gui.present(firstUnit);
+  await gui.present('#prod-navigation [data-section="plan"]');
   await gui.section("cast");
   await gui.present(episodePlan, "Проводник");
   await gui.section("builds");
@@ -542,31 +1380,70 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await gui.scrollTop();
   await writeShot("desktop-builds", frames[0]);
   await gui.section("plan");
-  const settings = 'form[data-prod-form="settings"]';
-  const mode = `${settings} select[name="autonomy"]`;
-  const bypass = `${settings} input[name="bypass_permission"]`;
-  await gui.click(`details:has(${settings}) > summary`);
-  const bypassVisible = () => gui.evaluate(key => !!document.querySelector(key)?.getClientRects().length, [bypass]);
-  assert.equal(await bypassVisible(), false, "byPass permission is hidden in checkpoints");
-  await gui.change(mode, "full");
-  await gui.present(bypass);
-  await gui.click(bypass);
-  assert.equal(await gui.evaluate(key => document.querySelector(key).checked, [bypass]), true);
-  assert.deepEqual((await state()).posts, []);
-  assert.equal((await state()).bypass_permission, false);
-  await gui.change(mode, "checkpoints");
-  assert.equal(await bypassVisible(), false);
-  assert.equal((await state()).mode, "checkpoints");
-  await gui.click(`details:has(${settings}) > summary`);
-  report.actions.push("only full displays byPass permission, changing it does not persist settings or start a run");
+  await gui.click(`${projectHeader} [data-prod="production-settings"]`);
+  const settings = `${dialog} form[data-prod-form="settings"]`;
+  await gui.present(settings, "Размер");
+  assert.equal(await gui.value(`${settings} input[name="resolution"]`), "180x320");
+  assert.equal(await gui.evaluate(key => document.querySelector(key).querySelector('[name="autonomy"], [name="bypass_permission"]') !== null, [settings]), false);
+  await gui.cancel();
 
-  await gui.click(`[data-prod="estimate"][data-item="${fixture.music}"]`);
+  await gui.click(readEstimate);
+  await gui.present(`${dialog} .prod-quote-total`, "Без оплаты внешнему API");
+  assert.equal(await gui.evaluate(() => document.querySelectorAll("#prod-quote input, #prod-quote [type=submit]").length), 0);
+  await gui.cancel();
+
+  await step("audio", "review");
+  await gui.present(`${workflowDetail} .workflow-review`, "Дубль к приёмке");
+  await gui.present(`${workflowDetail} .workflow-review [data-prod="accept-candidate"]:enabled`, "Принять дубль");
+  await gui.scrollTop();
+  await writeShot("desktop-workflow-review", frames[0]);
+  await gui.click(`${stepEstimate}[data-stage-id="audio"]`);
+  await gui.present(`${dialog} h3`, "Смета · По шагам · Звук");
   await gui.present(`${dialog} .prod-quote-total`, "0.24");
+  await gui.present(`${dialog} .prod-quote-total`, "Без оплаты внешнему API");
   assert.ok(await noPermission(), "Permissions and limit are empty before author selection");
   await fit("desktop-estimate");
+  assert.deepEqual((await state()).posts, projectPosts);
+  report.actions.push("voices, mixer, keys, cast, builds and production settings open, and the scoped estimate defaults to no grants or limit");
+
+  const {preview: launchPreview} = await fixtureRead("/api/production/plan", {project: fixture.filled, episode: fixture.episode});
+  const fakeRun = expectLaunch({project: fixture.filled, episodes: [fixture.episode], stage: "audio",
+    mode: "checkpoints", bypass_permission: false, grants: [], limit_usd: 0,
+    expected_plans: {[fixture.episode]: launchPreview.plan_sha}, expected_inputs: {[fixture.episode]: launchPreview.approval_sha},
+  });
+  const confirmLaunch = '#prod-quote [type="submit"]';
+  await gui.click(`${confirmLaunch}:enabled`, {count: 2});
+  await fakeRun.received();
+  await gui.present(`${confirmLaunch}:disabled`);
+  fakeRun.activate();
+  await gui.noDialog();
+  await gui.present('#prod-activity [data-tone="running"]', "В работе");
+  await gui.present(`${stepButton("audio")}[data-step-state="running"]`);
+  await gui.present(`#project-mode label:has(${modeRadio("checkpoints")}:disabled)`);
+  await gui.present(`${projectHeader} #delete-project:disabled`);
+  await gui.present(`${workflowDetail} [data-prod="accept-candidate"]:disabled`);
+  await gui.scrollTop();
+  await fit("desktop-workflow-active");
+  await writeShot("desktop-workflow-active", frames[0]);
+  await openMaterials();
+  await gui.present(`${workflowDetail} button[data-prod="estimate"][data-item="${fixture.music}"]:disabled`);
+  await gui.click('#prod-activity button[data-prod="show-run"]');
+  await gui.present(`${dialog} .workflow-log`, "Контрольный локальный прогон");
+  await gui.escape();
+  await gui.noDialog();
+  await gui.click(readEstimate);
+  await gui.present(`${dialog} .prod-quote-total`, "Без оплаты внешнему API");
   await gui.cancel();
-  assert.deepEqual((await state()).posts, []);
-  report.actions.push("voices, mixer, keys, cast, builds and estimate open; quote does not submit a run");
+  await gui.click(`${workflowDetail} [data-prod="history"][data-item="${fixture.review}"]`);
+  const acceptTake = `${dialog} [data-take="${fixture.candidate}"] button[value="accept"]`;
+  await gui.present(`${acceptTake}:disabled`);
+  assert.equal((await state()).units[fixture.review].take_id, fixture.old_voice);
+  fakeRun.finish();
+  await gui.present(`${acceptTake}:enabled`);
+  fakeRun.clear();
+  await gui.cancel();
+  assert.deepEqual((await state()).posts, projectPosts);
+  report.actions.push("a double click sends one synthetic launch and locks new work, candidate acceptance and mode changes until the task finishes");
 
   await gui.section("scenes");
   await gui.present(episodePlan, fixture.original);
@@ -592,7 +1469,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await writeShot("desktop-sound", frames[0]);
   await gui.cancel();
   assert.equal((await state()).sound.announcement, "project");
-  assert.deepEqual((await state()).posts, []);
+  assert.deepEqual((await state()).posts, projectPosts);
   report.actions.push("accepted MP4 with sound exposes original and background, confirmation is required and cancellation changes nothing");
 
   await gui.click('[data-prod="voice-line"][data-key="v1"]');
@@ -627,11 +1504,13 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
     return observed.units[fixture.review].take_id === fixture.candidate ? observed : null;
   });
   assert.equal(accepted.build, initial.build, "Editing and reviewing must preserve the existing rendered build");
-  assert.deepEqual(accepted.posts, ["/api/production/edit", "/api/production/decide"]);
+  assert.deepEqual(accepted.posts, [...projectPosts, "/api/production/edit", "/api/production/decide"]);
   if (await gui.evaluate(() => !document.getElementById("veil").hidden)) {
     await gui.escape();
     await gui.noDialog();
   }
+  await gui.section("scenes");
+  await gui.present(autoCaption, "Предыдущая сборка");
   report.actions.push("candidate acceptance switches the take and keeps the existing export");
 
   await gui.project(fixture.legacy);
@@ -649,14 +1528,15 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await gui.present('#rail-toggle[aria-expanded="true"]');
   await gui.project(fixture.filled);
   await gui.present('#rail-toggle[aria-expanded="false"]');
-  await gui.present("#tab-pipe .prod-hero", "Вечерний вокзал");
-  await gui.section("plan", "#prod-navigation");
-  await gui.present(episodePlan, "актуальны");
+  await gui.present(`${projectHeader} h1`, "Вечерний вокзал");
+  await gui.section("plan");
+  await step("audio", "ready");
+  await gui.present(`${workflowDetail} .workflow-materials`);
   await noToasts();
   await gui.scrollTop();
   await fit("mobile-plan");
   await writeShot("mobile-plan", frames[1]);
-  await gui.click('[data-prod="estimate"][data-item="ep01/audio/music"]');
+  await gui.click(`${stepEstimate}[data-stage-id="audio"]`);
   await gui.present(`${dialog} .prod-quote-total`, "0.24");
   assert.ok(await noPermission());
   await fit("mobile-estimate");
@@ -666,7 +1546,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   assert.equal(report.mobile.width, width);
   assert.ok(report.mobile.documentWidth <= width + 2, `Mobile document overflows: ${JSON.stringify(report.mobile)}`);
   await gui.cancel();
-  await gui.section("scenes", "#prod-navigation");
+  await gui.section("scenes");
   await gui.present(".prod-scene");
   await portraitMedia(".prod-scene > .prod-thumb[data-portrait]", "portrait scene thumbs on mobile", 100);
   const clip = ".prod-scene .prod-media-disclosure";
@@ -685,12 +1565,13 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   }, [portraitVideo]));
   await fit("mobile-portrait-player");
   report.actions.push("portrait frame and segment thumbnails fit the plan and scenes, and a local portrait MP4 opens on mobile");
-  await gui.section("plan", "#prod-navigation");
+  await gui.section("plan");
+  await step("audio", "ready");
   for (const size of compactFrames) {
     await viewport(size);
     await gui.scrollTop();
     await fit(`plan-${size[0]}`);
-    await gui.click('[data-prod="estimate"][data-item="ep01/audio/music"]');
+    await gui.click(`${stepEstimate}[data-stage-id="audio"]`);
     await gui.present(`${dialog} .prod-quote-total`, "0.24");
     await fit(`estimate-${size[0]}`);
     await gui.cancel();
@@ -702,15 +1583,16 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await viewport(frames[1]);
   await gui.click("#reload");
   await gui.present("#reload:not([aria-busy])");
-  await gui.click('#composer-toggle[aria-expanded="false"]');
-  await gui.present('#composer-toggle[aria-expanded="true"]');
-  await gui.present('#composer-ctx [data-engine="claude-code"][aria-pressed="true"]:enabled');
-  assert.deepEqual(await gui.evaluate(() => Array.from(document.querySelectorAll("[data-engine]"), button => button.dataset.engine)),
-    engineNames);
+  await composer();
+  await gui.present(selectedProvider("claude-code"));
+  assert.deepEqual(await gui.evaluate(key => Array.from(document.querySelector(key).options, option => option.value),
+    [composerProvider]), engineNames);
+  await gui.present("#text-claude-model:enabled");
+  await checkDock(gui, report, "mobile-claude-composer", "#text-claude-model");
   const prompt = "Уточните сценарий перед отправлением поезда.";
   await gui.fill("#prompt:enabled", prompt);
-  await gui.click('#composer-ctx [data-engine="openrouter"]:enabled');
-  await gui.present('#composer-ctx [data-engine="openrouter"][aria-pressed="true"]');
+  await gui.change(composerProvider, "openrouter");
+  await gui.present(selectedProvider("openrouter"));
   await gui.present("#text-model:enabled", textModel.label);
   assert.equal(await gui.value("#text-model"), textModel.id);
   await gui.present("#text-model", "$3.00/$15.00");
@@ -725,24 +1607,28 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await gui.present("#prompt:enabled");
   await gui.scrollTop();
   const mobile = await fit("mobile-dark-composer", true);
-  assert.ok(mobile.workspaceHeight >= mobile.viewportHeight * 0.4, `Expanded composer crowds the workspace: ${JSON.stringify(mobile)}`);
+  assert.ok(mobile.workspaceHeight >= mobile.viewportHeight * 0.4, `The composer crowds the workspace: ${JSON.stringify(mobile)}`);
+  await checkDock(gui, report, "mobile-dark-composer", "#text-model");
   await writeShot("mobile-dark-composer", frames[1]);
   await viewport(frames[0]);
   await gui.scrollTop();
   await gui.present("#prompt:enabled");
   await fit("desktop-dark-composer", true);
+  await checkDock(gui, report, "desktop-dark-composer", "#text-model");
   await writeShot("desktop-dark-composer", frames[0]);
   assert.deepEqual((await state()).posts, accepted.posts);
   report.actions.push("the text composer fits at 390, switching engines and theme preserves the draft");
 
-  await gui.click('#composer-ctx [data-engine="codex"]:enabled');
-  await gui.present('#composer-ctx [data-engine="codex"][aria-pressed="true"]');
-  await gui.present("#composer-limits", "лимиты подписки ChatGPT");
-  await gui.present("#composer-scope", "ручных запросов");
+  await gui.change(composerProvider, "codex");
+  await gui.present(selectedProvider("codex"));
+  await gui.click("#prompt-help:not([open]) > summary");
+  await gui.present("#prompt-help[open] #composer-rate", "лимиты подписки ChatGPT");
+  await gui.present("#prompt-help[open] #composer-scope", "ручных запросов");
+  await gui.click("#prompt-help[open] > summary");
   assert.equal(await gui.evaluate(() => Boolean(document.querySelector("#text-model"))), false);
   await gui.change("#text-codex-model", codexVision.id);
   await gui.change("#text-codex-effort", "xhigh");
-  await gui.present("#text-codex-effort", "Очень высокое (xhigh)");
+  await gui.present('#text-codex-effort[title*="Очень высокое (xhigh)"]', "xhigh");
   assert.equal(await gui.value("#prompt"), prompt);
   await gui.click("#theme");
   await assertTheme("light");
@@ -755,7 +1641,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await gui.click("#send");
   await requested();
   await poll("submitted draft clears", async () => await gui.value("#prompt") === "");
-  await gui.present('[data-engine="codex"][aria-pressed="true"]');
+  await gui.present(selectedProvider("codex"));
   report.actions.push("manual Codex selection sends the exact intercepted request and stays active");
 
   const unsent = "Следующий черновик сценария.";
@@ -764,7 +1650,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await gui.present("#tab-pipe", "Архив старого проекта");
   assert.equal(await gui.value("#prompt"), "");
   await gui.project(fixture.filled);
-  await gui.present('#composer-ctx [data-engine="claude-code"][aria-pressed="true"]');
+  await gui.present(selectedProvider("claude-code"));
   assert.equal(await gui.value("#prompt"), unsent);
 
   const modelPicker = '#tab-models [data-text-engine="codex"]';
@@ -793,7 +1679,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await gui.evaluate(() => document.querySelector(".text-settings").scrollIntoView({block: "center"}));
   await writeShot("desktop-codex-models", frames[0]);
   await gui.tab("pipe");
-  await gui.present('#composer-ctx [data-engine="codex"][aria-pressed="true"]:enabled');
+  await gui.present(selectedProvider("codex"));
   assert.equal(await gui.value("#prompt"), unsent);
   report.actions.push("project settings save Codex without Claude or OpenRouter fields, and project switching restores the correct draft");
 
@@ -807,13 +1693,12 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   const expectAction = (project, record, action, changes = {}) => ({pathname: "/api/references", body: {
     project, id: record.id, revision: record.revision, action, ...changes,
   }});
+  const beforeReferences = await task();
   const uploaded = expectReferencePosts(expectUpload(fixture.filled, path.basename(fixture.ref_photo)),
     expectUpload(fixture.filled, path.basename(fixture.ref_video), true));
   await gui.click("#references-open");
   await gui.present("#references-add:enabled");
-  const {root: dom} = await browser.call("DOM.getDocument", {depth: 1});
-  const input = await browser.call("DOM.querySelector", {nodeId: dom.nodeId, selector: "#references-files"});
-  await browser.call("DOM.setFileInputFiles", {nodeId: input.nodeId, files: [fixture.ref_photo, fixture.ref_video]});
+  await gui.upload("#references-files", [fixture.ref_photo, fixture.ref_video]);
   await uploaded();
   const previews = () => gui.evaluate(() => {
     const cards = [...document.querySelectorAll(".reference-media")];
@@ -829,15 +1714,19 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   assert.deepEqual(preview.names, [path.basename(fixture.ref_photo), path.basename(fixture.ref_video)]);
   assert.ok(preview.times.length > 1 && preview.times.length <= 6 && new Set(preview.times).size === preview.times.length);
   assert.ok(Math.abs(preview.videoRatio - 9 / 16) < 0.02, `Unexpected portrait reference ratio ${preview.videoRatio}`);
-  assert.equal(await task(), null, "Uploading media must never start a model task");
+  assert.deepEqual(await task(), beforeReferences, "Uploading media must never start a model task");
   await fit("desktop-reference-media");
   await writeShot("desktop-reference-media", frames[0]);
   await gui.click('[data-ref-action="engine"]');
+  await gui.noDialog();
+  await gui.present("#text-codex-model:focus");
   await gui.change("#text-codex-model", codexText.id);
   await gui.click("#references-open");
   await gui.present("#references-problem", "модель с поддержкой изображений");
   await gui.present("#references-analyze:disabled");
   await gui.click('[data-ref-action="engine"]');
+  await gui.noDialog();
+  await gui.present("#text-codex-model:focus");
   await gui.change("#text-codex-model", codexVision.id);
   await gui.change("#text-codex-effort", "xhigh");
   await gui.click("#references-open");
@@ -858,7 +1747,8 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await gui.present(".reference-job", "Модель разбирает");
   await gui.present("#references-add:disabled");
   await gui.cancel();
-  await gui.click("#references-task-open");
+  await gui.present('#prod-activity [data-tone="running"]', "Разбор референсов");
+  await gui.click("#references-open");
   await gui.present(".reference-job", "Модель разбирает");
   await releaseReference(1);
   await poll("references are parsed and active", async () => await gui.value("#references-instructions") === fixture.reference_instructions);
@@ -873,8 +1763,6 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
 
   await gui.cancel();
   await viewport(frames[1]);
-  if (await gui.evaluate(() => document.querySelector("#composer-toggle").getAttribute("aria-expanded") === "true"))
-    await gui.click("#composer-toggle");
   await gui.present("#references-open", "Референсы");
   await gui.present("#references-count", "1");
   await gui.scrollTop();
@@ -920,12 +1808,12 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await gui.cancel();
   report.actions.push("mobile can edit and disable a set, and after reload the typed draft survives task cancellation");
 
+  await composer();
   await gui.fill("#prompt", unsent);
 
   setCodex(false);
   await gui.click("#reload");
-  await gui.present('#composer-ctx [data-engine="codex"][aria-pressed="true"]:disabled');
-  await gui.present('#composer-ctx [data-engine="openrouter"][aria-pressed="false"]:enabled');
+  await gui.present(`${selectedProvider("codex", false)}:enabled:has(option[value="openrouter"]:enabled:not(:checked))`);
   await gui.present("#composer-limits", "codex login");
   await gui.present("#send:disabled");
   assert.equal(await gui.value("#prompt"), unsent);
@@ -941,7 +1829,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await legacySaved();
   await gui.present(`${modelPicker}[aria-pressed="true"]:enabled`);
   await gui.tab("pipe");
-  await gui.present('#composer-ctx [data-engine="codex"][aria-pressed="true"]:disabled');
+  await gui.present(selectedProvider("codex", false));
   await gui.present("#send:disabled");
   assert.deepEqual((await state()).posts, [...accepted.posts, "/api/references/upload", "/api/references/upload", "/api/references",
     "/api/references", "/api/references", "/api/references", "/api/cancel"]);
@@ -964,7 +1852,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await gui.cancel();
   setCodex(true);
   await gui.click("#reload");
-  await gui.present('[data-engine="codex"][aria-pressed="true"]:enabled');
+  await gui.present(selectedProvider("codex"));
   await gui.click("#references-open");
   const [legacyDraft] = await references(fixture.legacy);
   const noPrompt = expectReferencePosts(expectAction(fixture.legacy, legacyDraft, "analyze", {
@@ -993,15 +1881,23 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await gui.cancel();
   setCodex(true);
   await gui.project(fixture.educational);
-  await gui.present('#composer-ctx [data-engine="openrouter"][aria-pressed="true"]:disabled');
-  await gui.present("#fc-run:disabled");
-  await gui.present("#fc-detail", "Codex + Jev");
-  await gui.present("#fc-engine-status", "TYPESAFE_API_KEY");
-  await gui.present('[data-prod="next-text"]:disabled');
-  await gui.click('[data-prod="estimate"][data-mode-id="full"]');
-  await gui.present("#prod-quote", "TYPESAFE_API_KEY");
-  await gui.present('#prod-quote [type="submit"]:disabled');
+  await gui.present(`${projectHeader} h1`, fixture.educational);
+  await composer();
+  await gui.present(selectedProvider("openrouter", false));
+  await step("factcheck");
+  await gui.present(workflowDetail, "Codex + Jev");
+  const factAction = `${workflowDetail} [data-prod="next-text"][data-step-id="factcheck"]`;
+  const engineIssues = `${workflowDetail} .workflow-engine .engine-issues`;
+  await gui.click(`${engineIssues} > summary`);
+  await gui.present(`${engineIssues}[open] p`, "TYPESAFE_API_KEY");
+  assert.equal(await gui.evaluate(key => !!document.querySelector(`${key}:enabled`), [stepEstimate]), false);
+  await gui.click(readEstimate);
+  await gui.present(`${dialog} .prod-quote-total`, "Без оплаты внешнему API");
+  assert.equal(await gui.evaluate(() => !!document.querySelector('#prod-quote [type="submit"]')), false);
   await gui.cancel();
+  await setMode("checkpoints");
+  await step("factcheck");
+  assert.equal(await gui.evaluate(key => !!document.querySelector(`${key}:enabled`), [factAction]), false);
 
   const factPrompt = "Проверь факты в сценарии.";
   await gui.fill("#prompt", factPrompt);
@@ -1016,8 +1912,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await gui.present("#tab-keys [data-key='Jev']", "Заменить");
 
   await gui.tab("pipe");
-  await gui.present("#fc-run:enabled");
-  await gui.present('[data-prod="next-text"]:enabled');
+  await gui.present(`${factAction}:enabled`);
   await gui.present("#send:enabled", "Проверить факты");
   await gui.present("#composer-factcheck", "расходует лимиты");
   const factPayload = {project: fixture.educational, episode: fixture.episode, stage: "factcheck", engine: "codex"};
@@ -1026,13 +1921,18 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, se
   await fromPrompt();
   await poll("fact-check draft clears on submission", async () => await gui.value("#prompt") === "");
   const fromCard = expectTextPost("/api/text", {...factPayload, request: ""});
-  await gui.click("#fc-run:enabled");
+  await gui.click(`${factAction}:enabled`);
   await fromCard();
-  await gui.present('#composer-ctx [data-engine="openrouter"][aria-pressed="true"]:disabled');
+  await gui.present(selectedProvider("openrouter", false));
   setCodex(false);
   await gui.click("#reload");
-  await gui.present("#fc-engine-status", "codex login");
-  await gui.present("#fc-run:disabled");
+  await gui.click(`${engineIssues} > summary`);
+  await gui.present(`${engineIssues}[open] p`, "codex login");
+  assert.equal(await gui.evaluate(key => !!document.querySelector(`${key}:enabled`), [factAction]), false);
+  await step("script");
+  await gui.present(`${workflowDetail} .workflow-reason`, "Сначала пройдите проверку фактов");
+  await gui.present(`${workflowDetail} [data-prod="step"][data-step-id="factcheck"]`, "К проверке фактов");
+  assert.equal(await gui.evaluate(key => !!document.querySelector(`${key} [data-approve]`), [workflowDetail]), false);
   report.actions.push("saving the Jev key enables the card and composer live, both route to Codex despite an unavailable project engine");
 }
 
@@ -1044,7 +1944,7 @@ async function main() {
   const python = process.env.CF_SMOKE_PYTHON || path.join(repo, ".venv", process.platform === "win32" ? "Scripts" : "bin",
     process.platform === "win32" ? "python.exe" : "python");
   const report = {actions: [], screenshots: [], layout: {}, errors: [], failedResponses: [], blockedRequests: [],
-    cancelledReads: []};
+    cancelledReads: [], fullscreen: {messages: []}};
   const cancelledNetworkIds = new Set();
   const invalidReadInterceptions = [];
   async function checkReadInterceptions() {
@@ -1055,19 +1955,21 @@ async function main() {
     }
   }
   let emptyProjects = true;
+  let createdEngine = false;
   let textFixtureEnabled = false;
   let codexAvailable = false;
   let jevKeySet = false;
   let expectedTextPost;
   let expectedReferences;
+  let productionLaunch;
   const savedText = new Map();
   let creation;
   function expectCreation(fields) {
-    assert.equal(creation, undefined, "Only one synthetic project creation is allowed");
+    assert.equal(creation, undefined, "Only one disposable project may be created");
     creation = {fields};
     return () => poll("the intercepted POST /api/new", () => {
       if (creation.error) throw creation.error;
-      return !emptyProjects;
+      return creation.received;
     });
   }
   function expectTextPost(pathname, body) {
@@ -1088,6 +1990,21 @@ async function main() {
       return expectedReferences !== batch;
     });
   }
+  function expectLaunch(body) {
+    assert.equal(productionLaunch, undefined, "Only one synthetic production launch is allowed");
+    // Keep the first response pending through the second click, then let the panel poll a deterministic task.
+    const response = Promise.withResolvers();
+    const flight = productionLaunch = {body, response};
+    return {
+      received: () => poll("one intercepted production launch", () => {
+        if (flight.error) throw flight.error;
+        return !!flight.task;
+      }),
+      activate: () => { flight.active = true; response.resolve(); },
+      finish: () => { flight.task = {...flight.task, status: "done", finished_at: Date.now() / 1000}; },
+      clear: () => { productionLaunch = undefined; },
+    };
+  }
   let server, chromeProcess, browser;
   console.log(`Screenshots and report: ${artifacts}`);
   try {
@@ -1096,6 +2013,9 @@ async function main() {
     browser.on("Runtime.exceptionThrown", ({exceptionDetails}) => report.errors.push(exceptionDetails.exception?.description || exceptionDetails.text));
     browser.on("Runtime.consoleAPICalled", ({type, args}) => {
       if (type === "error") report.errors.push(args.map(arg => arg.value ?? arg.description).join(" "));
+    });
+    browser.on("Log.entryAdded", ({entry}) => {
+      if (/fullscreen/i.test(entry.text)) report.fullscreen.messages.push({level: entry.level, text: entry.text});
     });
     browser.on("Network.responseReceived", ({response}) => {
       if (response.status >= 400) report.failedResponses.push([response.status, new URL(response.url).pathname]);
@@ -1125,7 +2045,24 @@ async function main() {
         return respond("Fetch.failRequest", {errorReason: "BlockedByClient"});
       }
       if (local && request.method === "POST") {
-        if (emptyProjects && creation && !creation.error && request.url === `${fixture.url}/api/new`) {
+        if (requestPath === "/api/production/run") {
+          const launch = productionLaunch;
+          if (!launch || launch.task || launch.error) {
+            report.errors.push("Unexpected or duplicate production launch");
+            return respond("Fetch.failRequest", {errorReason: "BlockedByClient"});
+          }
+          try {
+            assert.deepEqual(JSON.parse(request.postData), launch.body, "Unexpected fields in the synthetic launch");
+          } catch (error) {
+            launch.error = error;
+            return respond("Fetch.failRequest", {errorReason: "BlockedByClient"});
+          }
+          launch.task = {id: "local-browser-run", kind: "production", project: fixture.filled,
+            episode: fixture.episode, stage: "audio", status: "running", lines: ["Контрольный локальный прогон"]};
+          await launch.response.promise;
+          return fulfill({task: launch.task, run: null});
+        }
+        if (emptyProjects && creation && !creation.error && requestPath === "/api/new") {
           try {
             const body = JSON.parse(request.postData);
             const fields = Object.fromEntries(Object.keys(creation.fields).map(key => [key, body[key]]));
@@ -1135,7 +2072,8 @@ async function main() {
             return respond("Fetch.failRequest", {errorReason: "BlockedByClient"});
           }
           emptyProjects = false;
-          return fulfill({project: fixture.empty});
+          creation.received = true;
+          return respond("Fetch.continueRequest");
         }
         if (textFixtureEnabled && expectedTextPost?.pathname === requestPath && !expectedTextPost.error) {
           let body;
@@ -1172,6 +2110,9 @@ async function main() {
           if (!expectedReferences.queue.length) expectedReferences = undefined;
           return respond("Fetch.continueRequest");
         }
+        if (textFixtureEnabled && requestPath === "/api/settings" && request.postData === JSON.stringify({
+          project: fixture.educational, autonomy: "checkpoints", bypass_permission: false,
+        })) return respond("Fetch.continueRequest");
         if (emptyProjects || textFixtureEnabled || ["/api/new", "/api/references/upload", "/api/references", "/api/cancel"].includes(requestPath)) {
           report.errors.push(`Unexpected POST: ${requestPath}`);
           return respond("Fetch.failRequest", {errorReason: "BlockedByClient"});
@@ -1180,6 +2121,15 @@ async function main() {
       if (emptyProjects && request.method === "GET" && request.url === `${fixture.url}/api/projects`) {
         return fulfill({projects: []});
       }
+      if (local && request.method === "GET" && requestPath === "/api/task" && productionLaunch?.active) {
+        return fulfill({task: productionLaunch.task});
+      }
+      if (local && createdEngine && request.method === "GET" && requestPath === "/api/text" &&
+          new URL(request.url).searchParams.get("project") === fixture.created) {
+        return fulfill({...textFixture, engines: textFixture.engines.filter(option => option.name === "claude-code")});
+      }
+      if (local && request.method === "GET" && requestPath === "/api/text" &&
+          new URL(request.url).searchParams.get("project") === fixture.wide_manual) return fulfill(textFixture);
       if (local && textFixtureEnabled && request.method === "GET") {
         const {pathname, searchParams} = new URL(request.url);
         if (pathname === "/api/text") {
@@ -1221,9 +2171,10 @@ async function main() {
       }
       return respond("Fetch.continueRequest");
     });
-    await Promise.all(["Runtime.enable", "Page.enable", "Network.enable", "Fetch.enable"].map(method => browser.call(method)));
+    await Promise.all(["Runtime.enable", "Page.enable", "Network.enable", "Fetch.enable", "Log.enable"].map(method => browser.call(method)));
     await exercise(browser, fixture, artifacts, report, {
-      expectCreation, expectTextPost, expectReferencePosts,
+      expectCreation, expectTextPost, expectReferencePosts, expectLaunch,
+      enableCreatedEngine: () => { createdEngine = true; },
       setCodex: available => { textFixtureEnabled = true; codexAvailable = available; },
       releaseReference: run => fs.writeFile(path.join(work, `reference-${run}.ready`), ""),
     });
@@ -1244,6 +2195,7 @@ async function main() {
     if (!browser && server?.output.length) report.fixtureOutput = server.output;
     throw error;
   } finally {
+    productionLaunch?.response.resolve();
     await fs.writeFile(path.join(artifacts, "report.json"), JSON.stringify(report, null, 2));
     if (browser) {
       try { await browser.call("Browser.close"); }

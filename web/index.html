@@ -12,7 +12,9 @@
 <link rel="stylesheet" href="/astryx/fonts.css">
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/production.css">
+<link rel="stylesheet" href="/timeline.css">
 <link rel="stylesheet" href="/references.css">
+<link rel="stylesheet" href="/projects.css">
 </head>
 <body>
 
@@ -81,23 +83,35 @@
         <span class="cnt" data-tab-count hidden></span>
       </button>
       <button class="tab" id="nav-models" type="button" role="tab" data-tab="models"
-        aria-controls="tab-models" aria-selected="false" tabindex="-1">
+        aria-controls="tab-models" aria-selected="false" tabindex="-1" title="Модели">
         <span data-icon="boxes" aria-hidden="true"></span><span data-tab-label>Модели</span>
       </button>
       <button class="tab" id="nav-voices" type="button" role="tab" data-tab="voices"
-        aria-controls="tab-voices" aria-selected="false" tabindex="-1">
+        aria-controls="tab-voices" aria-selected="false" tabindex="-1" title="Голоса">
         <span data-icon="mic" aria-hidden="true"></span><span data-tab-label>Голоса</span>
       </button>
       <button class="tab" id="nav-mixer" type="button" role="tab" data-tab="mixer"
-        aria-controls="tab-mixer" aria-selected="false" tabindex="-1">
+        aria-controls="tab-mixer" aria-selected="false" tabindex="-1" title="Микшер">
         <span data-icon="sliders-horizontal" aria-hidden="true"></span><span data-tab-label>Микшер</span>
       </button>
       <button class="tab" id="nav-keys" type="button" role="tab" data-tab="keys"
-        aria-controls="tab-keys" aria-selected="false" tabindex="-1">
+        aria-controls="tab-keys" aria-selected="false" tabindex="-1" title="Ключи">
         <span data-icon="key-round" aria-hidden="true"></span><span data-tab-label>Ключи</span>
       </button>
     </nav>
 
+    <div class="project-mode" id="project-mode" hidden>
+      <fieldset class="project-modes" aria-label="Режим работы">
+        <label><input type="radio" name="project-autonomy" value="manual"><span>Ручной</span></label>
+        <label><input type="radio" name="project-autonomy" value="checkpoints"><span>По шагам</span></label>
+        <label><input type="radio" name="project-autonomy" value="full"><span>Авто</span></label>
+      </fieldset>
+      <label class="project-bypass prod-switch" id="project-bypass">
+        <input type="checkbox" id="bypass-permission" role="switch" aria-describedby="bypass-hint" disabled>
+        <span>byPass permission</span>
+      </label>
+      <span class="sr-only" id="bypass-hint"></span>
+    </div>
     <div id="episodes" class="chip-ep" role="group" aria-label="Эпизоды" hidden></div>
     <button class="icon-btn" id="theme" type="button"
       aria-label="Включить тёмную тему" title="Включить тёмную тему">
@@ -110,6 +124,7 @@
   </header>
 
   <main class="workspace" id="workspace" tabindex="-1">
+    <div id="prod-background-activity" aria-live="polite" hidden></div>
     <div class="env-warn" id="env-warn" role="status" hidden></div>
     <section class="page on" id="tab-pipe" role="tabpanel" aria-labelledby="nav-pipe" tabindex="0">
       <div class="page-state muted" role="status">Загружаем проекты…</div>
@@ -120,48 +135,49 @@
     <section class="page" id="tab-keys" role="tabpanel" aria-labelledby="nav-keys" tabindex="0" hidden></section>
   </main>
 
-  <section class="composer" aria-label="Текстовые стадии" hidden>
+  <section class="composer" aria-label="Задание для текста" hidden>
     <div class="inner">
-      <div class="compose-head">
-        <div class="compose-title" id="composer-title"><span data-icon="sparkles" data-size="16" aria-hidden="true"></span> Текстовый запрос</div>
-        <button class="compose-toggle" id="composer-toggle" type="button" aria-expanded="false"
-          aria-controls="composer-controls" hidden>
-          <span><span data-icon="sparkles" data-size="16" aria-hidden="true"></span> Текстовый запрос</span>
-          <span data-icon="chevron-down" data-size="16" aria-hidden="true"></span>
-        </button>
-        <div class="ctx" id="composer-ctx"></div>
-        <button class="btn sm" id="references-open" type="button" aria-haspopup="dialog" hidden>
-          <span data-icon="image" data-size="16" aria-hidden="true"></span> Референсы
-          <span id="references-count" class="references-count">0</span>
-        </button>
-        <details class="prompt-help" id="prompt-help">
-          <summary class="icon-btn" aria-label="Подсказка по текстовым запросам">
-            <span data-icon="circle-help" data-size="17" aria-hidden="true"></span>
-          </summary>
-          <p>Напишите, какой материал подготовить. Можно выбрать стадию кнопкой под полем, чтобы использовать запрос как уточнение.</p>
-        </details>
-      </div>
-      <p class="composer-limits" id="composer-limits" hidden></p>
-      <div class="composer-options" id="composer-options" hidden>
-        <p id="composer-scope"></p>
-        <button class="linkish" type="button" data-go-tab="models">Модели проекта</button>
-        <span id="composer-engine-issues"></span>
-      </div>
-      <div id="composer-controls">
-        <label class="sr-only" for="prompt">Задание для текстовой стадии</label>
-        <textarea id="prompt" rows="1" aria-describedby="composer-limits"
-          placeholder="Например, напишите сценарий"></textarea>
-        <div class="crow compose-actions">
-          <details class="stage-menu" id="composer-stages" open>
-            <summary class="btn sm">Быстрые стадии<span data-icon="chevron-down" data-size="14" aria-hidden="true"></span></summary>
-            <div class="slash" id="text-stages" role="group" aria-label="Запуск текстовой стадии"></div>
-          </details>
-          <button class="btn primary" id="send" type="button" aria-keyshortcuts="Control+Enter Meta+Enter">
-            <span data-send-label>Запустить</span><span data-icon="send" data-size="15" aria-hidden="true"></span>
-          </button>
+      <div class="composer-row">
+        <div class="composer-entry">
+          <label class="sr-only" for="prompt">Задание для текста</label>
+          <span data-icon="sparkles" data-size="17" aria-hidden="true"></span>
+          <textarea id="prompt" rows="1" aria-describedby="composer-limits"
+            placeholder="Запрос к ИИ…"></textarea>
         </div>
-        <p class="composer-limits" id="composer-factcheck" role="status" hidden></p>
+        <div class="composer-actions">
+          <button class="btn sm ghost" id="references-open" type="button" aria-label="Референсы" aria-haspopup="dialog" title="Референсы" hidden>
+            <span data-icon="image" data-size="17" aria-hidden="true"></span><span class="composer-action-label">Референсы</span>
+            <span id="references-count" class="references-count" aria-hidden="true">0</span>
+          </button>
+          <details class="composer-menu" id="composer-stages">
+            <summary class="btn sm ghost" aria-label="Быстрые стадии" title="Быстрые стадии">
+              <span data-icon="layers" data-size="17" aria-hidden="true"></span><span class="composer-action-label">Стадии</span>
+              <span class="composer-menu-chevron" data-icon="chevron-down" data-size="13" aria-hidden="true"></span>
+            </summary>
+            <div class="composer-popover">
+              <div class="slash" id="text-stages" role="group" aria-label="Запуск текстовой стадии"></div>
+            </div>
+          </details>
+          <details class="composer-menu" id="prompt-help">
+            <summary class="icon-btn" aria-label="Справка по текстовым стадиям" title="Справка по текстовым стадиям">
+              <span data-icon="circle-help" data-size="17" aria-hidden="true"></span>
+            </summary>
+            <div class="composer-popover composer-help">
+              <p>Ctrl/⌘ + Enter — запустить. Кнопка «Стадии» позволяет выбрать, где использовать задание.</p>
+              <p id="composer-rate"></p>
+              <p id="composer-scope"></p>
+              <div id="composer-engine-issues"></div>
+              <button class="linkish" type="button" data-go-tab="models">Модели проекта</button>
+            </div>
+          </details>
+        </div>
+        <div id="composer-ctx"></div>
+        <button class="btn primary sm" id="send" type="button" aria-keyshortcuts="Control+Enter Meta+Enter" disabled>
+          <span data-send-label>Запустить</span><span data-icon="send" data-size="16" aria-hidden="true"></span>
+        </button>
       </div>
+      <p class="composer-feedback err" id="composer-limits" role="status" hidden></p>
+      <p class="composer-feedback" id="composer-factcheck" role="status" hidden></p>
       <div class="say" id="composer-say" role="status" hidden></div>
     </div>
   </section>
@@ -170,7 +186,9 @@
 <div class="veil" id="veil" hidden><div id="veil-body"></div></div>
 
 <script src="/icons.js"></script>
+<script src="/workflow.js"></script>
 <script src="/production.js"></script>
+<script src="/timeline.js"></script>
 <script src="/references.js"></script>
 <script src="/app.js"></script>
 </body>

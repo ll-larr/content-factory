@@ -17,16 +17,18 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import re
 import sys
 import threading
 import webbrowser
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from factory import autopilot, environment, references, webapp             # noqa: E402
+from factory import autopilot, environment, references, timeline, webapp   # noqa: E402
 from factory.env import load_env                              # noqa: E402
 from factory.manifest import ManifestConflict, ManifestError  # noqa: E402
 from factory.tasks import TaskBusyError, TaskRunner           # noqa: E402
@@ -49,8 +51,12 @@ PANEL_ASSETS = {
     "/app.js": "app.js",
     "/production.css": "production.css",
     "/production.js": "production.js",
+    "/timeline.css": "timeline.css",
+    "/timeline.js": "timeline.js",
+    "/workflow.js": "workflow.js",
     "/references.css": "references.css",
     "/references.js": "references.js",
+    "/projects.css": "projects.css",
     "/icons.js": "icons.js",
     "/favicon.svg": "favicon.svg",
     "/favicon.ico": "favicon.svg",
@@ -77,6 +83,13 @@ PANEL_MIME_TYPES = {
 
 # Один реестр задач на сервер: задача принадлежит ему, а не вкладке браузера.
 RUNNER = TaskRunner()
+_MANUAL_REQUEST = threading.Lock()
+_PROJECT_WRITES = {
+    "/api/approve", "/api/review", "/api/review-all", "/api/models", "/api/mixer",
+    "/api/settings", "/api/project-edit", "/api/delete", "/api/run", "/api/text", "/api/autopilot",
+    "/api/references", "/api/references/upload", "/api/timeline", "/api/timeline/upload",
+}
+_PRODUCTION_RECOVERY = {"cancel", "reconcile", "repeat-copy", "cancel-attempt"}
 
 # Автономный режим ведёт СЕРВЕР: закончилась задача — водитель решает, что
 # дальше, одобряет чекпоинты за человека и запускает следующий шаг. В браузере
@@ -120,7 +133,7 @@ class Handler(BaseHTTPRequestHandler):
                 file = WEB_DIR / asset
                 return self._file(file, PANEL_MIME_TYPES[file.suffix])
             if path == "/api/projects":
-                return self._json({"projects": webapp.list_projects(PROJECTS_ROOT)})
+                return self._json(webapp.project_index(PROJECTS_ROOT))
             if path.startswith("/api/project/"):
                 name = path[len("/api/project/"):]
                 return self._json(
@@ -154,6 +167,17 @@ class Handler(BaseHTTPRequestHandler):
                 query = self._reference_query(url.query, {"project"})
                 project = self._project_dir(query.get("project", ""))
                 return self._json({"references": references.list_references(project)})
+            if path in {"/api/timeline", "/api/timeline/models", "/api/timeline/sources", "/api/timeline/media"}:
+                keys = {"project", "episode", "kind", "id"} if path.endswith("/media") else {"project", "episode"}
+                options = self._reference_query(url.query, keys)
+                editor = self._timeline(options)
+                if path.endswith("/media"):
+                    return self._timeline_file(*editor.media(options.get("kind"), options.get("id")))
+                if path.endswith("/models"):
+                    return self._json(timeline.local_models())
+                if path.endswith("/sources"):
+                    return self._json({"sources": editor.sources()})
+                return self._json(editor.view())
             if path == "/api/models":
                 q = parse_qs(url.query)
                 name = (q.get("project") or [""])[0]
@@ -168,6 +192,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(webapp.mixer(self._project_dir(name)))
             if path == "/api/new":
                 return self._json(webapp.new_project_options())
+            if path == "/api/project-status":
+                name = (parse_qs(url.query).get("project") or [""])[0]
+                return self._json(webapp.project_mutation_status(RUNNER, self._project_dir(name)))
+            if path in ("/api/project-edit", "/api/delete"):
+                name = (parse_qs(url.query).get("project") or [""])[0]
+                result = (webapp.project_edit_form(PROJECTS_ROOT, name) if path == "/api/project-edit"
+                          else webapp.project_deletion_info(PROJECTS_ROOT, name))
+                return self._json(result)
             if path == "/api/voices":
                 q = parse_qs(url.query)
                 return self._json(webapp.voice_catalog(
@@ -197,8 +229,10 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/media/"):
                 rest = path[len("/media/"):]
                 name, _, rel = rest.partition("/")
-                return self._file(
-                    webapp.media_path(self._project_dir(name), rel))
+                project = self._project_dir(name)
+                if timeline.private_media(project, rel):
+                    return self._error(404, "Медиафайл дорожки недоступен.")
+                return self._file(webapp.media_path(project, rel))
         except WebappError as e:
             return self._error(400, str(e))
         except (ManifestConflict, references.ReferenceConflict) as e:
@@ -219,7 +253,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(403, "Некорректный источник запроса")
             if source.scheme not in {"http", "https"} or source.netloc.casefold() != self.headers.get("Host", "").casefold():
                 return self._error(403, "Запрос должен исходить из открытой локальной панели")
-        upload = url.path == "/api/references/upload"
+        reference_upload = url.path == "/api/references/upload"
+        timeline_upload = url.path == "/api/timeline/upload"
+        upload = reference_upload or timeline_upload
         content_type = "application/octet-stream" if upload else "application/json"
         if self.headers.get_content_type() != content_type:
             return self._error(415, f"Для этого действия нужен Content-Type: {content_type}")
@@ -234,8 +270,10 @@ class Handler(BaseHTTPRequestHandler):
             length = int(declared)
         except ValueError:
             return self._error(400, "Некорректная длина запроса")
-        if upload:
+        if reference_upload:
             limit = references.MAX_FILE_BYTES
+        elif timeline_upload:
+            limit = timeline.MAX_FILE_BYTES
         else:
             limit = IMPORT_MAX_BYTES if url.path == "/api/production/import" else POST_MAX_BYTES
         if length > limit:
@@ -243,8 +281,10 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b""
         if len(raw) != length:
             return self._error(400, "Тело запроса неполное")
-        if upload:
+        if reference_upload:
             return self._upload_reference(url.query, raw)
+        if timeline_upload:
+            return self._upload_timeline(url.query, raw)
         try:
             payload = json.loads(raw.decode("utf-8") or "{}")
         except (ValueError, UnicodeDecodeError):
@@ -252,153 +292,183 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict):
             return self._error(400, "тело запроса должно быть объектом JSON")
         try:
-            if url.path.startswith("/api/production/"):
-                action = unquote(url.path.removeprefix("/api/production/"))
-                if action == "run":
-                    project = self._project_dir(payload.get("project", ""))
-                    return self._json(webapp.start_production(RUNNER, project, payload))
-                if action == "cancel":
-                    project = self._project_dir(payload.get("project", ""))
-                    return self._json(webapp.cancel_production(RUNNER, project, payload.get("run_id", "")))
-                if action == "audio-preview":
-                    project = self._project_dir(payload.get("project", ""))
-                    return self._json(webapp.start_audio_preview(
-                        RUNNER, project, payload.get("episode", ""), payload.get("format")))
-                return self._production_extension(action, payload, post=True)
-            if url.path == "/api/review":
-                item = webapp.review_action(
-                    self._project_dir(payload.get("project", "")),
-                    payload.get("item", ""), payload.get("action", ""),
-                    payload.get("reason"))
-                return self._json({"item": item})
-            if url.path == "/api/review-all":
-                # Массовая приёмка серии: семьдесят кадров по одному — это не
-                # решение, а работа кликами.
-                return self._json(webapp.review_all(
-                    self._project_dir(payload.get("project", "")),
-                    payload.get("episode", ""), payload.get("action", ""),
-                    payload.get("reason")))
-            if url.path == "/api/approve":
-                # `auto` ставит автономный режим панели: по файлу должно быть
-                # видно, что чекпоинт не смотрел человек (спека §7).
-                return self._json(webapp.approve_artifact(
-                    self._project_dir(payload.get("project", "")),
-                    payload.get("path", ""),
-                    auto=bool(payload.get("auto"))))
-            if url.path == "/api/run":
-                try:
-                    task = webapp.run_stage(
-                        RUNNER, PROJECTS_ROOT, payload.get("project", ""),
-                        payload.get("episode", ""), payload.get("stage", ""))
-                except WebappError as e:
-                    # Занятый реестр — не ошибка запроса: человек не сделал
-                    # ничего плохого, просто ещё идёт оплаченная съёмка.
-                    if RUNNER.is_running():
-                        return self._error(409, str(e))
-                    raise
-                return self._json({"task": task})
-            if url.path == "/api/autopilot":
-                # Начать автономный прогон: дальше сервер ведёт его сам, и
-                # закрытая вкладка этому не мешает.
-                try:
-                    name = payload.get("project", "")
-                    project = self._project_dir(name)
-                    if webapp.versioned_project(project):
-                        confirmation = payload.get("confirmation")
-                        if not isinstance(confirmation, dict) or confirmation.get("mode") != "full":
-                            raise WebappError("Обновите смету и подтвердите полный прогон")
-                        return self._json(webapp.start_production(RUNNER, project, confirmation))
-                    return self._json(autopilot.kick(
-                        RUNNER, PROJECTS_ROOT, name, repo_root=ROOT))
-                except WebappError as e:
-                    if RUNNER.is_running():
-                        return self._error(409, str(e))
-                    raise
-            if url.path == "/api/cancel":
-                if "task_id" in payload:
-                    task_id = payload["task_id"]
-                    if not isinstance(task_id, str) or not task_id or len(task_id) > 128:
-                        raise WebappError("Укажите идентификатор задачи")
-                    return self._json({"cancelled": RUNNER.cancel(task_id=task_id),
-                                       "task": RUNNER.current()})
-                current = RUNNER.current()
-                if current and current.get("status") == "running" and current.get("run_id"):
-                    return self._json(webapp.cancel_production(
-                        RUNNER, self._project_dir(current["project"]), current["run_id"]))
-                return self._json({"cancelled": RUNNER.cancel(),
-                                   "task": RUNNER.current()})
-            if url.path == "/api/text":
-                # Текстовая стадия — та же долгая задача, что и съёмка: модель
-                # думает минутами, и вкладка не должна её держать.
-                try:
-                    task = webapp.run_text_task(
-                        RUNNER, PROJECTS_ROOT, payload.get("project", ""),
-                        payload.get("stage", ""),
-                        request=payload.get("request", ""),
-                        episode=payload.get("episode"),
-                        model=payload.get("model"), engine=payload.get("engine"),
-                        effort=payload.get("effort"),
-                        codex_override=payload.get("codex_override", False),
-                        repo_root=ROOT)
-                except WebappError as e:
-                    if RUNNER.is_running():
-                        return self._error(409, str(e))
-                    raise
-                return self._json({"task": task})
-            if url.path == "/api/references":
-                return self._json(webapp.reference_action(
-                    RUNNER, self._project_dir(payload.get("project", "")), payload))
-            if url.path == "/api/new":
-                return self._json(webapp.create_project(PROJECTS_ROOT, payload))
-            if url.path == "/api/delete":
-                # Удаление уносит оплаченные генерации, поэтому подтверждение —
-                # имя проекта целиком, и проверяет его сервер: диалог в
-                # браузере закрывается одним Enter'ом.
-                if RUNNER.is_running():
-                    return self._error(
-                        409, "идёт стадия — сначала дождись её или отмени")
-                return self._json(webapp.delete_project(
-                    PROJECTS_ROOT, payload.get("project", ""),
-                    confirm=payload.get("confirm", "")))
-            if url.path == "/api/voices":
-                try:
-                    task = webapp.run_voice_samples(
-                        RUNNER, payload.get("language") or "ru",
-                        payload.get("model") or webapp.VOICE_MODEL,
-                        voices_wanted=payload.get("voices") or None)
-                except WebappError as e:
-                    if RUNNER.is_running():
-                        return self._error(409, str(e))
-                    raise
-                return self._json({"task": task})
-            if url.path == "/api/models":
-                return self._json(webapp.set_project_models(
-                    self._project_dir(payload.get("project", "")),
-                    payload.get("models", {})))
-            if url.path == "/api/mixer":
-                return self._json(webapp.set_mixer(
-                    self._project_dir(payload.get("project", "")),
-                    {k: v for k, v in payload.items()
-                     if k in ("volumes", "muted", "speakers", "duck",
-                              "target_lufs")}))
-            if url.path == "/api/settings":
-                return self._json(webapp.set_project_settings(
-                    self._project_dir(payload.get("project", "")),
-                    # Что настраивается, знает webapp: второй список полей
-                    # в сервере уже однажды съел новую настройку молча —
-                    # панель показывала «Сохранено», а в бриф не попадало
-                    # ничего (найдено живой проверкой 2026-09-09).
-                    {k: v for k, v in payload.items() if k != "project"}))
-            if url.path == "/api/keys":
-                return self._json({"key": webapp.set_key(
-                    ROOT, payload.get("provider", ""), payload.get("value", ""))})
+            with self._manual_request(url.path, payload):
+                return self._post_json(url.path, payload)
         except WebappError as e:
             return self._error(400, str(e))
         except (ManifestConflict, references.ReferenceConflict, TaskBusyError) as e:
             return self._error(409, str(e))
         except (ManifestError, ValueError) as e:
             return self._error(400, str(e))
-        self._error(404, f"нет маршрута {url.path}")
+
+    @contextmanager
+    def _manual_request(self, path: str, values: dict):
+        prefix = "/api/production/"
+        production_action = unquote(path.removeprefix(prefix)) if path.startswith(prefix) else None
+        global_request = path in {"/api/new", "/api/voices"}
+        production_write = production_action is not None and production_action not in _PRODUCTION_RECOVERY
+        if not (global_request or production_write or path in _PROJECT_WRITES):
+            yield
+            return
+        if not _MANUAL_REQUEST.acquire(blocking=False):
+            raise TaskBusyError("Панель уже выполняет другое действие. Повторите попытку.")
+        try:
+            if path != "/api/new":
+                project = None if global_request else self._project_dir(values.get("project", ""))
+                reference_change = path in {"/api/references", "/api/references/upload"}
+                launches = (path in {"/api/run", "/api/text", "/api/autopilot", "/api/voices"}
+                            or production_action in {"run", "audio-preview", "worker"}
+                            or (path == "/api/references" and values.get("action") == "analyze")
+                            or (path == "/api/timeline" and values.get("action") in ("build", "generate")))
+                webapp.check_manual_action(RUNNER, project, launches=launches, reference_change=reference_change)
+            # Замок принадлежит HTTP-запросам. TaskRunner и драйвер прогона
+            # используют свои блокировки и могут завершиться во время запроса.
+            yield
+        finally:
+            _MANUAL_REQUEST.release()
+
+    def _post_json(self, path: str, payload: dict) -> None:
+        if path.startswith("/api/production/"):
+            action = unquote(path.removeprefix("/api/production/"))
+            if action == "run":
+                project = self._project_dir(payload.get("project", ""))
+                return self._json(webapp.start_production(RUNNER, project, payload))
+            if action == "cancel":
+                project = self._project_dir(payload.get("project", ""))
+                return self._json(webapp.cancel_production(RUNNER, project, payload.get("run_id", "")))
+            if action == "audio-preview":
+                project = self._project_dir(payload.get("project", ""))
+                return self._json(webapp.start_audio_preview(
+                    RUNNER, project, payload.get("episode", ""), payload.get("format")))
+            return self._production_extension(action, payload, post=True)
+        if path == "/api/review":
+            item = webapp.review_action(
+                self._project_dir(payload.get("project", "")),
+                payload.get("item", ""), payload.get("action", ""),
+                payload.get("reason"))
+            return self._json({"item": item})
+        if path == "/api/review-all":
+            # Массовая приёмка серии: семьдесят кадров по одному — это не
+            # решение, а работа кликами.
+            return self._json(webapp.review_all(
+                self._project_dir(payload.get("project", "")),
+                payload.get("episode", ""), payload.get("action", ""),
+                payload.get("reason")))
+        if path == "/api/approve":
+            # `auto` ставит автономный режим панели: по файлу должно быть
+            # видно, что чекпоинт не смотрел человек (спека §7).
+            return self._json(webapp.approve_artifact(
+                self._project_dir(payload.get("project", "")),
+                payload.get("path", ""),
+                auto=bool(payload.get("auto"))))
+        if path == "/api/run":
+            try:
+                task = webapp.run_stage(
+                    RUNNER, PROJECTS_ROOT, payload.get("project", ""),
+                    payload.get("episode", ""), payload.get("stage", ""))
+            except WebappError as e:
+                # Занятый реестр — не ошибка запроса: человек не сделал
+                # ничего плохого, просто ещё идёт оплаченная съёмка.
+                if RUNNER.is_running():
+                    return self._error(409, str(e))
+                raise
+            return self._json({"task": task})
+        if path == "/api/autopilot":
+            # Начать автономный прогон: дальше сервер ведёт его сам, и
+            # закрытая вкладка этому не мешает.
+            try:
+                name = payload.get("project", "")
+                project = self._project_dir(name)
+                if webapp.versioned_project(project):
+                    confirmation = payload.get("confirmation")
+                    if not isinstance(confirmation, dict) or confirmation.get("mode") != "full":
+                        raise WebappError("Обновите смету и подтвердите полный прогон")
+                    return self._json(webapp.start_production(RUNNER, project, confirmation))
+                return self._json(autopilot.kick(
+                    RUNNER, PROJECTS_ROOT, name, repo_root=ROOT))
+            except WebappError as e:
+                if RUNNER.is_running():
+                    return self._error(409, str(e))
+                raise
+        if path == "/api/cancel":
+            if "task_id" in payload:
+                task_id = payload["task_id"]
+                if not isinstance(task_id, str) or not task_id or len(task_id) > 128:
+                    raise WebappError("Укажите идентификатор задачи")
+                return self._json({"cancelled": RUNNER.cancel(task_id=task_id),
+                                   "task": RUNNER.current()})
+            current = RUNNER.current()
+            if current and current.get("status") == "running" and current.get("run_id"):
+                return self._json(webapp.cancel_production(
+                    RUNNER, self._project_dir(current["project"]), current["run_id"]))
+            return self._json({"cancelled": RUNNER.cancel(),
+                               "task": RUNNER.current()})
+        if path == "/api/text":
+            # Текстовая стадия — та же долгая задача, что и съёмка: модель
+            # думает минутами, и вкладка не должна её держать.
+            try:
+                task = webapp.run_text_task(
+                    RUNNER, PROJECTS_ROOT, payload.get("project", ""),
+                    payload.get("stage", ""),
+                    request=payload.get("request", ""),
+                    episode=payload.get("episode"),
+                    model=payload.get("model"), engine=payload.get("engine"),
+                    effort=payload.get("effort"),
+                    codex_override=payload.get("codex_override", False),
+                    repo_root=ROOT)
+            except WebappError as e:
+                if RUNNER.is_running():
+                    return self._error(409, str(e))
+                raise
+            return self._json({"task": task})
+        if path == "/api/references":
+            return self._json(webapp.reference_action(
+                RUNNER, self._project_dir(payload.get("project", "")), payload))
+        if path == "/api/timeline":
+            return self._timeline_action(payload)
+        if path == "/api/new":
+            return self._json(webapp.create_project(PROJECTS_ROOT, payload))
+        if path == "/api/project-edit":
+            return self._json(webapp.edit_project(
+                PROJECTS_ROOT, payload.get("project", ""), payload.get("fields"),
+                payload.get("revision", ""), confirm_archive=payload.get("confirm_archive"), runner=RUNNER))
+        if path == "/api/delete":
+            return self._json(webapp.delete_project(
+                PROJECTS_ROOT, payload.get("project", ""),
+                confirm=payload.get("confirm", ""), revision=payload.get("revision"), runner=RUNNER))
+        if path == "/api/voices":
+            try:
+                task = webapp.run_voice_samples(
+                    RUNNER, payload.get("language") or "ru",
+                    payload.get("model") or webapp.VOICE_MODEL,
+                    voices_wanted=payload.get("voices") or None)
+            except WebappError as e:
+                if RUNNER.is_running():
+                    return self._error(409, str(e))
+                raise
+            return self._json({"task": task})
+        if path == "/api/models":
+            return self._json(webapp.set_project_models(
+                self._project_dir(payload.get("project", "")),
+                payload.get("models", {})))
+        if path == "/api/mixer":
+            return self._json(webapp.set_mixer(
+                self._project_dir(payload.get("project", "")),
+                {k: v for k, v in payload.items()
+                 if k in ("volumes", "muted", "speakers", "duck",
+                          "target_lufs")}))
+        if path == "/api/settings":
+            return self._json(webapp.set_project_settings(
+                self._project_dir(payload.get("project", "")),
+                # Что настраивается, знает webapp: второй список полей
+                # в сервере уже однажды съел новую настройку молча —
+                # панель показывала «Сохранено», а в бриф не попадало
+                # ничего (найдено живой проверкой 2026-09-09).
+                {k: v for k, v in payload.items() if k != "project"}))
+        if path == "/api/keys":
+            return self._json({"key": webapp.set_key(
+                ROOT, payload.get("provider", ""), payload.get("value", ""))})
+        return self._error(404, f"нет маршрута {path}")
 
     @staticmethod
     def _reference_query(query: str, keys: set[str]) -> dict[str, str]:
@@ -411,20 +481,93 @@ class Handler(BaseHTTPRequestHandler):
     def _upload_reference(self, query: str, data: bytes) -> None:
         try:
             options = self._reference_query(query, {"project", "name", "id", "revision"})
-            project = self._project_dir(options.get("project", ""))
             raw_revision = options.get("revision")
             revision = None
             if raw_revision is not None:
                 if not raw_revision.isascii() or not raw_revision.isdecimal():
                     raise WebappError("Укажите версию референса")
                 revision = int(raw_revision)
-            record = references.add_file(project, options.get("name", ""), data,
-                                         ref_id=options.get("id"), revision=revision)
+            with self._manual_request("/api/references/upload", options):
+                project = self._project_dir(options.get("project", ""))
+                record = references.add_file(project, options.get("name", ""), data,
+                                             ref_id=options.get("id"), revision=revision)
             return self._json({"reference": record})
-        except references.ReferenceConflict as error:
+        except (references.ReferenceConflict, ManifestConflict, TaskBusyError) as error:
             return self._error(409, str(error))
         except ValueError as error:
             return self._error(400, str(error))
+
+    def _timeline(self, values: dict) -> timeline.Timeline:
+        return timeline.Timeline(self._project_dir(values.get("project", "")), values.get("episode"))
+
+    def _upload_timeline(self, query: str, data: bytes) -> None:
+        try:
+            options = self._reference_query(query, {"project", "episode", "name", "revision", "clip_id"})
+            revision = options.get("revision", "")
+            if not revision.isascii() or not revision.isdecimal():
+                raise timeline.TimelineError("Укажите версию дорожки.")
+            with self._manual_request("/api/timeline/upload", options):
+                result = self._timeline(options).upload(options.get("name"), data, int(revision),
+                                                        clip_id=options.get("clip_id"))
+            return self._json(result)
+        except (ManifestConflict, TaskBusyError) as error:
+            return self._error(409, str(error))
+        except (ValueError, OSError) as error:
+            return self._error(400, str(error))
+
+    def _timeline_action(self, payload: dict) -> None:
+        action = payload.get("action")
+        try:
+            editor = self._timeline(payload)
+            if action in ("add", "edit", "move", "remove"):
+                return self._json(editor.edit_clips(payload))
+            if action == "source":
+                return self._json(editor.use_source(payload))
+            if action in ("build", "generate"):
+                return self._json(timeline.start_task(RUNNER, editor, payload))
+            return self._error(400, "Неизвестное действие дорожки.")
+        except OSError:
+            return self._error(400, "Не удалось прочитать или сохранить материалы дорожки.")
+
+    def _timeline_file(self, path: Path, ctype: str) -> None:
+        with path.open("rb") as file:
+            size = path.stat().st_size
+            start, end = 0, size - 1
+            ranges = self.headers.get_all("Range", []) if ctype == "video/mp4" else []
+            if ranges:
+                match = re.fullmatch(r"bytes=(\d{0,19})-(\d{0,19})", ranges[0], re.ASCII) if len(ranges) == 1 else None
+                if match and match[1]:
+                    start = int(match[1])
+                    end = min(end, int(match[2])) if match[2] else end
+                elif match and match[2] and int(match[2]) > 0:
+                    start = max(0, size - int(match[2]))
+                else:
+                    start = size
+                if start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            self.send_response(206 if ranges else 200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Content-Security-Policy", "default-src 'none'")
+            if ctype == "video/mp4":
+                self.send_header("Accept-Ranges", "bytes")
+            if ranges:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            file.seek(start)
+            remaining = end - start + 1
+            try:
+                while remaining and (chunk := file.read(min(remaining, 256 * 1024))):
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass  # Плеер может закрыть диапазон и сразу запросить другой.
 
     def _production_extension(self, action: str, values: dict, *, post: bool = False) -> None:
         from factory.safety import is_safe_name
@@ -468,7 +611,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         """Тише stdlib: одна строка на запрос вместо шапки с датой."""
-        path = self.path.partition("?")[0] if self.path.startswith("/api/references") else self.path
+        path = self.path.partition("?")[0] if self.path.startswith(("/api/references", "/api/timeline")) else self.path
         sys.stderr.write(f"  {self.command} {path}\n")
 
 

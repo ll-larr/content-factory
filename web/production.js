@@ -2,7 +2,7 @@
 "use strict";
 
 const FactoryProduction = (() => {
-  const sections = {plan: "План", scenes: "Раскадровка и звук", cast: "Персонажи и голоса", builds: "Сборки"};
+  const sections = {plan: "Этапы", scenes: "Материалы", cast: "Персонажи и голоса", builds: "История сборок"};
   const titles = {portrait: "Портрет", image: "Кадр", video: "Отрезок", tts: "Реплика",
     music: "Музыка", sfx: "Эффект", foley: "Фоли", lipsync: "Липсинк", voice_sample: "Проба голоса"};
   const stages = {characters: "Референсы", storyboard: "Кадры", segments: "Отрезки",
@@ -10,18 +10,16 @@ const FactoryProduction = (() => {
   const sectionIcons = {plan: "layout-list", scenes: "clapperboard", cast: "users-round", builds: "layers"};
   const stageIcons = {characters: "user-round", storyboard: "image", segments: "film",
     audio: "audio-lines", foley: "volume-2", lipsync: "mic", render: "layers"};
-  const artifactTitles = {"idea.md": "Идея", "season-arc.md": "Арка сезона", "style-guide.md": "Стиль проекта",
+  const artifactTitles = {"research.md": "Источники", "idea.md": "Идея", "season-arc.md": "Арка сезона", "style-guide.md": "Стиль проекта",
     "script.md": "Сценарий", "shots.json": "Раскадровка", "audio.json": "Звуковой план"};
-  const textSteps = {pitch: "Подготовить варианты идеи", research: "Собрать источники", story: "Разработать основу проекта",
-    script: "Написать сценарий", characters: "Описать персонажей", storyboard: "Написать раскадровку",
-    audio_plan: "Подготовить план звука", factcheck: "Проверить факты"};
+  const feedbackLabels = {none: "", pending: "Есть правки автора", recorded: "Правки учтены"};
   const phases = {loading_model: "Загрузка модели", encoding_text: "Подготовка текста", inference: "Генерация",
     decoding: "Декодирование", downloading_output: "Подготовка файла", preflight: "Проверка входов",
     ready: "Файл готов", synthesis: "Синтез речи", copy: "Копирование"};
   const statuses = {current: "Актуален", ready: "Готово к запуску", waiting: "Ждёт входов", blocked: "Заблокировано",
     review: "Ждёт приёмки", running: "Выполняется", unknown: "Результат неизвестен", active: "В работе",
     stopped: "Остановлено", cancelled: "Отменено", cancel_requested: "Запрошена отмена", cancelling: "Отменяется",
-    completed: "Завершено", done: "Принят", generated: "Кандидат", accepted_with_notes: "Принят с замечаниями",
+    completed: "Завершено", finished: "Завершено", done: "Принят", generated: "Кандидат", accepted_with_notes: "Принят с замечаниями",
     failed: "Ошибка", rejected: "Отклонён", queued: "В очереди", copy_failed: "Требуется повторить копирование",
     idle: "Готов к работе", busy: "Выполняет задание", starting: "Запускается", stopping: "Останавливается",
     unavailable: "Недоступен", creating: "В подготовке", paused: "Приостановлен", submitted: "Отправлено",
@@ -56,9 +54,16 @@ const FactoryProduction = (() => {
   ];
   const localProviders = new Set(["wangp", "voicestudio"]);
   const providers = {wangp: "WanGP", voicestudio: "VoiceStudio", wavespeed: "WaveSpeed", runware: "Runware", openrouter: "OpenRouter"};
-  const activeRun = new Set(["active", "cancelling", "cancel_requested"]);
-  const pendingLaunches = new Set();
+  const workerTransitions = new Set(["starting", "stopping"]);
+  const activeRun = FactoryWorkflow.activeRuns;
+  const writeActions = new Set(["next-text", "estimate-episodes", "scene", "sound", "voice-line", "profile",
+    "queue", "character", "audio-preview", "accept-candidate", "clear-profile", "restore", "restore-confirm",
+    "resolve-job", "resolve-not-sent", "resolve-cost", "resolve-retry", "reconcile", "repeat-copy",
+    "cancel-attempt", "worker", "migrate-confirm"]);
+  const immediateWrites = new Set(["audio-preview", "accept-candidate", "clear-profile", "restore-confirm",
+    "reconcile", "repeat-copy", "cancel-attempt"]);
   const pendingButtons = new WeakSet();
+  const cancelledTasks = new Set();
   const stageAliases = {storyboard_generate: "storyboard", characters_generate: "characters"};
   let context = null;
   let section = "plan";
@@ -91,7 +96,7 @@ const FactoryProduction = (() => {
   const check = (name, label, selected, attrs = "") =>
     `<label class="prod-check"><input type="checkbox" name="${esc(name)}" ${selected ? "checked" : ""} ${attrs}><span>${esc(label)}</span></label>`;
   const btn = (action, label, attributes = "", classes = "sm", glyph = "") =>
-    `<button type="button" class="btn ${classes}" data-prod="${action}" ${attributes}>${glyph
+    `<button type="button" class="btn ${classes}" data-prod="${action}" ${attributes}${writeActions.has(action) ? " data-prod-lock" : ""}>${glyph
       ? `${icon(glyph, 16)}<span>${esc(label)}</span>` : esc(label)}</button>`;
   const submit = (label = "Сохранить") => `<button type="submit" class="btn primary">${esc(label)}</button>`;
   const errors = (values, tone = "error") => list(values).length
@@ -104,7 +109,7 @@ const FactoryProduction = (() => {
   const badge = (value) => `<span class="prod-status" data-status="${esc(value)}">${esc(statusText(value))}</span>`;
   const active = (ctx) => context === ctx && state.project === ctx.project && state.episode === ctx.episode;
   const activeDialog = (data) => data && data === dialogData && active(data.ctx) && !veil.hidden;
-  const running = (ctx) => pendingLaunches.has(ctx.project) || activeRun.has(ctx.run?.status);
+  const running = (ctx) => projectBusy(ctx.project) || activeRun.has(ctx.run?.status);
   const route = (action, args) => `/api/production/${action}?${new URLSearchParams(args)}`;
   const get = (ctx, action, args = {}) => api(route(action, {project: ctx.project, episode: ctx.episode, ...args}));
   const send = (ctx, action, args = {}) => post(`/api/production/${action}`, {project: ctx.project, episode: ctx.episode, ...args});
@@ -129,17 +134,31 @@ const FactoryProduction = (() => {
     return `<img${format} loading="lazy" decoding="async" src="${esc(url)}" alt="${esc(label)}">`;
   }
 
-  function navigation() {
-    return `<nav class="prod-nav" aria-label="Разделы производства">${Object.entries(sections).map(([id, title]) =>
-      btn("section", title, `data-section="${id}" aria-pressed="${section === id}"`, "ghost", sectionIcons[id])).join("")}</nav>`;
+  function navigation(ctx = context) {
+    const manual = FactoryWorkflow.mode(ctx?.overview) === "manual";
+    return `<nav class="prod-nav" aria-label="Разделы проекта">${Object.entries(sections)
+      .filter(([id]) => id !== "cast" || !manual)
+      .map(([id, title]) => btn("section", id === "plan" && manual ? "Монтажный стол" : title,
+        `data-section="${id}" aria-pressed="${section === id}"`, "ghost", sectionIcons[id])).join("")}</nav>`;
+  }
+
+  function timeline() {
+    return typeof window === "undefined" ? undefined : window.FactoryTimeline;
   }
 
   function unmount() {
     clearTimeout(poll);
+    clearTimeout(context?.workerPoll);
+    context?.stopWatchingFullscreen?.();
+    if (context?.timelineNode) timeline()?.unmount(context.timelineNode);
     dialogRequest++;
     dialogData = null;
     context = null;
     section = "plan";
+    const mode = $("#project-mode");
+    if (mode) mode.hidden = true;
+    const activity = $("#prod-background-activity");
+    if (activity) activity.hidden = true;
     document.body.classList.remove("production-body");
   }
 
@@ -154,11 +173,19 @@ const FactoryProduction = (() => {
 
   function dialog(ctx, title, lead, messageBody, more = {}, wide = false) {
     dialogRequest++;
-    dialogData = {ctx, ...more};
+    const data = dialogData = {ctx, ...more};
     openDialog(`<div class="prod-dialog">
       <h3>${esc(title)}</h3>${lead ? `<p class="lead">${esc(lead)}</p>` : ""}
+      <p class="prod-message" data-prod-lock-note hidden>Дождитесь окончания текущей работы.</p>
       <div id="prod-dialog-body">${messageBody}</div>
-      <p data-prod-message role="status" class="prod-message" hidden></p></div>`, wide, true);
+      <p data-prod-message role="status" class="prod-message" hidden></p></div>`, wide, true, {
+      onDismiss() {
+        if (dialogData !== data) return;
+        dialogData = null;
+        dialogRequest++;
+      },
+    });
+    if (active(ctx)) syncControls(ctx);
   }
 
   function runStatus(ctx) {
@@ -166,14 +193,10 @@ const FactoryProduction = (() => {
     if (!run) return "";
     const entries = list(run.reservations);
     const scope = list(run.episodes).join(", ");
-    return `<section class="prod-run" aria-label="Текущий прогон">
-      <div class="prod-section-head">
-        <div class="prod-line"><span class="prod-stage-icon">${icon("workflow", 17)}</span>
-          <h3>${run.mode === "full" ? "Полный прогон" : "Производственный шаг"}</h3>
-          ${badge(run.status)}${scope ? `<small>${esc(scope)}</small>` : ""}</div>
-        <div class="prod-actions">${btn("check-run", "Обновить статус", "", "sm", "refresh-cw")}
-          ${activeRun.has(run.status) ? btn("cancel-run", "Остановить прогон", "", "sm danger") : ""}</div>
-      </div>
+    return `<section class="prod-run" aria-label="Сведения о прогоне">
+      <div class="prod-section-head"><div class="prod-line"><span class="prod-stage-icon">${icon("workflow", 17)}</span>
+          <strong>${run.mode === "full" ? "Авто" : "По шагам"}</strong>
+          ${badge(run.status)}${scope ? `<small>${esc(scope)}</small>` : ""}</div></div>
       ${run.reason ? `<p>${esc(run.reason)}</p>` : ""}
       <p class="muted">Учтено ${money(run.budget?.spent || 0)} · Зарезервировано ${money(run.budget?.reserved || 0)}
         · По оценке ${money(run.budget?.estimated || 0)} · Лимит ${money(run.limit_usd || 0)}</p>
@@ -192,112 +215,139 @@ const FactoryProduction = (() => {
       </section>`;
   }
 
-  function displayRun(ctx) {
-    if (!active(ctx)) return;
-    const root = $("#prod-run");
-    if (root) root.innerHTML = runStatus(ctx);
-    $$('button[data-prod="estimate"]:not([data-view-only])').forEach(button => { button.disabled = !!running(ctx); });
+  function setRun(ctx, run) {
+    ctx.run = run;
+    if (active(ctx) && state.data) state.data.production_run = run;
   }
 
-  async function checkRun(ctx, manual = false) {
+  function runState(run) {
+    return JSON.stringify([run?.run_id, run?.status, run?.current_stage, run?.current_episode,
+      list(run?.reservations).map(row => [row.attempt_id, row.status])]);
+  }
+
+  async function checkRun(ctx) {
     clearTimeout(poll);
     if (!active(ctx)) return;
     const request = ctx.runRequest = {};
     try {
       const previous = ctx.run;
-      const {run} = await get(ctx, "run", ctx.run?.run_id ? {run_id: ctx.run.run_id} : {});
+      const {run} = await get(ctx, "run");
       if (!active(ctx) || request !== ctx.runRequest) return;
-      ctx.run = run;
-      displayRun(ctx);
-      if (run && activeRun.has(run.status)) poll = setTimeout(() => checkRun(ctx), 2000);
-      else if (previous && activeRun.has(previous.status)) await loadSection(ctx);
+      const update = runState(previous) !== runState(run);
+      const finished = activeRun.has(previous?.status) && !activeRun.has(run?.status);
+      if (finished) refreshingProjects.add(ctx.project);
+      try {
+        setRun(ctx, run);
+        syncProjectActivity();
+        if (update && (activeRun.has(run?.status) || finished)) await loadProject({refreshText: false});
+      } finally {
+        if (finished) {
+          refreshingProjects.delete(ctx.project);
+          syncProjectActivity();
+        }
+      }
+      if (active(ctx) && request === ctx.runRequest && activeRun.has(ctx.run?.status)) {
+        clearTimeout(poll);
+        poll = setTimeout(() => checkRun(ctx), 1800);
+      }
     } catch (error) {
       if (!active(ctx) || request !== ctx.runRequest) return;
-      if (manual) toast(error.message, true);
-      else poll = setTimeout(() => checkRun(ctx), 4000);
+      if (activeRun.has(ctx.run?.status) || state.task?.kind === "production" && taskIsActive(state.task)) {
+        poll = setTimeout(() => checkRun(ctx), 4000);
+      }
     }
   }
+
+  const artifactTitle = path => artifactTitles[path.split("/").at(-1)] || path.split("/").at(-1).replace(/\.md$/, "");
 
   function artwork(ctx) {
     const rows = list(ctx.overview.artifacts).filter(row => row.written &&
       (!row.path.startsWith("episodes/") || row.path.startsWith(`episodes/${ctx.episode}/`)));
     if (!rows.length) return "";
     return `<details class="prod-case" id="prod-artifacts">${disclosure("Сценарные материалы", "file-text")}
-      <ul class="prod-artifacts">${rows.map(row => {
-        const name = row.path.split("/").at(-1);
-        return `<li>${btn("artifact", artifactTitles[name] || name, `data-file="${esc(row.path)}"`, "sm ghost")}
-        ${badge(row.state)}${["draft", "stale_self", "stale_deps"].includes(row.state)
-          ? `<button type="button" class="btn sm" data-approve="${esc(row.path)}">Утвердить</button>` : ""}</li>`;
-      }).join("")}</ul></details>`;
+      <ul class="prod-artifacts">${rows.map(row => `<li>${btn("artifact", artifactTitle(row.path),
+        `data-file="${esc(row.path)}"`, "sm ghost")}${badge(row.state)}</li>`).join("")}</ul></details>`;
+  }
+
+  function projectHeader(ctx) {
+    const {overview, project, episode} = ctx;
+    const episodeData = byId(episode, overview.episodes);
+    const name = overview.name || overview.theme || project;
+    const theme = overview.theme && overview.theme !== name ? overview.theme : "";
+    const format = [overview.genre?.label, overview.format_label || overview.aspect].filter(Boolean);
+    const duration = episodeData?.duration;
+    const manual = FactoryWorkflow.mode(overview) === "manual";
+    const time = manual ? "" : duration?.planned_sec != null
+      ? `${duration.exact ? "По плану" : "По плану от"} ${seconds(duration.planned_sec)}`
+      : duration?.target_sec ? `Цель ${seconds(duration.target_sec)}` : "";
+    return `<div class="prod-project">
+      <div class="prod-project-facts"><span>${icon("clapperboard", 15)} Серия ${esc(episode)}</span>
+        ${format.map(value => `<span>${esc(value)}</span>`).join("")}
+        ${time ? `<span>${icon("clock-3", 14)}${esc(time)}</span>` : ""}</div>
+      <h1>${esc(name)}</h1>
+      ${theme ? `<p class="prod-project-theme">${esc(theme)}</p>` : ""}
+    </div>
+    <div class="prod-project-actions">
+      ${btn("estimate", "Смета", "data-view-only", "sm ghost", "list-ordered")}
+      <button type="button" class="icon-btn" data-prod="production-settings" title="Настройки производства"
+        aria-label="Настройки производства">${icon("settings-2", 19)}</button>
+      <button type="button" class="icon-btn prod-delete" id="delete-project" title="Удалить проект"
+        aria-label="Удалить проект" data-prod-lock>${icon("trash-2", 19)}</button>
+    </div>`;
+  }
+
+  function updateMarkup(root, html) {
+    if (!root || root.renderedMarkup === html) return;
+    root.renderedMarkup = html;
+    const selected = document.activeElement;
+    const keepFocus = root.contains?.(selected);
+    const keys = ["data-step-id", "data-section", "data-file", "data-approve", "id", "data-prod"];
+    const key = keepFocus && keys.find(name => selected.hasAttribute(name));
+    const value = key ? selected.getAttribute(key) : "";
+    root.innerHTML = html;
+    if (!keepFocus) return;
+    const replacement = key && $$(`[${key}]`, root).find(node => node.getAttribute(key) === value && !node.disabled);
+    (replacement || $("[data-workflow-focus]", root))?.focus?.({preventScroll: true});
   }
 
   function mount(project, episode, overview) {
-    clearTimeout(poll);
-    document.body.classList.add("production-body");
-    if (!episode) { context = null; $("#tab-pipe").innerHTML = empty("Создайте серию, чтобы открыть производство"); return; }
-    const audio = context?.project === project && context.episode === episode ? context.audioPreview : null;
-    const ctx = {project, episode, overview, run: overview.production_run, plan: null, preview: null, edits: null,
-      builds: null, catalog: null, audioPreview: audio, errors: {}};
-    context = ctx;
-    const next = overview.next;
-    const step = next?.run || next?.stage;
-    const text = next?.kind === "text";
-    const full = overview.autonomy === "full";
-    const episodeData = byId(episode, overview.episodes);
-    const nextEpisode = next?.episode || episode;
-    const checkNext = text && step === "factcheck";
-    const checkProblem = checkNext ? factCheckActionProblem(nextEpisode) : "";
-    const nextStatuses = byId(nextEpisode, overview.episodes)?.production?.statuses || {};
-    const reviewItem = next?.stage === "production_review" ?
-      Object.entries(nextStatuses).find(([, status]) => status === "review")?.[0] : "";
-    const pending = list(overview.awaiting_text).some(row => !row.path.startsWith("episodes/") || row.path.startsWith(`episodes/${episode}/`));
-    const nextTextAttrs = checkNext ? `data-fc-episode="${esc(nextEpisode)}" data-fc-status="fc-next-status"
-      aria-describedby="fc-next-detail fc-next-status" ${checkProblem ? "disabled" : ""}` : "";
-    const nextAction = text ? btn("next-text", textSteps[step] || next.label, nextTextAttrs, "primary", "arrow-right")
-      : next?.kind === "paid" ? btn("estimate", `Смета · ${stages[step] || next.label}`,
-        `data-stage-id="${esc(step)}" data-episode-id="${esc(nextEpisode)}"`, full ? "" : "primary", "arrow-right")
-      : reviewItem ? btn("history", "Открыть приёмку", `data-item="${esc(reviewItem)}" data-episode-id="${esc(nextEpisode)}"`,
-        "primary", "circle-check")
-      : pending ? btn("show-artifacts", "К утверждению текстов", "", "primary", "file-text") : "";
-    const format = [overview.genre?.label, overview.format_label || overview.aspect].filter(Boolean).join(" · ");
-    const duration = episodeData?.duration;
-    const time = duration?.planned_sec != null ? `${duration.exact ? "План" : "По плану от"} ${seconds(duration.planned_sec)}`
-      : duration?.target_sec ? `Цель ${seconds(duration.target_sec)}` : "";
-    const visualMode = {stills: "Кадры под озвучку", video: "Видеоотрезки"}[overview.visual_mode];
-    const otherEpisode = next?.episode && next.episode !== episode ? `Следующий шаг · ${next.episode}` : "";
-    const contextLine = otherEpisode || (!reviewItem && (next?.kind === "waiting" || next?.kind === "unknown") ? next.label : "");
-    $("#tab-pipe").innerHTML = `<div class="production">
-      <header class="prod-hero">
-        <div class="prod-project">
-          ${format ? `<p class="prod-project-format">${esc(format)}</p>` : ""}
-          <h1>${esc(overview.theme || project)}</h1>
-          <ul class="prod-project-facts" aria-label="Сведения о серии">
-            <li>${icon("clapperboard", 15)}<span>Серия ${esc(episode)}</span></li>
-            ${time ? `<li>${icon("clock-3", 15)}<span>${esc(time)}</span></li>` : ""}
-            ${visualMode ? `<li><span>${esc(visualMode)}</span></li>` : ""}
-          </ul>
-        </div>
-        <div class="prod-hero-tools">
-          ${contextLine ? `<p class="prod-hero-context">${esc(contextLine)}</p>` : ""}
-          <div class="prod-actions">${nextAction}
-            ${full ? btn("estimate", "Смета полного прогона", 'data-mode-id="full"', nextAction ? "" : "primary", "list-ordered") : ""}
-            <button type="button" class="btn ghost prod-refresh" data-prod="refresh" title="Обновить план" aria-label="Обновить план">
-              ${icon("refresh-cw", 18) || "↻"}</button></div>
-          ${checkNext ? `<p class="prod-hero-context" id="fc-next-detail">${FACT_CHECK_NOTICE}</p>
-            <p class="prod-hero-context err" id="fc-next-status"${checkProblem ? "" : " hidden"}>${esc(checkProblem)}</p>` : ""}
-        </div>
-      </header>
-      <div id="prod-navigation">${navigation()}</div>
-      <div id="task-box"></div><div id="prod-run">${runStatus(ctx)}</div>
-      <div id="prod-content" aria-live="polite">${empty("Загружаем план серии…")}</div>
-      ${factCheckBlock(episodeData)}${artwork(ctx)}</div>`;
-    renderTask();
+    const same = context?.project === project && context.episode === episode;
+    const mode = FactoryWorkflow.mode(overview);
+    if (!same) {
+      unmount();
+      const tab = $("#tab-pipe");
+      if (!episode) { tab.innerHTML = empty("Создайте серию, чтобы открыть производство"); return; }
+      document.body.classList.add("production-body");
+      tab.innerHTML = `<div class="production prod-workspace" data-production-mode="${mode}">
+        <header class="prod-hero" id="prod-project-header"></header>
+        <div id="prod-navigation"></div>
+        <div id="prod-activity" aria-live="polite"></div>
+        <div id="prod-timeline" hidden></div>
+        <div id="prod-content"></div></div>`;
+      context = {project, episode, mode, overview, run: overview.production_run, plan: null, edits: null,
+        builds: null, catalog: null, errors: {}};
+    }
+
+    const ctx = context;
+    if (ctx.mode !== mode) {
+      if (ctx.timelineNode) timeline()?.closeFullscreen?.(ctx.timelineNode);
+      section = "plan";
+      ctx.selectedStep = "";
+      ctx.mode = mode;
+      const body = $(".prod-workspace");
+      if (body?.dataset) body.dataset.productionMode = mode;
+    }
+    ctx.overview = overview;
+    if (overview.production_run || !activeRun.has(ctx.run?.status)) ctx.run = overview.production_run;
+    updateMarkup($("#prod-project-header"), projectHeader(ctx));
+    updateMarkup($("#prod-navigation"), navigation(ctx));
+    renderProjectMode();
     fitComposer();
     const tab = $('.tab[data-tab="pipe"]');
     const tabLabel = tab?.querySelector?.("[data-tab-label]");
     if (tabLabel) tabLabel.textContent = "Конвейер";
-    if (ctx.run && activeRun.has(ctx.run.status)) poll = setTimeout(() => checkRun(ctx), 1000);
-    displayRun(ctx);
+    if (!same && activeRun.has(ctx.run?.status)) poll = setTimeout(() => checkRun(ctx), 500);
+    syncActivity();
     return loadSection(ctx);
   }
 
@@ -316,8 +366,8 @@ const FactoryProduction = (() => {
     }));
     if (ctx.sectionRequest !== request || !active(ctx)) return;
     if (ctx.audioPreview && ctx.audioPreview.assemblySha !== ctx.plan?.assembly?.input_sha) ctx.audioPreview = null;
-    renderSection(ctx);
-    displayRun(ctx);
+    syncActivity();
+    displayVoices(ctx);
   }
 
   function stageFor(unit) {
@@ -375,7 +425,7 @@ const FactoryProduction = (() => {
     const facts = [duration, camera, unit.current && unit.status !== "current" ? "Прежний дубль актуален" : "",
       unit.required === false ? "Вне сборки" : ""].filter(Boolean).join(" · ");
     const review = unit.status === "review";
-    const ready = unit.status === "ready" && unit.required;
+    const ready = unit.status === "ready" && unit.required && ctx.mode === "checkpoints";
     const external = ready && unit.provider && !localProviders.has(unit.provider);
     const blocker = ["blocked", "unknown"].includes(unit.status) ? list(unit.problems)[0] : "";
     return `<article class="prod-unit prod-plan-unit">
@@ -410,98 +460,407 @@ const FactoryProduction = (() => {
         ${btn("history", "Сверить файл", `data-item="${esc(item)}"`)}</div>`).join("")}</section>`;
   }
 
-  function planPage(ctx) {
-    if (!ctx.plan) return `${ctx.errors.plan ? emptyState("circle-alert", "План серии недоступен", ctx.errors.plan)
-      : empty("Загружаем план серии…")}${settingsForm(ctx)}`;
-    const units = list(ctx.plan.units);
-    const unitsById = new Map(units.map(unit => [unit.item_id, unit]));
-    const grouped = new Map();
-    for (const unit of units) {
-      const stage = stageFor(unit);
-      if (!grouped.has(stage)) grouped.set(stage, []);
-      grouped.get(stage).push(unit);
+  const stepLabels = {running: "В работе", ready: "К запуску", done: "Готово", review: "На согласовании",
+    blocked: "Заблокировано", waiting: "Ожидает", setup: "Нужен движок"};
+
+  function stepState(ctx, row) {
+    if (row.id === ctx.workflow.current) return "running";
+    if (row.status === "ready" && row.engineProblem) return state.text ? "setup" : "waiting";
+    return row.status;
+  }
+
+  function stepLabel(row, status) {
+    if (status === "review" && row.group === "media") return "К приёмке";
+    if (status === "review" && row.stale) return "Требует пересмотра";
+    return stepLabels[status];
+  }
+
+  function stepList(ctx, selected) {
+    return `<nav class="workflow-steps" aria-label="Этапы серии">${["text", "media"].map(group => {
+      const rows = ctx.workflow.rows.filter(row => row.group === group);
+      if (!rows.length) return "";
+      return `<div class="workflow-phase"><h3>${group === "text" ? "Подготовка" : "Производство"}</h3>
+        <ol>${rows.map(row => {
+          const status = stepState(ctx, row);
+          const glyph = status === "done" ? "check" : status === "running" ? "loader-circle" : row.glyph;
+          return `<li><button type="button" class="workflow-step" data-prod="step" data-step-id="${row.id}"
+            data-step-state="${status}" aria-pressed="${selected === row.id}" aria-controls="workflow-detail"
+            ${ctx.workflow.focus?.id === row.id && status !== "done" ? 'aria-current="step"' : ""}>
+            <span class="workflow-step-icon">${icon(glyph, 16)}</span>
+            <span class="workflow-step-title">${row.title}</span><small>${stepLabel(row, status)}</small>
+          </button></li>`;
+        }).join("")}</ol></div>`;
+    }).join("")}</nav>`;
+  }
+
+  function workflowArtifacts(ctx, row) {
+    return row.artifacts.length ? `<ul class="workflow-artifacts">${row.artifacts.map(artifact => {
+      const approve = ctx.mode === "checkpoints" && row.canApprove && row.pending.includes(artifact);
+      const feedback = Object.hasOwn(feedbackLabels, artifact.feedback) ? feedbackLabels[artifact.feedback] : artifact.feedback;
+      return `<li><div><strong>${esc(artifactTitle(artifact.path))}</strong>${badge(artifact.state)}
+          ${feedback ? `<p>${esc(feedback)}</p>` : ""}</div>
+        <div class="prod-actions">${btn("artifact", "Просмотреть", `data-file="${esc(artifact.path)}"`, "sm ghost", "file-text")}
+          ${approve ? `<button type="button" class="btn sm primary" data-approve="${esc(artifact.path)}" data-prod-lock>Утвердить</button>` : ""}
+        </div></li>`;
+    }).join("")}</ul>` : "";
+  }
+
+  function reviewKey(ctx, unit) {
+    return JSON.stringify([ctx.plan?.plan_sha, unit?.item_id, unit?.input_sha, unit?.candidate_ids]);
+  }
+
+  function reviewStage(ctx, row) {
+    const unit = list(row.reviewed)[0];
+    if (!unit) return "";
+    const cached = ctx.inlineReview?.key === reviewKey(ctx, unit) ? ctx.inlineReview : null;
+    const take = cached?.take;
+    const name = materialInfo(ctx, unit).title;
+    const canAccept = !running(ctx);
+    if (!canAccept && ctx.run?.bypass_permission && ctx.run.status === "active") return "";
+    const comparison = btn("history", take || !canAccept ? "Сравнить дубли" : "Сравнить и принять",
+      `data-item="${esc(unit.item_id)}"`, take || !canAccept ? "sm ghost" : "sm primary", "history");
+    const accept = take ? btn("accept-candidate", "Принять дубль",
+      `data-item="${esc(unit.item_id)}" data-take="${esc(take.take_id)}"`, "sm primary", "check") : "";
+    return `<div class="workflow-review">
+      <div class="workflow-review-head"><strong>${esc(name)}</strong>
+        <small>${row.reviewed.length === 1 ? "Дубль к приёмке" : `К приёмке · ${row.reviewed.length}`}</small></div>
+      ${take ? player(ctx.project, take.file, `Кандидат · ${name}`, {
+        portrait: ctx.overview.aspect === "9:16",
+      }) : ""}
+      <div class="prod-actions">${accept}${comparison}</div>
+      ${row.reviewed.length > 1 ? `<ul class="workflow-review-list">${row.reviewed.slice(1).map(other =>
+        `<li>${btn("history", `Сравнить · ${materialInfo(ctx, other).title}`, `data-item="${esc(other.item_id)}"`, "sm ghost", "history")}</li>`
+      ).join("")}</ul>` : ""}
+    </div>`;
+  }
+
+  async function loadInlineReview(ctx, row) {
+    const unit = list(row.reviewed)[0];
+    if (!unit?.candidate_ids?.length || running(ctx)) return;
+    const key = reviewKey(ctx, unit);
+    if (key === ctx.inlineReview?.key || key === ctx.inlineReviewRequest) return;
+    ctx.inlineReviewRequest = key;
+    try {
+      const history = await get(ctx, "history", {item_id: unit.item_id});
+      if (!active(ctx) || ctx.inlineReviewRequest !== key) return;
+      const valid = history.plan_sha === ctx.plan?.plan_sha ? list(history.candidates).filter(take =>
+        take.file && take.input_sha === unit.input_sha && unit.candidate_ids.includes(take.take_id) &&
+        Number.isInteger(take.selection_revision)) : [];
+      ctx.inlineReview = {key, take: valid.length === 1 ? valid[0] : null, unit};
+      renderSection(ctx);
+    } catch {
+      if (active(ctx) && ctx.inlineReviewRequest === key) ctx.inlineReview = {key, take: null, unit};
+    } finally { if (ctx.inlineReviewRequest === key) ctx.inlineReviewRequest = null; }
+  }
+
+  function workflowAction(ctx, row) {
+    if (ctx.workflow.current === row.id || row.status === "done") return "";
+    const accepts = row.status === "review" && (row.group === "media" || ctx.mode === "checkpoints");
+    if (accepts && !row.canGenerate) return "";
+    if (row.engineProblem) {
+      if (!state.text) return `<p class="muted">${esc(row.engineProblem)}</p>`;
+      const factcheck = row.id === "factcheck";
+      const missingJev = factcheck && state.text.fact_check?.available === false &&
+        list(state.text.engines).some(option => option.name === "codex" && option.available);
+      const hint = missingJev ? "Для проверки фактов нужен ключ Jev."
+        : factcheck ? "Проверьте подключение Codex и Jev." : "Выберите доступный текстовый движок для этого этапа.";
+      return `<div class="workflow-engine">
+        <p>${hint}</p><button type="button" class="btn sm" data-go-tab="${missingJev ? "keys" : "models"}">
+          ${icon(missingJev ? "key-round" : "boxes", 16)} ${missingJev ? "Открыть ключи" : "Открыть модели"}</button>
+        <details class="engine-issues"><summary>Подробности</summary><p>${esc(row.engineProblem)}</p></details>
+      </div>`;
     }
-    const required = units.filter(unit => unit.required);
-    const available = required.filter(unit => unit.current).length;
-    const ready = required.filter(unit => unit.status === "ready").length;
-    const review = required.filter(unit => unit.status === "review").length;
-    const assembly = ctx.plan.assembly;
-    const byStage = Object.entries(stages).map(([id, title]) => {
-      const group = grouped.get(id) || [];
-      const render = id === "render";
-      const allowed = render ? assembly?.status === "ready"
-        : group.some(unit => unit.status === "ready" && unit.required);
-      if (!group.length && !render) return "";
-      const found = group.filter(unit => unit.current).length;
-      return `<section class="prod-stage prod-plan-stage" aria-label="${title}">
-        <div class="prod-section-head"><div class="prod-line"><span class="prod-stage-icon">${icon(stageIcons[id], 17)}</span>
-          <h3>${title}</h3>${render ? badge(assembly?.status) : ""}</div>
-          ${group.length ? `<small>${found} из ${group.length} актуальны</small>` : ""}
-          ${allowed ? btn("estimate", render ? "Проверить и собрать" : "Смета стадии", `data-stage-id="${id}"`) : ""}
-        </div>
-        ${group.map(unit => unitCard(ctx, unit, unitsById)).join("")}
-        ${render ? errors(assembly?.problems) : ""}</section>`;
-    }).join("");
-    const stats = required.length ? `<div class="prod-overview">
-      <div class="prod-overview-main"><div class="prod-line"><h3>Готовность серии</h3>
-        <span><b>${available}</b> из ${required.length} актуальны</span></div>
-        <progress value="${available}" max="${required.length}" aria-label="Готовность серии">${available} из ${required.length}</progress></div>
-      <div class="prod-metric"><span class="prod-stage-icon">${icon("play", 18)}</span><div><b>${ready}</b><span>К запуску</span></div></div>
-      <div class="prod-metric"><span class="prod-stage-icon prod-stage-icon-wait">${icon("circle-check", 18)}</span><div><b>${review}</b><span>К приёмке</span></div></div>
-      </div>` : "";
-    const missingShots = ctx.plan.shots_plan_exists === false;
-    const missingAudio = ctx.plan.audio_plan_exists === false;
-    const guidance = missingShots || missingAudio ? emptyState("clapperboard",
-      missingShots ? "Подготовьте раскадровку" : "Подготовьте звуковой план",
-      missingShots && missingAudio ? "После утверждения раскадровки и звукового плана здесь появятся задания на кадры, отрезки и звук."
-        : missingShots ? "После утверждения раскадровки здесь появятся задания на кадры и отрезки."
-          : "После утверждения звукового плана здесь появятся реплики и другие звуковые дорожки.") : "";
-    const gaps = list(ctx.plan.problems);
-    const problems = guidance && !units.length && (gaps.length || list(assembly?.problems).length)
-      ? `<details class="prod-case prod-plan-problems">${disclosure("Что нужно для сборки")}${errors(gaps)}${errors(assembly?.problems)}</details>`
-      : errors(gaps);
-    return `<section class="prod-section prod-plan">
-      <div class="prod-section-head prod-page-head"><h2>План серии</h2></div>
-      ${stats}${guidance}${problems}${migrationConflicts(ctx)}
-      ${units.length || !guidance ? `<div class="prod-plan-stages">${byStage}</div>` : ""}
-      ${settingsForm(ctx)}</section>`;
+    if (ctx.mode === "full") {
+      if (row.id !== ctx.workflow.focus?.id || accepts || (!row.canGenerate && !row.canApprove)) return "";
+      const label = ctx.run?.status === "stopped" ? "Смета и продолжение" : "Смета и запуск";
+      return btn("estimate", label, "", "primary", "arrow-right");
+    }
+    if (!row.canGenerate) return "";
+    if (row.group === "media") {
+      if (!ctx.plan) return "";
+      const count = accepts ? row.units.filter(unit => unit.status === "ready").length : 0;
+      return btn("estimate", row.id === "render" ? "Проверить и собрать" : "Смета этапа",
+        `data-stage-id="${row.id}"`, accepts ? "sm" : "primary", "arrow-right")
+        + (count ? `<small>К запуску · ${count}</small>` : "");
+    }
+    return `<div class="workflow-text-action">
+      ${btn("next-text", row.action, `data-step-id="${row.id}"`, "primary", "arrow-right")}
+      ${row.id !== "factcheck" ? btn("custom-request", "Добавить уточнение", "", "sm ghost") : ""}</div>`;
+  }
+
+  function workflowDetail(ctx, row) {
+    const status = stepState(ctx, row);
+    const next = ctx.workflow.focus;
+    const facts = ctx.workflow.data.fact_check;
+    const units = list(row.units);
+    const done = status === "done";
+    const report = row.id === "factcheck" && facts?.exists ? btn("report", "Открыть отчёт", "", "sm ghost", "file-text") : "";
+    const blockingFact = row.id === "script" && facts && !facts.passed && row.artifacts.length;
+    const reason = !done && row.problem && (!row.canGenerate || status === "blocked" || row.id === "factcheck") ? row.problem : "";
+    const allUnits = units.filter(unit => unit.status !== "review");
+    const unitsById = new Map(list(ctx.plan?.units).map(unit => [unit.item_id, unit]));
+    const unresolved = units.find(unit => unit.status === "unknown");
+    const progress = row.group === "media" && units.length ? `${row.current} из ${units.length} готовы` : "";
+    const bypass = ctx.mode === "full" && ctx.overview.bypass_permission === true;
+    const intro = ["ready", "waiting", "setup"].includes(status) && !list(row.artifacts).length
+      && !list(row.reviewed).length ? row.description : "";
+    return `<section class="workflow-detail" id="workflow-detail" aria-labelledby="workflow-step-title">
+      <header class="workflow-detail-head">
+        <span class="workflow-detail-icon" data-step-state="${status}">${icon(status === "done" ? "check" : row.glyph, 24)}</span>
+        <div><h3 id="workflow-step-title" tabindex="-1" data-workflow-focus>${row.title}</h3>
+          <div class="workflow-detail-meta"><span class="workflow-state" data-step-state="${status}">${stepLabel(row, status)}</span>
+            ${progress ? `<span>${progress}</span>` : ""}</div></div>
+      </header>
+      ${intro ? `<p class="workflow-description">${row.description}</p>` : ""}
+      ${reason ? `<p class="workflow-reason">${esc(reason)}</p>` : ""}
+      ${!reason && status === "waiting" && next?.id !== row.id ? `<p class="workflow-reason">Следующий этап · ${esc(next?.title || "")}</p>` : ""}
+      ${row.id === "factcheck" && !done && row.canGenerate ? `<p class="workflow-reason">${FACT_CHECK_NOTICE}</p>` : ""}
+      ${blockingFact ? btn("step", "К проверке фактов", 'data-step-id="factcheck"', "sm", "arrow-right") : ""}
+      ${row.group === "text" ? workflowArtifacts(ctx, row) : reviewStage(ctx, row)}
+      ${ctx.mode === "full" && !running(ctx) && !row.engineProblem && (row.canApprove || row.canGenerate) && row.id === next?.id && row.group === "text"
+        ? `<p class="workflow-reason">${bypass ? "Автоприёмка новых дублей действует в пределах согласованных разрешений и лимита."
+          : "Прогон согласует тексты и остановится, если материал требует ручной приёмки."}</p>` : ""}
+      <div class="workflow-action prod-actions">${workflowAction(ctx, row)}${report}
+        ${unresolved ? btn("attempt", "Сверить попытку", `data-item="${esc(unresolved.item_id)}"`, "sm", "history") : ""}
+        ${done && row.id === "storyboard" ? btn("section", "Открыть материалы", 'data-section="scenes"', "sm ghost", "folder") : ""}
+        ${done && row.id === "render" ? btn("section", "История сборок", 'data-section="builds"', "sm ghost", "history") : ""}
+      </div>
+      ${allUnits.length ? `<details class="workflow-materials">${disclosure("Материалы этапа", "folder")}
+        ${allUnits.map(unit => unitCard(ctx, unit, unitsById)).join("")}</details>` : ""}
+    </section>`;
+  }
+
+  function selectedWorkflowStep(ctx) {
+    return ctx.workflow.rows.find(row => row.id === ctx.selectedStep) || ctx.workflow.focus;
+  }
+
+  function planPage(ctx) {
+    if (ctx.mode === "manual") return "";
+    const {rows, done} = ctx.workflow;
+    const row = selectedWorkflowStep(ctx);
+    if (!row) return "";
+    const count = `${done} из ${rows.length}`;
+    return `<section class="workflow" aria-labelledby="workflow-title">
+      <header class="workflow-head">
+        <div class="workflow-head-line"><h2 id="workflow-title">Этапы серии</h2>
+          <p class="workflow-count"><b>${count}</b> готово</p></div>
+        <progress class="workflow-progress" value="${done}" max="${rows.length}" aria-label="Готовность серии">${count}</progress>
+      </header>
+      <div class="workflow-layout">${stepList(ctx, row.id)}${workflowDetail(ctx, row)}</div>
+    </section>${ctx.errors.plan ? emptyState("circle-alert", "План серии недоступен", ctx.errors.plan) : ""}`;
+  }
+
+  function keepFullscreen(ctx, root) {
+    const monitor = root.querySelector?.(".tl-monitor");
+    if (!monitor || !monitor.dataset.fullscreen && !root.contains(document.fullscreenElement)) return false;
+    if (!ctx.stopWatchingFullscreen) {
+      const update = () => {
+        if (!active(ctx)) return;
+        displayTimeline(ctx);
+        if (root.hidden && section === "plan" && state.tab === "pipe") $("#workflow-step-title")?.focus?.();
+      };
+      const observer = new MutationObserver(update);
+      observer.observe(monitor, {attributes: true, attributeFilter: ["data-fullscreen"]});
+      document.addEventListener("fullscreenchange", update);
+      ctx.stopWatchingFullscreen = () => {
+        observer.disconnect();
+        document.removeEventListener("fullscreenchange", update);
+        ctx.stopWatchingFullscreen = null;
+      };
+    }
+    return true;
+  }
+
+  function displayTimeline(ctx) {
+    const panel = timeline();
+    if (!panel) return;
+    const root = ctx.timelineNode ||= $("#prod-timeline");
+    if (!root) return;
+    const planOpen = section === "plan";
+    const manual = planOpen && ctx.mode === "manual";
+    const {production, final} = ctx.workflow.data;
+    const builds = list(ctx.builds);
+    const materialsOpen = section === "scenes";
+    const hasFinal = list(final).length > 0;
+    const hasVideo = hasFinal || builds.some(build => build.file);
+    const ready = production?.render_current === true && (hasFinal || builds.some(build => build.active && build.file));
+    const step = planOpen ? selectedWorkflowStep(ctx) : null;
+    const workInFocus = [step, ctx.workflow.focus].some(row =>
+      row && row.id !== "render" && ["review", "running"].includes(stepState(ctx, row)));
+    const visible = manual || materialsOpen && hasVideo || planOpen && (step?.id === "render" || ready && !workInFocus);
+    if (!visible && state.tab === "pipe" && (planOpen || materialsOpen) && keepFullscreen(ctx, root)) return;
+    ctx.stopWatchingFullscreen?.();
+    root.hidden = !visible;
+    if (root.hidden) {
+      if (ctx.timelineKey) panel.unmount(root);
+      ctx.timelineKey = null;
+      return;
+    }
+    if (state.tab !== "pipe") panel.closeFullscreen?.(root);
+    const key = JSON.stringify([manual, ctx.overview.aspect, production?.render_current,
+      builds.map(build => [build.build_id, build.active, build.format, build.file]), final]);
+    if (ctx.timelineKey !== key) {
+      ctx.timelineKey = key;
+      panel.mount({root, project: ctx.project, episode: ctx.episode, overview: ctx.overview,
+        builds, manual, busy: running(ctx)});
+    }
+    panel.setBusy(root, running(ctx));
   }
 
   function renderSection(ctx) {
     const root = $("#prod-content");
     if (!root || !active(ctx)) return;
-    root.innerHTML = ({plan: planPage, scenes: scenesPage, cast: castPage, builds: buildsPage}[section])(ctx);
-    displayVoices(ctx);
+    updateMarkup(root, ({plan: planPage, scenes: scenesPage, cast: castPage, builds: buildsPage}[section])(ctx));
+    if (section === "plan" && ctx.mode !== "manual") {
+      const row = selectedWorkflowStep(ctx);
+      if (row?.status === "review" && row.group === "media") void loadInlineReview(ctx, row);
+    }
     if (section === "scenes") previewStatus(ctx);
+    displayTimeline(ctx);
+  }
+
+  function taskLabel(task) {
+    if (!task) return "";
+    const kinds = {references: "Разбор референсов", audio_preview: "Сведение звука",
+      timeline: task.timeline_action === "build" ? "Сборка видео" : "Генерация кадра", voices: "Голоса"};
+    return kinds[task.kind] || FactoryWorkflow.forStep(task.stage)?.title || "Производственная задача";
+  }
+
+  function canFinishStop(ctx) {
+    const run = ctx.run;
+    const task = state.task;
+    return activeRun.has(run?.status) && run.status !== "active" && !ctx.stopRequest && taskStatusKnown &&
+      !(taskIsActive(task) && task.project === ctx.project && task.kind === "production" && (!task.run_id || task.run_id === run.run_id));
+  }
+
+  function runLog(ctx) {
+    const task = state.task?.project === ctx.project ? state.task : null;
+    return `${runStatus(ctx)}
+      ${task?.lines?.length ? `<pre class="workflow-log" aria-label="Последние события">${esc(task.lines.slice(-80).join("\n"))}</pre>`
+        : !ctx.run ? empty("Записей пока нет.") : ""}`;
+  }
+
+  function activityStatus(ctx) {
+    const run = ctx.run;
+    const task = state.task;
+    const ownTask = task?.project === ctx.project;
+    const runActive = activeRun.has(run?.status);
+    const taskActive = taskIsActive(task);
+    const pending = pendingProjectActions.get(ctx.project);
+    const stop = ctx.stopRequest;
+    const current = ctx.workflow.running;
+    if (runActive || taskActive || pending?.kind) {
+      const currentName = FactoryWorkflow.forStep(current?.id)?.title;
+      const preparing = !runActive && !taskActive;
+      const target = current?.episode || (ownTask ? task?.episode : null);
+      const stopping = Boolean(stop || runActive && run.status !== "active"
+        || taskActive && (task.status === "cancelling" || cancelledTasks.has(task.id)));
+      const reservations = list(runActive ? run.reservations : null).filter(row => !target || row.episode === target);
+      const working = reservations.find(row => ["running", "queued", "submitted"].includes(row.status) &&
+        (!current?.id || current.id === FactoryWorkflow.unitStage(row)));
+      const phase = working ? phases[working.phase] || statusText(working.provider_status || working.status) : "";
+      const message = preparing ? "Запускаем" : stopping ? "Останавливаем" : "В работе";
+      const title = currentName || (runActive ? "Производственный прогон" : ownTask ? taskLabel(task)
+        : taskActive ? "Другая задача" : taskLabel(pending));
+      const progress = Number.isFinite(working?.progress) ? Math.min(100, Math.max(0, working.progress)) : null;
+      const location = !ownTask && taskActive && !runActive ? task.project : target && target !== ctx.episode ? `Серия ${target}` : "";
+      return `<div class="workflow-activity" data-tone="running">
+        <div class="workflow-activity-copy">
+          <span class="workflow-spinner">${icon("loader-circle", 18)}</span>
+          <div><p><strong>${message} · ${esc(title)}</strong>${location ? `<span> · ${esc(location)}</span>` : ""}</p>
+            <p class="workflow-activity-phase">${esc([phase, progress != null ? `${Math.round(progress)}%` : ""].filter(Boolean).join(" · "))}</p></div>
+        </div>
+        <div class="prod-actions">
+          ${target && target !== ctx.episode ? btn("running-episode", `Серия ${target}`, `data-episode-id="${esc(target)}"`, "sm ghost", "arrow-right") : ""}
+          ${runActive || ownTask ? btn("show-run", "Журнал", "", "sm ghost", "list-ordered") : ""}
+          ${runActive ? canFinishStop(ctx) ? btn("cancel-run", "Завершить остановку", "", "sm danger")
+            : btn("cancel-run", "Остановить", stopping ? "disabled" : "", "sm danger")
+            : ownTask && taskActive && task.kind !== "production"
+              ? btn("cancel-task", "Остановить", stopping ? "disabled" : "", "sm danger") : ""}
+        </div>
+        <progress class="workflow-job-progress" aria-label="Ход текущей работы" max="100"${progress == null ? "" : ` value="${progress}"`}></progress>
+      </div>`;
+    }
+
+    if (!taskStatusKnown) return `<div class="workflow-activity" role="status">${icon("clock-3", 17)}
+      <strong>Проверяем состояние задач</strong>${btn("refresh-activity", "Проверить ещё раз", "", "sm ghost")}</div>`;
+    const failed = ownTask && ["failed", "cancelled"].includes(task.status) && task.kind !== "production";
+    const stopped = ["stopped", "cancelled"].includes(run?.status);
+    const newerTask = failed && (!run || Number(task.finished_at) * 1000 > Date.parse(run.finished_at || run.started_at));
+    if (failed || stopped) {
+      const review = !newerTask && stopped && ctx.workflow.rows.some(row => row.status === "review");
+      const text = newerTask ? `${taskLabel(task)} · ${task.status === "cancelled" ? "остановлено" : "ошибка"}`
+        : review ? "Прогон ждёт приёмки" : stopped ? "Прогон остановлен" : `${taskLabel(task)} · ошибка`;
+      return `<div class="workflow-activity" data-tone="${review || run?.status === "cancelled" ? "waiting" : "issue"}">
+        <div class="workflow-activity-copy">${icon(review ? "clock-3" : "circle-alert", 17)}<div>
+          <strong>${esc(text)}</strong>
+          ${stopped && !newerTask && !review && run.reason ? `<p class="workflow-activity-phase">${esc(run.reason)}</p>` : ""}</div></div>
+        ${btn("show-run", "Журнал", "", "sm ghost", "list-ordered")}</div>`;
+    }
+    return "";
+  }
+
+  function syncControls(ctx) {
+    const locked = running(ctx);
+    const selector = '[data-prod-lock], button[data-prod="estimate"]:not([data-view-only]), ' +
+      'form[data-prod-form] :is(button, input, select, textarea):not([data-close])';
+    setBusyControls(document, selector, locked);
+    if (activeDialog(dialogData)) {
+      const note = $("[data-prod-lock-note]", veilBody);
+      if (note) note.hidden = !locked || !$(selector, veilBody);
+    }
+    renderProjectMode();
+  }
+
+  function syncActivity() {
+    const ctx = context;
+    if (!ctx || !active(ctx)) return;
+    const task = state.task?.project === ctx.project && taskIsActive(state.task) ? state.task : null;
+    ctx.workflow = FactoryWorkflow.describe({...ctx, task, pending: pendingProjectActions.get(ctx.project)});
+    if (ctx.mode !== "manual") {
+      for (const row of ctx.workflow.rows.filter(row => row.group === "text" && row.canGenerate)) {
+        const choice = textSelection({projectOnly: ctx.mode === "full"});
+        row.engineProblem = state.text ? textActionProblem(row.id, choice, ctx.episode) : "Проверяем доступность движка…";
+      }
+    }
+    const activity = activityStatus(ctx);
+    updateMarkup($("#prod-activity"), activity);
+    const background = $("#prod-background-activity");
+    if (background) {
+      background.hidden = state.tab === "pipe" || !activity;
+      if (!background.hidden) updateMarkup(background, activity);
+    }
+    renderSection(ctx);
+    if (activeDialog(dialogData) && dialogData.log) updateMarkup($("#prod-dialog-body", veilBody), runLog(ctx));
+    syncControls(ctx);
+  }
+
+  function taskChanged(previous, task) {
+    if (previous?.id && (previous.id !== task?.id || !taskIsActive(task))) cancelledTasks.delete(previous.id);
+    const ctx = context;
+    if (!ctx || !active(ctx)) return;
+    if (task?.id && ctx.audioPreview?.task?.id === task.id) ctx.audioPreview.task = task;
+    if (task?.project === ctx.project && task.kind === "production" && task.id !== previous?.id &&
+        taskIsActive(task) && ctx.run?.run_id !== task.run_id) void checkRun(ctx);
   }
 
   function settingsForm(ctx) {
     const overview = ctx.overview;
-    const episode = byId(ctx.episode, overview.episodes);
     const seconds = list(overview.segment_options);
-    return `<details class="prod-case prod-settings-panel">${disclosure("Настройки производства", "settings-2")}
-      <form data-prod-form="settings" class="prod-settings">
+    return `<form data-prod-form="settings" class="prod-settings">
         <div class="prod-grid">
-        ${select("language", "Язык контента", list(overview.languages).map(language => ({id: language.code, label: language.label})), overview.language)}
-        ${select("autonomy", "Режим работы", labels({checkpoints: "По шагам", full: "Полный прогон"}), overview.autonomy)}
-        ${select("visual_mode", "Видеоряд", list(overview.visual_modes).map(mode =>
-          ({id: mode, label: mode === "stills" ? "Кадры под озвучку" : "Видеоотрезки"})), overview.visual_mode)}
         ${field("resolution", "Размер", overview.resolution, 'placeholder="1280x720" required')}
         ${field("fps", "Кадров в секунду", overview.fps, 'type="number" min="0.01" step="any"')}
         ${field("num_frames", "Число кадров", overview.num_frames, 'type="number" min="1" step="1"')}
-        ${field("episode_duration_sec", "Целевая длительность серии, с", episode?.duration?.target_sec, 'type="number" min="1" step="1"')}
         ${seconds.length ? select("segment_seconds", "Длительность отрезка, с", seconds.map(n => ({id: n, label: n})), overview.segment_seconds)
           : field("segment_seconds", "Длительность отрезка, с", overview.segment_seconds, 'type="number" min="1" step="1" required')}
         ${field("budget_usd", "Бюджет проекта, USD", overview.budget?.limit, 'type="number" min="0" step="0.0001"')}
         </div>
-        <div class="prod-bypass" data-bypass${overview.autonomy === "full" ? "" : " hidden"}>
-          <label class="prod-check prod-switch"><input type="checkbox" name="bypass_permission" ${overview.bypass_permission ? "checked" : ""}>
-            <span>Автоматическая приёмка</span></label>
-          <p>Действует в полном прогоне в пределах согласованных разрешений и лимита.</p>
-        </div>
-        <div class="prod-actions">${submit("Сохранить настройки")}
-          <button type="button" class="btn sm danger ghost" id="delete-project">Удалить проект</button></div>
-      </form></details>`;
+        <p class="muted">Язык контента, видеоряд и длительность выпуска задаются в брифе проекта.
+          <button type="button" class="linkish" data-edit-project>Редактировать бриф</button></p>
+        <div class="prod-actions"><button type="button" class="btn ghost" data-close>Отмена</button>
+          ${submit("Сохранить настройки")}</div>
+      </form>`;
   }
 
   function estimateItems(plan, scope) {
@@ -590,9 +949,9 @@ const FactoryProduction = (() => {
       </fieldset>`;
   }
 
-  function quoteItem(row, approvals, scope) {
+  function quoteItem(row, approvals, scope, viewOnly) {
     const {episode, item, unit, reuse, sharedWith} = row;
-    const grant = !reuse && item.execution === "external" && item.model && item.provider &&
+    const grant = !viewOnly && !reuse && item.execution === "external" && item.model && item.provider &&
       (item.status === "ready" && Number.isFinite(item.estimate_usd) && !list(item.problems).length ||
        item.status === "waiting" && scope.mode === "full" && !list(unit?.generation_problems).length);
     const cost = reuse ? "Используется принятый дубль" : item.execution === "local" ? "Локально"
@@ -616,8 +975,9 @@ const FactoryProduction = (() => {
 
   async function loadEstimate(ctx, scope, episodes) {
     const owner = dialogData;
+    const viewOnly = owner.viewOnly;
     const request = invalidateEstimate(owner, "Проверяем план и выбранные дубли…");
-    const needsCheck = scope.mode === "full" && list(ctx.overview.episodes).some(ep =>
+    const needsCheck = !viewOnly && scope.mode === "full" && list(ctx.overview.episodes).some(ep =>
       episodes.includes(ep.id) && ep.fact_check && !ep.fact_check.passed);
     let rows;
     try {
@@ -630,8 +990,8 @@ const FactoryProduction = (() => {
     }
     if (!activeDialog(owner) || owner.quoteRequest !== request) return;
     const mismatch = rows.some(([, {plan, preview, launch}]) =>
-      !plan || !preview || plan.plan_sha !== preview.plan_sha || !!launch?.active_run ||
-      scope.mode === "full" && launch && (launch.autonomy !== "full" || launch.bypass_permission !== scope.bypass_permission));
+      !plan || !preview || plan.plan_sha !== preview.plan_sha || !viewOnly && !!launch?.active_run ||
+      launch && (launch.autonomy !== scope.mode || Boolean(launch.bypass_permission) !== scope.bypass_permission));
     if (mismatch) {
       $("#prod-quote").innerHTML = empty("Откройте смету заново после обновления проекта");
       throw new Error("План или настройки запуска изменились. Обновите проект");
@@ -646,13 +1006,13 @@ const FactoryProduction = (() => {
     const summary = quoteSummary(work.flatMap(row => row.items));
     const body = work.map(({episode, data, items}) => {
       const changed = items.filter(row => !row.reuse), reused = items.filter(row => row.reuse);
-      const future = scope.mode === "full" ? futureOptions(data.launch || ctx.overview, episode, data.plan) : [];
+      const future = !viewOnly && scope.mode === "full" ? futureOptions(data.launch || ctx.overview, episode, data.plan) : [];
       return `<section class="prod-stage prod-quote-stage"><div class="prod-subheading">${icon("clapperboard", 18)}<h4>Серия ${esc(episode)}</h4></div>
         <p>${scope.stage === "render" ? "Локальная сборка из принятых дублей" : `Операции по смете · ${changed.length}`}</p>
         ${errors(data.preview.problems)}${scope.stage === "render" ? errors(data.plan.assembly?.problems) : ""}
-        ${changed.map(row => quoteItem(row, approvals, scope)).join("")}
+        ${changed.map(row => quoteItem(row, approvals, scope, viewOnly)).join("")}
         ${reused.length ? `<details class="prod-case">${disclosure(`Используются принятые дубли · ${reused.length}`, "history")}
-          ${reused.map(row => quoteItem(row, approvals, scope)).join("")}</details>` : ""}
+          ${reused.map(row => quoteItem(row, approvals, scope, viewOnly)).join("")}</details>` : ""}
         ${future.length ? `<details class="prod-case">${disclosure("Внешние работы после подготовки плана", "list-ordered")}
           <p>Операции ещё формируются. Разрешение действует для выбранной пары, роли, серии и отмеченных входов.
           Перед отправкой фабрика заново проверит состав входов и цену в пределах лимита.</p>
@@ -665,7 +1025,7 @@ const FactoryProduction = (() => {
     owner.estimates = estimates;
     owner.options = approvals;
     owner.episodes = [...episodes];
-    owner.canLaunch = ready && selected && !checkProblem;
+    owner.canLaunch = !viewOnly && ready && selected && !checkProblem;
     const budget = rows[0][1].preview.budget || {};
     const knownLocal = `Операций · ${summary.local}${summary.frames ? ` · Кадров и референсов · ${summary.frames}` : ""}
       ${summary.seconds ? ` · ${Math.round(summary.seconds * 100) / 100} с` : ""}${summary.lines ? ` · Реплик · ${summary.lines}` : ""}`;
@@ -681,11 +1041,12 @@ const FactoryProduction = (() => {
         · остаток ${budget.left == null ? "без общего лимита" : money(budget.left)}</p>
       </div>${body}
       <div class="prod-quote-footer">
-      <p>По умолчанию производство медиа остаётся локальным. Разрешения на передачу выдаются отдельно для каждой операции или явно выбранной будущей роли.</p>
+      ${viewOnly ? "" : "<p>По умолчанию производство медиа остаётся локальным. Разрешения на передачу выдаются для выбранных операций или ролей.</p>"}
       ${approvals.length ? field("limit_usd", "Лимит разрешённых внешних работ, USD", "", 'type="number" min="0" step="0.0001" placeholder="Введите сумму"') : ""}
-      <div class="prod-actions"><button type="button" class="btn ghost" data-close>Отмена</button>
-      <button type="submit" class="btn primary" ${owner.canLaunch ? "" : "disabled"}>${scope.stage === "render" ? "Собрать" : "Подтвердить запуск"}</button></div>
+      <div class="prod-actions"><button type="button" class="btn ghost" data-close>${viewOnly ? "Закрыть" : "Отмена"}</button>
+      ${viewOnly ? "" : `<button type="submit" class="btn primary" ${owner.canLaunch ? "" : "disabled"}>${scope.stage === "render" ? "Собрать" : "Подтвердить запуск"}</button>`}</div>
       </div>`;
+    syncControls(ctx);
   }
 
   function invalidateEstimate(owner, message) {
@@ -697,25 +1058,31 @@ const FactoryProduction = (() => {
     return owner.quoteRequest = {};
   }
 
-  async function launch(scope, episode = context?.episode) {
+  async function launch(selection = {}, episode = context?.episode, viewOnly = false) {
     const ctx = context;
     if (!ctx || !active(ctx) || !episode) return;
-    if (running(ctx)) throw new Error("Дождитесь окончания текущего прогона или остановите его");
-    const titlesByMode = {full: "Полный прогон", checkpoints: "Согласование запуска"};
+    const mode = ctx.mode;
+    viewOnly ||= mode === "manual";
+    if ((!viewOnly && running(ctx)) || selection.mode && selection.mode !== mode) return;
+    const item = mode === "checkpoints" ? selection.item_id : null;
+    const stage = mode === "checkpoints" ? selection.stage : null;
+    const scope = {mode, ...(item ? {item_id: item} : {}), ...(stage ? {stage} : {}),
+      bypass_permission: mode === "full" && ctx.overview.bypass_permission === true};
     const unit = list(ctx.plan?.units).find(unit => unit.item_id === scope.item_id);
     const label = unit && episode === ctx.episode ? materialInfo(ctx, unit).title
-      : scope.item_id || stages[scope.stage] || titlesByMode[scope.mode];
-    const canChoose = scope.mode === "full";
-    scope = {...scope, bypass_permission: canChoose && ctx.overview.bypass_permission === true};
-    dialog(ctx, `${label} · ${ctx.project}`, scope.bypass_permission
-      ? "Включён byPass permission. Первые образы, голоса и дальнейшие результаты пройдут автоматическую приёмку в пределах выбранных разрешений."
-      : "Просмотрите операции, входы и разрешения перед запуском.",
-    `<form data-prod-form="launch">
+      : scope.item_id || FactoryWorkflow.forStep(scope.stage)?.title || stages[scope.stage];
+    const canChoose = !viewOnly && mode === "full" && list(ctx.overview.episodes).length > 1;
+    const lead = mode === "manual" ? "Оценка работ из производственного плана серии."
+      : scope.bypass_permission ? "byPass permission включён. Первые образы, голоса и другие новые дубли пройдут автоприёмку в пределах выбранных разрешений."
+      : mode === "full" ? "byPass permission выключен. Прогон остановится у дублей, которым нужна ручная приёмка."
+      : "Подтвердите операции, входы и разрешения выбранного этапа.";
+    dialog(ctx, `Смета · ${FactoryWorkflow.modes[mode]}${label ? ` · ${label}` : ""}`, lead,
+    `<${viewOnly ? "div" : 'form data-prod-form="launch"'}>
       ${canChoose ? `<fieldset class="prod-fieldset prod-episodes"><legend>Серии для прогона</legend>${list(ctx.overview.episodes).map(ep =>
         check("run-episode", ep.id, ep.id === episode, `value="${esc(ep.id)}"`)).join("")}
         ${btn("estimate-episodes", "Пересчитать смету", "", "sm", "refresh-cw")}</fieldset>` : ""}
       <div id="prod-quote">${empty("Проверяем план и выбранные дубли…")}</div>
-      </form>`, {scope}, true);
+      </${viewOnly ? "div" : "form"}>`, {scope, viewOnly, canChoose}, true);
     await loadEstimate(ctx, scope, [episode]);
   }
 
@@ -761,12 +1128,14 @@ const FactoryProduction = (() => {
   }
 
   function scenesPage(ctx) {
-    if (!ctx.edits) return ctx.errors.edits ? emptyState("circle-alert", "Раскадровка недоступна", ctx.errors.edits)
-      : empty("Загружаем раскадровку…");
+    const text = artwork(ctx);
+    if (!ctx.edits) return text + (ctx.errors.edits ? emptyState("circle-alert", "Раскадровка недоступна", ctx.errors.edits)
+      : empty("Загружаем раскадровку…"));
     const {frames, segments, voice_lines: voices} = ctx.edits;
     return `<section class="prod-section">
-      <div class="prod-section-head prod-page-head"><h2>Раскадровка и звук</h2>${btn("audio-preview", "Свести звук для прослушивания",
-        ctx.plan?.assembly?.status === "ready" ? "" : "disabled", "sm", "audio-lines")}</div>
+      <div class="prod-section-head prod-page-head"><h2>Материалы серии</h2>${ctx.mode === "checkpoints" && ctx.plan?.assembly?.status === "ready"
+        ? btn("audio-preview", "Свести звук для прослушивания", "", "sm", "audio-lines") : ""}</div>
+      ${text}${migrationConflicts(ctx)}
       <div id="prod-preview"></div>
       ${sceneGroup(ctx, segments, "segment")}${sceneGroup(ctx, frames, "frame")}
       ${list(segments).length || list(frames).length ? "" : emptyState("clapperboard", "Раскадровка ещё не готова",
@@ -930,8 +1299,8 @@ const FactoryProduction = (() => {
       </form>`, {row, revision: ctx.edits.revision});
   }
 
-  async function loadCatalog(ctx) {
-    if (ctx.catalog) return ctx.catalog;
+  async function loadCatalog(ctx, refresh = false) {
+    if (ctx.catalog && !refresh) return ctx.catalog;
     if (!ctx.catalogPromise) ctx.catalogPromise = get(ctx, "catalog").then(data => {
       ctx.catalog = data;
       return data;
@@ -1015,7 +1384,7 @@ const FactoryProduction = (() => {
             ${id === "narrator" ? "" : btn("character", "Карточка", `data-key="${esc(id)}"`, "sm ghost", "pencil")}
             ${portrait ? btn("history", "Дубли портрета", `data-item="${esc(portrait.item_id)}"`, "sm ghost") : ""}
             ${unit ? btn("history", "Проба голоса", `data-item="${esc(unit.item_id)}"`, "sm ghost") : ""}
-            ${unit?.status === "ready" ? btn("estimate", "Запустить пробу", `data-item="${esc(unit.item_id)}"`, "sm primary") : ""}
+            ${unit?.status === "ready" && ctx.mode === "checkpoints" ? btn("estimate", "Запустить пробу", `data-item="${esc(unit.item_id)}"`, "sm primary") : ""}
           </div></article>`;
       }).join("")}</div>
       <div class="prod-subheading">${icon("list-ordered", 19)}<h3>Очередь голосов</h3></div>
@@ -1091,23 +1460,39 @@ const FactoryProduction = (() => {
       {row, id, adapters, revision: ctx.edits.revision});
   }
 
-  function workerPanel(ctx) {
-    const worker = ctx.worker || ctx.catalog?.workers?.wangp || {status: "unavailable"};
+  function needsWorkerStart(status = "unavailable") {
+    return status === "stopped" || status === "unavailable";
+  }
+
+  function missingWorkerModels(catalog) {
+    const candidates = list(catalog?.roles).flatMap(role => list(role.candidates))
+      .filter(row => row.provider === "wangp");
+    const local = candidates.filter(row => Object.hasOwn(row, "local_available"));
+    return local.length > 0 && !candidates.some(row => row.selectable !== false) && local.every(row =>
+      row.local_available === false);
+  }
+
+  function workerPanel(ctx, catalog, pending = false) {
+    const worker = ctx.worker || {status: "unavailable"};
+    const disabled = pending || workerTransitions.has(worker.status) ? " disabled" : "";
     return `<section class="prod-worker"><div class="prod-section-head">
       <div class="prod-line"><span class="prod-stage-icon">${icon("cpu", 18)}</span><h3>WanGP</h3>${badge(worker.status)}
         ${worker.version ? `<small>Версия ${esc(worker.version)}</small>` : ""}</div>
       <div class="prod-actions">
-        ${worker.status === "idle" ? btn("worker", "Остановить WanGP", 'data-operation="stop"', "sm danger")
+        ${worker.status === "idle" ? btn("worker", "Остановить WanGP", `data-operation="stop"${disabled}`, "sm danger")
           : worker.status === "busy" ? btn("show-run", "Открыть прогон")
-          : btn("worker", "Запустить WanGP", `data-operation="start" ${["starting", "stopping"].includes(worker.status) ? "disabled" : ""}`, "sm", "play")}
+          : btn("worker", "Запустить WanGP", `data-operation="start"${disabled}`, "sm", "play")}
         ${btn("refresh-models", "Обновить список", "", "sm ghost", "refresh-cw")}
       </div></div>
       ${errors(worker.error ? [worker.error] : [])}
+      ${worker.status === "idle" && missingWorkerModels(catalog)
+        ? '<p class="muted">Нет доступных локальных моделей. Проверьте или установите веса в WanGP и нажмите «Обновить список».</p>' : ""}
       ${worker.status === "busy" ? '<p class="muted">Дождитесь результата или запросите отмену задания в прогоне.</p>' : ""}</section>`;
   }
 
-  function modelForm(role, chosenProvider = role.current?.provider || (role.role.startsWith("audio.") ? "" : "wangp"),
-                     chosenModel = role.current?.model || "") {
+  const modelProvider = (role) => role.current?.provider || (role.role.startsWith("audio.") ? "" : "wangp");
+
+  function modelForm(role, chosenProvider = modelProvider(role), chosenModel = role.current?.model || "") {
     const names = new Set(list(role.candidates).map(c => c.provider).filter(Boolean));
     if (chosenProvider) names.add(chosenProvider);
     if (["image", "video", "audio.lipsync"].includes(role.role)) names.add("wangp");
@@ -1117,8 +1502,10 @@ const FactoryProduction = (() => {
       label: `${row.name && row.name !== row.model ? `${row.name} · ` : ""}${row.model} · ${localProviders.has(row.provider)
         ? "локально" : row.price == null ? "цена неизвестна" : `${money(row.price)}${row.price_unit ? ` / ${row.price_unit}` : ""}`}`,
       disabled: row.selectable === false}))];
-    if (chosenModel && !models.some(row => row.id === chosenModel)) models.push({id: chosenModel,
-      label: `${chosenModel} · текущая привязка`, disabled: true});
+    if (chosenModel && !models.some(row => row.id === chosenModel)) {
+      const saved = chosenProvider === modelProvider(role) && chosenModel === role.current?.model;
+      models.push({id: chosenModel, label: `${chosenModel} · ${saved ? "текущая привязка" : "недоступна"}`, disabled: true});
+    }
     const candidate = candidates.find(row => row.model === chosenModel);
     const selectionId = `prod-model-selection-${esc(role.role)}`;
     const selectedLabel = chosenModel && models.find(row => row.id === chosenModel)?.label;
@@ -1137,7 +1524,8 @@ const FactoryProduction = (() => {
             <small id="${selectionId}" data-model-selection${selection ? "" : " hidden"}>${esc(selection)}</small>
           </div></div>
         <div data-capabilities>${modelCapabilities(candidate)}</div>
-        ${chosenProvider === "wangp" && !candidates.length ? '<p class="muted">Запустите WanGP и обновите список локальных моделей.</p>' : ""}
+        ${chosenProvider === "wangp" && !candidates.length && needsWorkerStart(context?.worker?.status)
+          ? '<p class="muted" data-wangp-start>Запустите WanGP и обновите список локальных моделей.</p>' : ""}
         ${candidates.some(row => row.reason) ? `<details class="prod-unit-details">${disclosure("Причины недоступности")}
           ${errors(candidates.filter(row => row.reason).map(row => `${row.model} · ${row.reason}`))}</details>` : ""}
         <div class="prod-actions">${btn("model-reset", "Отмена", "", "ghost")}${submit("Сохранить пару")}</div>
@@ -1156,33 +1544,82 @@ const FactoryProduction = (() => {
         ${icon(supported ? "check" : "minus", 14)}<span>${label}<span class="prod-sr-only"> · ${supported ? "доступно" : "недоступно"}</span></span></li>`).join("")}</ul>` : "";
   }
 
-  async function models() {
-    const ctx = context;
-    if (!ctx || !active(ctx)) return;
-    const root = $("#tab-models");
-    if (!ctx.catalog) root.innerHTML = empty("Загружаем исполнителей и модели…");
-    try {
-      const catalog = await loadCatalog(ctx);
-      if (!active(ctx)) return;
-      ctx.worker ||= catalog.workers?.wangp;
-      const text = catalog.text;
-      state.textChoice = text ? {engine: text.engine, model: text.model, effort: text.effort} : null;
-      root.innerHTML = `<div class="production prod-model-page"><div class="prod-section-head prod-page-head"><h2>Исполнители и модели</h2></div>
-        <div id="prod-worker">${workerPanel(ctx)}</div>${text ? textModelsBlock(text) : ""}
-        <div class="prod-subheading">${icon("layers", 19)}<h3>Медиа</h3></div>
-        <div class="prod-models">${list(catalog.roles).map(role => modelForm(role)).join("")}</div></div>`;
-    } catch (error) { if (active(ctx)) root.innerHTML = `<div class="production">${emptyState("circle-alert", "Каталог недоступен", error.message)}</div>`; }
+  function displayModels(ctx, catalog, root) {
+    const drafts = new Map();
+    if (ctx.renderedModelRoles) {
+      for (const form of $$("form[data-model-role]", root)) {
+        const role = ctx.renderedModelRoles.find(row => row.role === form.dataset.modelRole);
+        if (!role) continue;
+        const provider = value(form, "provider"), model = value(form, "model");
+        if (provider !== modelProvider(role) || model !== (role.current?.model || "")) drafts.set(role.role, {provider, model});
+      }
+    }
+    const roles = list(catalog.roles);
+    const text = catalog.text;
+    state.textChoice = text ? {engine: text.engine, model: text.model, effort: text.effort} : null;
+    root.innerHTML = `<div class="production prod-model-page"><div class="prod-section-head prod-page-head"><h2>Исполнители и модели</h2></div>
+      <div id="prod-worker">${workerPanel(ctx, catalog)}</div>${text ? textModelsBlock(text) : ""}
+      <div class="prod-subheading">${icon("layers", 19)}<h3>Медиа</h3></div>
+      <div class="prod-models">${roles.map(role => {
+        const draft = drafts.get(role.role);
+        return modelForm(role, draft?.provider, draft?.model);
+      }).join("")}</div></div>`;
+    ctx.renderedModelRoles = roles;
   }
 
-  async function checkWorker(ctx) {
-    if (!active(ctx) || state.tab !== "models") return;
+  const modelsVisible = (ctx) => active(ctx) && state.tab === "models";
+
+  function displayWorker(ctx, pending = false) {
+    const root = $("#prod-worker");
+    if (root) root.innerHTML = workerPanel(ctx, null, pending);
+    if (!needsWorkerStart(ctx.worker?.status)) $$("[data-wangp-start]").forEach(hint => hint.remove());
+  }
+
+  function models(ctx = context, options) {
+    if (!ctx || !modelsVisible(ctx)) return;
+    if (!ctx.modelsRequest) {
+      clearTimeout(ctx.workerPoll);
+      ctx.modelsRequest = updateModels(ctx, options).finally(() => { ctx.modelsRequest = null; });
+    }
+    return ctx.modelsRequest;
+  }
+
+  async function updateModels(ctx, {operation, probe = false} = {}) {
+    const root = $("#tab-models");
+    const button = $('button[data-prod="worker"]', root);
+    const wasDisabled = button?.disabled;
+    if (button) button.disabled = true;
+    if (!ctx.renderedModelRoles) root.innerHTML = empty("Загружаем исполнителей и модели…");
+    let updatedWorker = false;
+    let delay = 1000;
     try {
-      ctx.worker = await get(ctx, "worker");
-      if (!active(ctx) || state.tab !== "models") return;
-      $("#prod-worker").innerHTML = workerPanel(ctx);
-      if (["starting", "stopping"].includes(ctx.worker.status)) setTimeout(() => checkWorker(ctx), 1000);
-      else { ctx.catalog = null; await models(); }
-    } catch (error) { if (active(ctx)) toast(error.message, true); }
+      if (operation || probe) {
+        ctx.worker = operation ? await send(ctx, "worker", {operation}) : await get(ctx, "worker");
+        if (!modelsVisible(ctx)) return;
+        const transitioning = workerTransitions.has(ctx.worker.status);
+        displayWorker(ctx, !transitioning);
+        updatedWorker = true;
+        if (transitioning) return;
+      }
+      const catalog = await loadCatalog(ctx, true);
+      ctx.worker = catalog.workers?.wangp;
+      if (modelsVisible(ctx)) displayModels(ctx, catalog, root);
+    } catch (error) {
+      delay = 4000;
+      if (!modelsVisible(ctx)) return;
+      if (!ctx.renderedModelRoles) {
+        root.innerHTML = `<div class="production">${emptyState("circle-alert", "Каталог недоступен", error.message)}</div>`;
+      } else {
+        if (updatedWorker) displayWorker(ctx);
+        if (!probe || !workerTransitions.has(ctx.worker?.status)) toast(error.message, true);
+      }
+    } finally {
+      if (button) button.disabled = wasDisabled;
+      if (modelsVisible(ctx)) syncControls(ctx);
+      if (modelsVisible(ctx) && workerTransitions.has(ctx.worker?.status)) {
+        ctx.workerPoll = setTimeout(() => models(ctx, {probe: true}), delay);
+      }
+    }
   }
 
   function displayVoices(ctx) {
@@ -1197,9 +1634,7 @@ const FactoryProduction = (() => {
   function buildsPage(ctx) {
     if (!ctx.builds) return ctx.errors.builds ? emptyState("circle-alert", "Сборки недоступны", ctx.errors.builds)
       : empty("Загружаем сборки…");
-    const ready = ctx.plan?.assembly?.status === "ready";
-    return `<section class="prod-section"><div class="prod-section-head prod-page-head"><h2>Сборки серии</h2>
-      ${ready ? btn("estimate", "Проверить и собрать", 'data-stage-id="render"', "primary", "layers") : ""}</div>
+    return `<section class="prod-section"><div class="prod-section-head prod-page-head"><h2>История сборок</h2></div>
       ${ctx.builds.length ? `<div class="prod-builds">${ctx.builds.map(build => `<article class="prod-build">
         <div class="prod-line"><span class="prod-stage-icon">${icon("film", 18)}</span>
           <h3>Сборка ${build.format === "9x16" ? "9:16" : "16:9"}</h3>
@@ -1220,31 +1655,17 @@ const FactoryProduction = (() => {
     const root = $("#prod-preview");
     if (!root || !ctx.audioPreview) return;
     const {task, file} = ctx.audioPreview;
-    root.innerHTML = `<div class="prod-preview"><div class="prod-line"><b>Сведение для прослушивания</b>
+    updateMarkup(root, `<div class="prod-preview"><div class="prod-line"><b>Сведение для прослушивания</b>
       ${badge(task.status)}</div>${task.status === "done"
         ? player(ctx.project, file, "Сведённый звук эпизода", {revision: task.id || task.task_id || ctx.audioPreview.at})
-        : task.status === "running" ? "<p>Сводим принятые дорожки…</p>" : errors(task.lines?.slice(-4))}</div>`;
+        : task.status === "running" ? "<p>Сводим принятые дорожки…</p>" : errors(task.lines?.slice(-4))}</div>`);
   }
 
   async function audioPreview(ctx) {
     const assemblySha = ctx.plan?.assembly?.input_sha;
     const preview = await send(ctx, "audio-preview");
-    if (!active(ctx)) return;
-    const job = ctx.audioPreview = {...preview, assemblySha, at: Date.now()};
-    previewStatus(ctx);
-    const tick = async () => {
-      if (!active(ctx) || ctx.audioPreview !== job) return;
-      try {
-        const {task} = await api("/api/task");
-        if (!active(ctx) || ctx.audioPreview !== job) return;
-        if (task && task.kind === "audio_preview" && task.id === job.task.id) {
-          job.task = task;
-          previewStatus(ctx);
-          if (task.status === "running") setTimeout(tick, 1200);
-        }
-      } catch (error) { if (active(ctx)) toast(error.message, true); }
-    };
-    setTimeout(tick, 700);
+    if (active(ctx)) ctx.audioPreview = {...preview, assemblySha, at: Date.now()};
+    trackTask(preview.task);
   }
 
   function inputComparison(take, selected) {
@@ -1445,7 +1866,7 @@ const FactoryProduction = (() => {
 
   async function refreshHistory(data) {
     if (active(data.ctx)) {
-      await loadSection(data.ctx);
+      await loadProject({refreshText: false});
       if (!veil.hidden && (dialogData === data ||
           dialogData?.ctx === data.ctx && dialogData.item === data.previousItem))
         await historyDialog(data.ctx, data.item, data.episode);
@@ -1545,15 +1966,11 @@ const FactoryProduction = (() => {
     if (action === "settings") {
       const ctx = context;
       if (!ctx || !active(ctx)) return;
-      const autonomy = value(form, "autonomy");
-      const settings = {project: ctx.project, autonomy, bypass_permission: autonomy === "full" && enabled(form, "bypass_permission"),
-        resolution: value(form, "resolution").trim(), fps: optionalNumber(form, "fps"), num_frames: optionalNumber(form, "num_frames"),
+      const settings = {project: ctx.project, resolution: value(form, "resolution").trim(),
+        fps: optionalNumber(form, "fps"), num_frames: optionalNumber(form, "num_frames"),
         segment_seconds: optionalNumber(form, "segment_seconds"), budget_usd: optionalNumber(form, "budget_usd")};
-      if (value(form, "visual_mode")) settings.visual_mode = value(form, "visual_mode");
-      if (value(form, "language")) settings.language = value(form, "language");
-      if (value(form, "episode_duration_sec")) settings.episode_duration_sec = optionalNumber(form, "episode_duration_sec");
       const saved = await post("/api/settings", settings);
-      if (active(ctx)) { await loadProject(); toast("Настройки сохранены"); errorsToToast(saved.warnings); }
+      if (active(ctx)) { closeDialog(); await loadProject(); toast("Настройки сохранены"); errorsToToast(saved.warnings); }
       return;
     }
     const data = dialogData;
@@ -1561,32 +1978,27 @@ const FactoryProduction = (() => {
     const ctx = data.ctx;
     if (action === "launch") {
       if (!data.estimates || !data.canLaunch) return;
-      if (running(ctx)) throw new Error("Дождитесь окончания текущего прогона или остановите его");
-      if (data.scope.mode === "full" && checkedValues(form, "run-episode").sort().join() !== [...data.episodes].sort().join())
+      if (data.scope.mode !== ctx.mode || data.scope.bypass_permission !== (ctx.mode === "full" && ctx.overview.bypass_permission === true))
+        throw new Error("Настройки запуска изменились. Откройте смету снова");
+      if (data.canChoose && checkedValues(form, "run-episode").sort().join() !== [...data.episodes].sort().join())
         throw new Error("Пересчитайте смету для выбранных серий");
       const approvals = permitChoices(form, data.options);
       const limit = optionalNumber(form, "limit_usd");
       if (approvals.length && (limit === null || !Number.isFinite(limit) || limit < 0))
         throw new Error("Укажите лимит внешних работ в USD");
       const payload = launchPayload(ctx, data.scope, data.estimates, approvals, limit);
-      pendingLaunches.add(ctx.project);
-      invalidateEstimate(data, "Подтверждаем запуск…");
-      displayRun(ctx);
-      try {
-        const response = await post("/api/production/run", payload);
-        if (context?.project === ctx.project) {
-          const current = context;
-          current.runRequest = {};
-          current.run = response.run;
-          if (activeDialog(data)) closeDialog();
-          clearTimeout(poll);
-          poll = setTimeout(() => checkRun(current), 800);
-          toast("Прогон запущен");
-        }
-      } finally {
-        pendingLaunches.delete(ctx.project);
-        if (context?.project === ctx.project) displayRun(context);
+      showMessage("Подтверждаем запуск…");
+      const response = await post("/api/production/run", payload);
+      if (context?.project === ctx.project) {
+        const current = context;
+        current.runRequest = {};
+        setRun(current, response.run);
+        current.selectedStep = "";
+        if (activeDialog(data)) closeDialog();
+        clearTimeout(poll);
+        poll = setTimeout(() => checkRun(current), 500);
       }
+      if (response.task) trackTask(response.task);
     } else if (action === "scene") await edit(data, data.scope, data.row.id, readScene(data, form));
     else if (action === "sound") await edit(data, "segment", data.row.id, {sound: readSound(data, form)});
     else if (action === "voice-line") {
@@ -1650,6 +2062,23 @@ const FactoryProduction = (() => {
 
   function errorsToToast(messages) { for (const message of list(messages)) toast(message, true); }
 
+  async function stopTask(ctx) {
+    const task = state.task;
+    if (task?.project !== ctx.project || !taskIsActive(task) || task.kind === "production"
+        || ctx.stopRequest || cancelledTasks.has(task.id)) return;
+    if (task.kind === "references" && referencesPanel) { await referencesPanel.cancel(task); return; }
+    ctx.stopRequest = {taskId: task.id};
+    syncActivity();
+    try {
+      const response = await post("/api/cancel", {task_id: task.id});
+      if (response.task && state.task?.id === task.id) {
+        if (response.cancelled && taskIsActive(response.task)) cancelledTasks.add(task.id);
+        if (taskIsActive(response.task)) trackTask(response.task);
+        else await pollTask();
+      }
+    } finally { ctx.stopRequest = null; syncActivity(); }
+  }
+
   async function click(button) {
     const action = button.dataset.prod;
     if (action === "migrate") {
@@ -1672,48 +2101,70 @@ const FactoryProduction = (() => {
     const form = button.closest("form");
     const data = dialogData;
     if (action === "section") {
+      if (section !== button.dataset.section && ctx.timelineNode) timeline()?.closeFullscreen?.(ctx.timelineNode);
       section = button.dataset.section;
       if (state.tab !== "pipe") $('.tab[data-tab="pipe"]').click();
-      $$('.prod-nav [data-prod="section"]').forEach(control =>
-        control.setAttribute("aria-pressed", String(control.dataset.section === section)));
-      renderSection(ctx);
-      displayRun(ctx);
+      updateMarkup($("#prod-navigation"), navigation(ctx));
+      syncActivity();
       $(".workspace")?.scrollTo?.({top: 0});
-    } else if (action === "refresh") await loadProject();
+    } else if (action === "step") {
+      ctx.selectedStep = button.dataset.stepId === ctx.workflow.focus?.id ? "" : button.dataset.stepId;
+      syncActivity();
+      const heading = $("#workflow-step-title");
+      heading?.focus?.({preventScroll: true});
+      heading?.scrollIntoView?.({block: "nearest"});
+    } else if (action === "production-settings") dialog(ctx, "Настройки производства", "", settingsForm(ctx), {}, true);
+    else if (action === "refresh-activity") await pollTask({hydrate: true});
+    else if (action === "running-episode") {
+      if (state.tab !== "pipe") await activateTab("pipe");
+      const control = $$("#episodes [data-episode]").find(node => node.dataset.episode === button.dataset.episodeId);
+      control?.click();
+    }
     else if (action === "next-text") {
-      const {run, stage, episode, kind} = ctx.overview.next || {};
-      if (kind !== "text") return;
+      if (ctx.mode !== "checkpoints") return;
+      const row = ctx.workflow.rows.find(row => row.id === button.dataset.stepId);
+      if (!row?.canGenerate || row.group !== "text") return;
       const prompt = $("#prompt");
       const draft = prompt.value;
-      const started = await runTextStage(run || stage, draft.trim(), episode || ctx.episode);
+      const episode = ["research", "story"].includes(row.id) ? null : ctx.episode;
+      const started = await runTextStage(row.id, draft.trim(), episode);
       if (started === true && state.project === ctx.project && prompt.value === draft) {
         prompt.value = "";
-        if ((run || stage) === "factcheck") renderFactCheckComposer();
+        renderFactCheckComposer();
       }
-    } else if (action === "show-artifacts") {
-      const artifactList = $("#prod-artifacts");
-      if (artifactList) { artifactList.open = true; artifactList.scrollIntoView({block: "nearest"}); }
-    }
-    else if (action === "artifact") await showArtifact(button.dataset.file);
+    } else if (action === "custom-request") {
+      openTextRequest();
+    } else if (action === "artifact") await showArtifact(button.dataset.file, artifactTitle(button.dataset.file));
+    else if (action === "report") await showFactCheckReport();
     else if (action === "estimate") {
       const {item, stageId, modeId, episodeId} = button.dataset;
-      await launch({mode: modeId || "checkpoints", ...(item ? {item_id: item} : {}), ...(stageId ? {stage: stageId} : {})},
-        episodeId || ctx.episode);
+      const viewOnly = Object.hasOwn(button.dataset, "viewOnly");
+      await launch({mode: modeId, item_id: item, stage: stageId}, episodeId || ctx.episode, viewOnly);
     } else if (action === "estimate-episodes") {
       const selected = checkedValues(form, "run-episode");
       if (!activeDialog(data) || running(ctx)) return;
       if (!selected.length) throw new Error("Выберите хотя бы одну серию");
       await loadEstimate(ctx, data.scope, selected);
-    } else if (action === "check-run") await checkRun(ctx, true);
-    else if (action === "cancel-run") {
-      dialog(ctx, "Остановить прогон?", "Пульт запросит отмену у исполнителя и покажет подтверждённый результат.",
+    } else if (action === "cancel-task") await stopTask(ctx);
+    else if (action === "cancel-run" && !ctx.stopRequest && (ctx.run?.status === "active" || canFinishStop(ctx))) {
+      const finishing = canFinishStop(ctx);
+      dialog(ctx, finishing ? "Завершить остановку?" : "Остановить прогон?",
+        finishing ? "Пульт сверит незавершённые попытки и повторит запрос остановки."
+          : "Пульт запросит отмену у исполнителя и покажет её результат.",
         `<div class="prod-actions"><button type="button" class="btn ghost" data-close>Продолжить</button>
-          ${btn("cancel-run-confirm", "Остановить", "", "danger")}</div>`, {runId: ctx.run.run_id});
+          ${btn("cancel-run-confirm", finishing ? "Завершить остановку" : "Остановить", "", "danger")}</div>`, {runId: ctx.run.run_id});
     } else if (action === "cancel-run-confirm") {
-      if (!activeDialog(data) || !data.runId) return;
-      ctx.runRequest = {};
-      const result = await send(ctx, "cancel", {run_id: data.runId});
-      if (active(ctx)) { ctx.run = result.run; if (activeDialog(data)) closeDialog(); displayRun(ctx); await checkRun(ctx, true); }
+      if (!activeDialog(data) || data.runId !== ctx.run?.run_id || ctx.stopRequest) return;
+      ctx.stopRequest = {runId: data.runId};
+      syncActivity();
+      try {
+        const result = await send(ctx, "cancel", {run_id: data.runId});
+        if (active(ctx)) {
+          if (activeDialog(data)) closeDialog();
+          await checkRun(ctx);
+        }
+        if (result.task && state.task?.id === result.task.id && taskIsActive(result.task)) trackTask(result.task);
+      } finally { ctx.stopRequest = null; syncActivity(); }
     } else if (action === "scene") sceneDialog(ctx, button.dataset.key, button.dataset.scope);
     else if (action === "voice-line") voiceLineDialog(ctx, button.dataset.key);
     else if (action === "sound") soundDialog(ctx, button.dataset.key);
@@ -1724,6 +2175,13 @@ const FactoryProduction = (() => {
       if (button.dataset.shift === "-1") row.previousElementSibling?.before(row);
       else row.nextElementSibling?.after(row);
     } else if (action === "audio-preview") await audioPreview(ctx);
+    else if (action === "accept-candidate") {
+      const {unit, take} = ctx.inlineReview || {};
+      if (!unit || take?.take_id !== button.dataset.take || unit.item_id !== button.dataset.item) return;
+      await send(ctx, "decide", decisionPayload(unit.item_id, take, "accept", ""));
+      ctx.inlineReview = null;
+      await loadProject({refreshText: false});
+    }
     else if (["history", "attempt"].includes(action)) await historyDialog(ctx, button.dataset.item, button.dataset.episodeId || ctx.episode);
     else if (action === "profile") await profileDialog(ctx, button.dataset.key);
     else if (action === "clear-profile") await edit(data, "voice_profile", data.id, {profile: null});
@@ -1747,16 +2205,10 @@ const FactoryProduction = (() => {
       const row = data.loras[Number(value(form, "lora-choice"))];
       $("[data-lora-rows]", form).insertAdjacentHTML("beforeend", loraRow(row, data.adapters.push(row) - 1));
     } else if (action === "show-run") {
-      $('.tab[data-tab="pipe"]').click();
-      $("#prod-run").scrollIntoView({block: "nearest"});
-    } else if (action === "refresh-models") await checkWorker(ctx);
-    else if (action === "worker") {
-      ctx.worker = await send(ctx, "worker", {operation: button.dataset.operation});
-      if (!active(ctx) || state.tab !== "models") return;
-      $("#prod-worker").innerHTML = workerPanel(ctx);
-      if (["starting", "stopping"].includes(ctx.worker.status)) setTimeout(() => checkWorker(ctx), 1000);
-      else { ctx.catalog = null; await models(); }
-    } else if (action === "model-reset") {
+      dialog(ctx, "Журнал работы", "", runLog(ctx), {log: true}, true);
+    } else if (action === "refresh-models") await models(ctx);
+    else if (action === "worker") await models(ctx, {operation: button.dataset.operation});
+    else if (action === "model-reset") {
       const role = list(ctx.catalog?.roles).find(role => role.role === form.dataset.modelRole);
       form.closest("[data-model-card]").outerHTML = modelForm(role);
     } else if (action === "restore") {
@@ -1786,12 +2238,19 @@ const FactoryProduction = (() => {
     if (!form) return;
     event.preventDefault();
     const button = event.submitter;
-    if (form.dataset.busy) return;
+    const ctx = context;
+    if (!ctx || !active(ctx) || form.dataset.busy || button?.disabled || running(ctx)) return;
+    const action = form.dataset.prodForm;
+    const launching = action === "launch" && activeDialog(dialogData) && dialogData.canLaunch;
+    const release = beginProjectAction(ctx.project, launching
+      ? {kind: "production", stage: dialogData.scope.stage || ctx.workflow.focus?.id, episode: ctx.episode} : {});
+    if (!release) return;
     form.dataset.busy = "true";
-    if (button) button.disabled = true;
     try { await handleSubmit(form, button); }
-    catch (error) { showMessage(error.message, true); }
-    finally { delete form.dataset.busy; if (button) button.disabled = false; }
+    catch (error) {
+      if (error.status === 409) await pollTask({hydrate: true});
+      if (active(ctx)) showMessage(error.message, true);
+    } finally { delete form.dataset.busy; release(); }
   });
 
   document.addEventListener("click", async event => {
@@ -1799,14 +2258,25 @@ const FactoryProduction = (() => {
     if (!button || button.disabled) return;
     event.stopImmediatePropagation();
     if (pendingButtons.has(button)) return;
-    const lock = button.dataset.prod !== "section";
+    const ctx = context;
+    const action = button.dataset.prod;
+    const write = writeActions.has(action) || action === "estimate" && !Object.hasOwn(button.dataset, "viewOnly");
+    if (ctx && write && running(ctx)) return;
+    const release = immediateWrites.has(action) && ctx
+      ? beginProjectAction(ctx.project, action === "audio-preview" ? {kind: "audio_preview", stage: "audio", episode: ctx.episode} : {}) : null;
+    if (immediateWrites.has(action) && !release) return;
+    const lock = !["step", "section"].includes(action);
     if (lock) {
       pendingButtons.add(button);
       button.setAttribute?.("aria-disabled", "true");
     }
     try { await click(button); }
-    catch (error) { showMessage(error.message, true); }
+    catch (error) {
+      if (error.status === 409 && ctx && active(ctx)) await pollTask({hydrate: true});
+      if (!ctx || active(ctx)) showMessage(error.message, true);
+    }
     finally {
+      release?.();
       if (lock) {
         pendingButtons.delete(button);
         button.removeAttribute?.("aria-disabled");
@@ -1839,8 +2309,7 @@ const FactoryProduction = (() => {
       revision.value = profile?.revision ?? ((profile?.profile_id || profile?.id) === dialogData?.saved?.profile_id
         ? dialogData?.saved?.revision ?? "1" : "1");
       $("[data-revision-hint]", form).hidden = revision.readOnly;
-    } else if (name === "autonomy") $("[data-bypass]", form).hidden = control.value !== "full";
-    else if (name === "camera") {
+    } else if (name === "camera") {
       const saved = control.value === dialogData.row.camera?.id ? dialogData.row.camera : {};
       $("[data-camera-fields]", form).innerHTML = cameraFields(saved, dialogData.scope === "frame", control.value);
     } else if (name === "sync") $("[data-sync-fields]", form).hidden = control.value === "none";
@@ -1854,5 +2323,7 @@ const FactoryProduction = (() => {
     else if (control.matches("[data-grant]")) $("[data-grant-fields]", control.closest("fieldset")).hidden = !control.checked;
   });
 
-  return {mount, unmount, navigation, launch, models, voices, mediaUrl, modelForm, launchPayload, soundChoice, decisionPayload};
+  return {mount, unmount, navigation, launch, models, voices, syncActivity, taskChanged,
+    probeRun: () => { if (context) return checkRun(context); },
+    mediaUrl, modelForm, launchPayload, soundChoice, decisionPayload};
 })();
