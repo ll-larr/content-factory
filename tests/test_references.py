@@ -110,6 +110,22 @@ def test_video_samples_first_and_last_with_actual_timestamps(project, tmp_path):
     assert images[0].read_bytes() != images[-1].read_bytes()
 
 
+def test_photo_and_portrait_video_upload_to_same_draft(project, tmp_path):
+    video = _ffmpeg(tmp_path / "Камера у окна.mp4", "-f", "lavfi", "-i", "testsrc2=s=180x320:r=4:d=1",
+                    "-c:v", "libx264")
+    photo = _ffmpeg(tmp_path / "Палитра вокзала.jpg", "-i", str(video), "-frames:v", "1", "-threads", "1")
+
+    draft = references.add_file(project, photo.name, photo.read_bytes())
+    draft = references.add_file(project, video.name, video.read_bytes(), draft["id"], draft["revision"])
+
+    still, clip = draft["files"]
+    assert (still["name"], still["kind"], still["width"], still["height"]) == (photo.name, "image", 180, 320)
+    assert (clip["name"], clip["kind"], clip["width"], clip["height"]) == (video.name, "video", 180, 320)
+    assert [frame["at_sec"] for frame in still["frames"]] == [None]
+    assert [frame["at_sec"] for frame in clip["frames"]] == [0, .25, .5, .75]
+    assert len(references.image_paths(project, draft)) == 5
+
+
 def test_short_webm_uses_unique_frames(project, tmp_path):
     path = _ffmpeg(tmp_path / "tiny.webm", "-f", "lavfi", "-i", "testsrc2=s=48x32:r=20:d=0.15",
                    "-c:v", "libvpx-vp9")

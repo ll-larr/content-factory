@@ -440,7 +440,7 @@ def _decode(work: Path, name: str, data: bytes, demuxer: str) -> tuple[dict, lis
     _run(["ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-xerror", "-n",
           "-max_alloc", "134217728", "-filter_threads", "1", *_input(demuxer),
           "-map", f"0:{stream['index']}", "-an", "-sn", "-dn", "-map_metadata", "-1",
-          "-map_chapters", "-1", "-vf", f"select='{select}',{scale}", "-vsync", "0",
+          "-map_chapters", "-1", "-vf", f"select='{select}',{scale}", "-fps_mode", "passthrough",
           "-frames:v", str(len(frames)), "-c:v", "mjpeg", "-q:v", "3", "-pix_fmt", "yuvj444p",
           "-threads", "1", "-f", "image2", "output-%02d.jpg"], work, timeout=55)
     output = [work / f"output-{index:02d}.jpg" for index in range(1, len(frames) + 1)]
