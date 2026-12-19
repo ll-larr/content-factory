@@ -5,7 +5,7 @@
   python scripts/serve.py --port 9000
 
 Тонкая обёртка над `factory.webapp`: маршрутизация, JSON и отдача файлов.
-Вся логика — там, поэтому здесь нечего тестировать отдельно.
+Логика конвейера находится в `factory.webapp`.
 
 Сервер слушает ТОЛЬКО 127.0.0.1 и не имеет аутентификации: он даёт полный
 доступ к проектам и запускает трату денег. В сеть его выставлять нельзя, и
@@ -26,10 +26,10 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from factory import autopilot, environment, webapp                         # noqa: E402
+from factory import autopilot, environment, references, webapp             # noqa: E402
 from factory.env import load_env                              # noqa: E402
 from factory.manifest import ManifestConflict, ManifestError  # noqa: E402
-from factory.tasks import TaskRunner                          # noqa: E402
+from factory.tasks import TaskBusyError, TaskRunner           # noqa: E402
 from factory.webapp import WebappError                        # noqa: E402
 
 HOST = "127.0.0.1"
@@ -38,6 +38,42 @@ ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
 POST_MAX_BYTES = 1024 * 1024
 IMPORT_MAX_BYTES = 64 * 1024 * 1024
+
+# URL указывает на конкретный ресурс панели. Каталоги и другие файлы web
+# (например, исходные лицензии) сервер не публикует.
+PANEL_ASSETS = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/theme.js": "theme.js",
+    "/app.css": "app.css",
+    "/app.js": "app.js",
+    "/production.css": "production.css",
+    "/production.js": "production.js",
+    "/references.css": "references.css",
+    "/references.js": "references.js",
+    "/icons.js": "icons.js",
+    "/favicon.svg": "favicon.svg",
+    "/favicon.ico": "favicon.svg",
+    "/cover-wide.svg": "cover-wide.svg",
+    "/cover-short.svg": "cover-short.svg",
+    "/astryx/theme.css": "vendor/astryx/theme.css",
+    "/astryx/fonts.css": "vendor/astryx/fonts.css",
+}
+PANEL_ASSETS.update({
+    f"/astryx/fonts/{family}-{subset}-{weight}-normal.woff2":
+        f"vendor/astryx/fonts/{family}-{subset}-{weight}-normal.woff2"
+    for family, subsets in (("figtree", ("latin", "latin-ext")),
+                            ("onest", ("cyrillic", "cyrillic-ext")))
+    for subset in subsets
+    for weight in (400, 500, 600, 700)
+})
+PANEL_MIME_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml; charset=utf-8",
+    ".woff2": "font/woff2",
+}
 
 # Один реестр задач на сервер: задача принадлежит ему, а не вкладке браузера.
 RUNNER = TaskRunner()
@@ -79,17 +115,10 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = unquote(url.path)
         try:
-            if path in ("/", "/index.html"):
-                return self._file(WEB_DIR / "index.html")
-            # Статика панели: строго перечисленные файлы, а не любой путь под
-            # WEB_DIR. Список короткий, и перечислить его дешевле, чем городить
-            # ещё одну проверку выхода за каталог.
-            if path.lstrip("/") in ("app.css", "app.js", "favicon.svg", "production.js", "production.css"):
-                return self._file(WEB_DIR / path.lstrip("/"))
-            # Браузер просит /favicon.ico сам, без ссылки в разметке, и 404 на
-            # него сыпался в консоль при каждой загрузке панели.
-            if path == "/favicon.ico":
-                return self._file(WEB_DIR / "favicon.svg")
+            asset = PANEL_ASSETS.get(path)
+            if asset:
+                file = WEB_DIR / asset
+                return self._file(file, PANEL_MIME_TYPES[file.suffix])
             if path == "/api/projects":
                 return self._json({"projects": webapp.list_projects(PROJECTS_ROOT)})
             if path.startswith("/api/project/"):
@@ -116,9 +145,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/text":
                 q = parse_qs(url.query)
                 name = (q.get("project") or [""])[0]
+                project = self._project_dir(name)
+                options = webapp.text_engines()
                 return self._json({
-                    "stages": webapp.text_stages(self._project_dir(name)),
-                    **webapp.text_engines()})
+                    "stages": webapp.text_stages(project, fact_check=options.get("fact_check")),
+                    **options})
+            if path == "/api/references":
+                query = self._reference_query(url.query, {"project"})
+                project = self._project_dir(query.get("project", ""))
+                return self._json({"references": references.list_references(project)})
             if path == "/api/models":
                 q = parse_qs(url.query)
                 name = (q.get("project") or [""])[0]
@@ -166,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
                     webapp.media_path(self._project_dir(name), rel))
         except WebappError as e:
             return self._error(400, str(e))
-        except ManifestConflict as e:
+        except (ManifestConflict, references.ReferenceConflict) as e:
             return self._error(409, str(e))
         except (ManifestError, ValueError) as e:
             return self._error(400, str(e))
@@ -184,20 +219,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(403, "Некорректный источник запроса")
             if source.scheme not in {"http", "https"} or source.netloc.casefold() != self.headers.get("Host", "").casefold():
                 return self._error(403, "Запрос должен исходить из открытой локальной панели")
-        if self.headers.get_content_type() != "application/json":
-            return self._error(415, "Для этого действия нужен Content-Type: application/json")
+        upload = url.path == "/api/references/upload"
+        content_type = "application/octet-stream" if upload else "application/json"
+        if self.headers.get_content_type() != content_type:
+            return self._error(415, f"Для этого действия нужен Content-Type: {content_type}")
+        lengths = self.headers.get_all("Content-Length", [])
+        if (len(lengths) > 1 or self.headers.get("Transfer-Encoding") is not None
+                or upload and not lengths):
+            return self._error(400, "Некорректная длина запроса")
+        declared = lengths[0] if lengths else "0"
+        if not declared.isascii() or not declared.isdecimal():
+            return self._error(400, "Некорректная длина запроса")
         try:
-            length = int(self.headers.get("Content-Length") or 0)
+            length = int(declared)
         except ValueError:
             return self._error(400, "Некорректная длина запроса")
-        if length < 0:
-            return self._error(400, "Некорректная длина запроса")
-        limit = IMPORT_MAX_BYTES if url.path == "/api/production/import" else POST_MAX_BYTES
+        if upload:
+            limit = references.MAX_FILE_BYTES
+        else:
+            limit = IMPORT_MAX_BYTES if url.path == "/api/production/import" else POST_MAX_BYTES
         if length > limit:
             return self._error(413, "Тело запроса превышает допустимый размер")
-        raw = self.rfile.read(length) if length else b"{}"
-        if length and len(raw) != length:
+        raw = self.rfile.read(length) if length else b""
+        if len(raw) != length:
             return self._error(400, "Тело запроса неполное")
+        if upload:
+            return self._upload_reference(url.query, raw)
         try:
             payload = json.loads(raw.decode("utf-8") or "{}")
         except (ValueError, UnicodeDecodeError):
@@ -268,6 +315,12 @@ class Handler(BaseHTTPRequestHandler):
                         return self._error(409, str(e))
                     raise
             if url.path == "/api/cancel":
+                if "task_id" in payload:
+                    task_id = payload["task_id"]
+                    if not isinstance(task_id, str) or not task_id or len(task_id) > 128:
+                        raise WebappError("Укажите идентификатор задачи")
+                    return self._json({"cancelled": RUNNER.cancel(task_id=task_id),
+                                       "task": RUNNER.current()})
                 current = RUNNER.current()
                 if current and current.get("status") == "running" and current.get("run_id"):
                     return self._json(webapp.cancel_production(
@@ -282,15 +335,19 @@ class Handler(BaseHTTPRequestHandler):
                         RUNNER, PROJECTS_ROOT, payload.get("project", ""),
                         payload.get("stage", ""),
                         request=payload.get("request", ""),
-                        episode=payload.get("episode") or None,
-                        model=payload.get("model") or None,
-                        engine=payload.get("engine") or None,
+                        episode=payload.get("episode"),
+                        model=payload.get("model"), engine=payload.get("engine"),
+                        effort=payload.get("effort"),
+                        codex_override=payload.get("codex_override", False),
                         repo_root=ROOT)
                 except WebappError as e:
                     if RUNNER.is_running():
                         return self._error(409, str(e))
                     raise
                 return self._json({"task": task})
+            if url.path == "/api/references":
+                return self._json(webapp.reference_action(
+                    RUNNER, self._project_dir(payload.get("project", "")), payload))
             if url.path == "/api/new":
                 return self._json(webapp.create_project(PROJECTS_ROOT, payload))
             if url.path == "/api/delete":
@@ -317,7 +374,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/models":
                 return self._json(webapp.set_project_models(
                     self._project_dir(payload.get("project", "")),
-                    payload.get("models") or {}))
+                    payload.get("models", {})))
             if url.path == "/api/mixer":
                 return self._json(webapp.set_mixer(
                     self._project_dir(payload.get("project", "")),
@@ -337,11 +394,37 @@ class Handler(BaseHTTPRequestHandler):
                     ROOT, payload.get("provider", ""), payload.get("value", ""))})
         except WebappError as e:
             return self._error(400, str(e))
-        except ManifestConflict as e:
+        except (ManifestConflict, references.ReferenceConflict, TaskBusyError) as e:
             return self._error(409, str(e))
         except (ManifestError, ValueError) as e:
             return self._error(400, str(e))
         self._error(404, f"нет маршрута {url.path}")
+
+    @staticmethod
+    def _reference_query(query: str, keys: set[str]) -> dict[str, str]:
+        values = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                          errors="strict", max_num_fields=len(keys))
+        if any(key not in keys or len(items) != 1 for key, items in values.items()):
+            raise WebappError("Некорректные параметры запроса референсов")
+        return {key: items[0] for key, items in values.items()}
+
+    def _upload_reference(self, query: str, data: bytes) -> None:
+        try:
+            options = self._reference_query(query, {"project", "name", "id", "revision"})
+            project = self._project_dir(options.get("project", ""))
+            raw_revision = options.get("revision")
+            revision = None
+            if raw_revision is not None:
+                if not raw_revision.isascii() or not raw_revision.isdecimal():
+                    raise WebappError("Укажите версию референса")
+                revision = int(raw_revision)
+            record = references.add_file(project, options.get("name", ""), data,
+                                         ref_id=options.get("id"), revision=revision)
+            return self._json({"reference": record})
+        except references.ReferenceConflict as error:
+            return self._error(409, str(error))
+        except ValueError as error:
+            return self._error(400, str(error))
 
     def _production_extension(self, action: str, values: dict, *, post: bool = False) -> None:
         from factory.safety import is_safe_name
@@ -375,16 +458,18 @@ class Handler(BaseHTTPRequestHandler):
             raise WebappError(f"нет проекта {name!r}")
         return directory
 
-    def _file(self, path: Path) -> None:
+    def _file(self, path: Path, ctype: str | None = None) -> None:
         data = Path(path).read_bytes()
-        ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-        if ctype.startswith("text/") or ctype.endswith("+xml"):
-            ctype += "; charset=utf-8"
+        if ctype is None:
+            ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+            if ctype.startswith("text/") or ctype.endswith("+xml"):
+                ctype += "; charset=utf-8"
         self._send(200, data, ctype)
 
     def log_message(self, fmt, *args):
         """Тише stdlib: одна строка на запрос вместо шапки с датой."""
-        sys.stderr.write(f"  {self.command} {self.path}\n")
+        path = self.path.partition("?")[0] if self.path.startswith("/api/references") else self.path
+        sys.stderr.write(f"  {self.command} {path}\n")
 
 
 def main(argv=None) -> int:

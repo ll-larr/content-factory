@@ -152,6 +152,24 @@ def test_panel_plan_quote_uses_a_single_read_and_redacts_machine_values(root, mo
     assert "private" not in json.dumps(combined)
 
 
+def test_public_report_preserves_source_links_and_redacts_local_paths(monkeypatch):
+    from factory.production_web import _safe_data
+
+    secret = "typesafe-fixture-secret-19"
+    monkeypatch.setenv("TYPESAFE_API_KEY", secret)
+    sources = ["https://www.nasa.gov/history/example-1", "http://example.org/a-/b?q=ok",
+               "www.example.org/a/b?q=ok"]
+    paths = ["C:/private/brief.md", r"X:\dir\voice.wav", r"\\server\share\picture.png",
+             "file:///C:/private/map.md", "/home/private/settings.json"]
+    result = _safe_data({"sources": sources, "paths": paths, "with_secret": f"https://example.org/a?k={secret}",
+                         "with_path": "https://example.org/a?path=/home/private/settings.json"})
+
+    assert result["sources"] == sources
+    assert result["paths"] == ["[локальный путь]"] * len(paths)
+    assert result["with_secret"] == "https://example.org/a?k=[настройка машины]"
+    assert result["with_path"] == "https://example.org/a?path=[локальный путь]"
+
+
 # --- отдача файлов: containment -------------------------------------------
 
 def test_media_path_inside_project(root):
@@ -549,13 +567,15 @@ def test_text_stage_reports_engine_failure(root, monkeypatch):
     assert "модель отказала" in str(e.value)
 
 
-def test_text_stages_listed_for_genre(root):
+def test_text_stages_listed_for_genre(root, monkeypatch):
     _retype(root, genre="educational")
+    monkeypatch.setattr("factory.text.factcheck.availability", lambda: (True, ""))
     listed = {s["id"] for s in webapp.text_stages(root / "pilot", KNOWLEDGE)}
 
     assert "story" in listed
     assert "characters" not in listed, "у познавательного нет персонажей"
     assert "research" in listed
+    assert "factcheck" in listed
 
 
 def test_text_task_builds_command_for_cli(root):
@@ -568,6 +588,134 @@ def test_text_task_builds_command_for_cli(root):
     assert "--stage" in cmd and "story" in cmd
     assert "--request" in cmd and "про маяк" in cmd
     assert meta["kind"] == "text"
+
+
+def test_text_api_refreshes_fact_check_availability_after_saving_jev_key(root, monkeypatch):
+    import serve
+    from factory.text import catalog
+    from factory.text.engine import ClaudeCodeEngine, CodexEngine
+
+    _retype(root, genre="educational")
+    monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr(serve, "PROJECTS_ROOT", root)
+    monkeypatch.setattr(ClaudeCodeEngine, "available", lambda self: False)
+    codex_available = False
+    monkeypatch.setattr(CodexEngine, "available", lambda self: codex_available)
+    monkeypatch.setattr(CodexEngine, "unavailable_reason", lambda self: "Войдите через codex login.")
+    monkeypatch.setattr(catalog, "text_models", lambda: [])
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-openrouter-key")
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+
+    handler = object.__new__(serve.Handler)
+    handler.path = "/api/text?project=pilot"
+    handler._json = lambda data, code=200: (code, data)
+    code, result = handler.do_GET()
+
+    assert code == 200
+    assert [row["name"] for row in result["engines"]] == ["claude-code", "codex", "openrouter"]
+    assert not result["fact_check"]["available"]
+    assert "TYPESAFE_API_KEY" in result["fact_check"]["reason"]
+    assert "codex login" in result["fact_check"]["reason"]
+    assert next(row for row in result["stages"] if row["id"] == "factcheck")["blocked"] == result["fact_check"]["reason"]
+
+    codex_available = True
+    _, codex_only = handler.do_GET()
+    assert not codex_only["fact_check"]["available"]
+    assert "TYPESAFE_API_KEY" in codex_only["fact_check"]["reason"]
+
+    webapp.set_key(root, "Jev", "fixture-typesafe-key")
+    _, result = handler.do_GET()
+    assert result["fact_check"] == {"available": True, "reason": ""}
+    assert next(row for row in result["stages"] if row["id"] == "factcheck")["blocked"] == ""
+
+
+@pytest.mark.parametrize(("saved", "manual", "expected"), [
+    ({"engine": "openrouter", "model": "custom/opener", "effort": "xhigh"}, {}, (None, None, False)),
+    ({"engine": "claude-code", "model": "opus", "effort": "xhigh"},
+     {"engine": "openrouter", "model": "custom/opener", "effort": "high"}, (None, None, False)),
+    ({"engine": "codex", "model": "fixture-codex", "effort": "high"},
+     {"engine": "openrouter", "model": "custom/opener", "effort": "xhigh"}, ("fixture-codex", "high", False)),
+    ({"engine": "codex", "model": "fixture-codex", "effort": "high"},
+     {"engine": "codex", "codex_override": True}, (None, None, True)),
+    ({"engine": "codex", "model": "fixture-codex", "effort": "high"},
+     {"engine": "codex", "model": "other-codex", "effort": "medium", "codex_override": True},
+     ("other-codex", "medium", True)),
+])
+def test_factcheck_task_routes_to_codex_without_overwriting_brief(root, monkeypatch, saved, manual, expected):
+    project = root / "pilot"
+    _retype(root, genre="educational", models={**PROJECT["models"], "text": saved})
+    (project / "episodes/ep01/script.md").write_text("---\nkind: script\n---\n\nТекст.", encoding="utf-8")
+    monkeypatch.setattr("factory.text.factcheck.availability", lambda: (True, ""))
+    monkeypatch.setattr("factory.text.codex_models.codex_models", lambda: [])
+    brief = (project / "project.json").read_bytes()
+    runner = FakeRunner()
+
+    webapp.run_text_task(runner, root, "pilot", "factcheck", episode="ep01", **manual)
+
+    cmd, meta = runner.started
+    assert cmd[cmd.index("--engine") + 1] == "codex"
+    assert meta["stage"] == "factcheck"
+    model, effort, override = expected
+    assert (cmd[cmd.index("--model") + 1] if "--model" in cmd else None) == model
+    assert (cmd[cmd.index("--effort") + 1] if "--effort" in cmd else None) == effort
+    assert ("--codex-override" in cmd) is override
+    assert (project / "project.json").read_bytes() == brief
+
+
+def test_factcheck_task_fails_before_queueing_if_jev_is_unavailable(root, monkeypatch):
+    _retype(root, genre="educational")
+    (root / "pilot/episodes/ep01/script.md").write_text("---\nkind: script\n---\n\nТекст.", encoding="utf-8")
+    monkeypatch.setattr("factory.text.factcheck.availability", lambda: (False, "Задайте TYPESAFE_API_KEY."))
+    runner = FakeRunner()
+
+    with pytest.raises(webapp.WebappError, match="TYPESAFE_API_KEY"):
+        webapp.run_text_task(runner, root, "pilot", "factcheck", episode="ep01")
+
+    assert runner.started is None
+
+
+def test_text_api_runs_research_with_explicit_codex(root, monkeypatch):
+    from email.message import Message
+    from io import BytesIO
+
+    import serve
+    import text_stage
+
+    project = root / "pilot"
+    webapp.set_project_models(project, {"text": {"engine": "claude-code", "model": "opus", "effort": "xhigh"}})
+    runner = FakeRunner()
+    monkeypatch.setattr(serve, "PROJECTS_ROOT", root)
+    monkeypatch.setattr(serve, "RUNNER", runner)
+
+    payload = json.dumps({"project": "pilot", "stage": "research", "engine": "codex", "model": None}).encode("utf-8")
+    handler = object.__new__(serve.Handler)
+    handler.path = "/api/text"
+    handler.headers = Message()
+    handler.headers["Content-Type"] = "application/json"
+    handler.headers["Content-Length"] = str(len(payload))
+    handler.rfile = BytesIO(payload)
+    handler._json = lambda data, code=200: (code, data)
+    code, response = handler.do_POST()
+    assert code == 200 and response["task"]["stage"] == "research"
+    cmd, _ = runner.started
+    assert cmd[-2:] == ["--engine", "codex"] and "--model" not in cmd
+
+    class ResearchEngine(FakeEngine):
+        label = "Codex"
+
+        def complete(self, system, user, *, model=None, effort=None):
+            assert "веб-поиск" in system
+            assert model is None and effort is None
+            return "=== FILE: research.md ===\nисточник: https://example.com/\n=== END FILE ==="
+
+    def pick_engine(preferred):
+        assert preferred == "codex"
+        return ResearchEngine()
+
+    monkeypatch.setattr(text_stage, "pick_engine", pick_engine)
+    monkeypatch.setattr(text_stage, "load_env", lambda root: [])
+    assert text_stage.main(cmd[2:]) == 0
+    assert "https://example.com/" in (project / "research.md").read_text(encoding="utf-8")
 
 
 def test_text_task_rejects_unknown_stage(root):
@@ -1059,6 +1207,24 @@ def test_overview_shows_the_text_choice(root):
 
     assert data["text"]["model"] == "sonnet"
     assert data["text"]["effort"] == "low"
+    assert data["text_engine_explicit"] is True
+
+
+def test_codex_saves_cli_defaults_and_marks_the_engine_explicit(root):
+    project = root / "pilot"
+    overview = webapp.project_overview(project, KNOWLEDGE)
+    assert overview["text"] == {"engine": "claude-code", "model": None, "effort": None}
+    assert overview["text_engine_explicit"] is False
+
+    webapp.set_project_models(project, {"text": {"engine": "claude-code", "model": "opus", "effort": "high"}})
+    result = webapp.set_project_models(project, {"text": {"engine": "codex"}})
+    expected = {"engine": "codex", "model": None, "effort": None}
+    assert result["models"]["text"] == expected
+
+    overview = webapp.project_overview(project, KNOWLEDGE)
+    assert overview["text"] == expected
+    assert overview["text_engine_explicit"] is True
+    assert "codex" in webapp.text_choice(project)["engines"]
 
 
 # --- массовая приёмка (2026-09-10) -----------------------------------------

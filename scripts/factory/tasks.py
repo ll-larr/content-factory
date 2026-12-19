@@ -16,11 +16,14 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import threading
 import time
 import uuid
 from collections import deque
+from pathlib import Path
+from typing import Callable
 
 from factory.production import _redact
 
@@ -85,7 +88,8 @@ class TaskRunner:
 
     # --- запуск ---
 
-    def start(self, cmd: list[str], meta: dict | None = None) -> dict:
+    def start(self, cmd: list[str], meta: dict | None = None, *,
+              finalize: Callable[[bool], str | None] | None = None) -> dict:
         """Запустить команду. Пока идёт предыдущая — отказ, а не очередь."""
         meta = dict(meta or {})
         with self._lock:
@@ -107,6 +111,7 @@ class TaskRunner:
                 "episode": meta.get("episode"),
                 "stage": meta.get("stage"),
                 **({"run_id": meta["run_id"]} if meta.get("run_id") else {}),
+                **({"reference_id": meta["reference_id"]} if meta.get("reference_id") else {}),
                 "status": "running",
                 "lines": deque(maxlen=self._journal_size),
                 "exit_code": None,
@@ -123,14 +128,15 @@ class TaskRunner:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
-                env=self._child_env())
+                env=self._child_env(),
+                start_new_session=task["kind"] == "references" and os.name != "nt")
 
             self._proc = proc
             self._task = task
             self._cancelling = False
             self._continuing = False
             self._reader = threading.Thread(
-                target=self._pump, args=(proc, task), daemon=True)
+                target=self._pump, args=(proc, task, finalize), daemon=True)
             self._reader.start()
             if self._heartbeat > 0:
                 threading.Thread(target=self._beat, args=(task,),
@@ -160,7 +166,8 @@ class TaskRunner:
         env["PYTHONUNBUFFERED"] = "1"
         return env
 
-    def _pump(self, proc: subprocess.Popen, task: dict) -> None:
+    def _pump(self, proc: subprocess.Popen, task: dict,
+              finalize: Callable[[bool], str | None] | None) -> None:
         """Читать вывод до конца процесса и проставить итоговый статус."""
         try:
             if proc.stdout is not None:
@@ -171,6 +178,16 @@ class TaskRunner:
         finally:
             code = proc.wait()
             with self._lock:
+                # Под тем же замком, что cancel: отменённый результат не попадёт
+                # в проект, а сохранённый результат не получит статус отмены.
+                if finalize is not None:
+                    try:
+                        problem = finalize(code == 0 and not self._cancelling)
+                    except Exception:  # noqa: BLE001
+                        problem = "Не удалось завершить разбор референса."
+                    if problem:
+                        task["lines"].append(_redact(problem))
+                        code = code or 1
                 task["exit_code"] = code
                 task["finished_at"] = time.time()
                 if self._cancelling:
@@ -222,9 +239,12 @@ class TaskRunner:
 
     # --- отмена ---
 
-    def cancel(self, *, terminate: bool = True) -> bool:
+    def cancel(self, *, terminate: bool = True, task_id: str | None = None) -> bool:
         """Прервать текущую задачу. Возвращает False, если прерывать нечего."""
         with self._lock:
+            if task_id is not None and (self._task is None or self._task["id"] != task_id
+                                        or self._task["kind"] != "references"):
+                return False
             if self._continuing:
                 self._cancelling = True
                 self._task["status"] = "cancelled"
@@ -233,9 +253,41 @@ class TaskRunner:
             if self._task is None or self._task["status"] != "running":
                 return False
             proc, task = self._proc, self._task
+            if self._cancelling and task["kind"] == "references":
+                return False
             self._cancelling = True
             task["lines"].append("— прервано человеком из панели")
+            if proc is not None and terminate and task["kind"] == "references":
+                # Финализатор освобождает временный каталог после остановки дерева.
+                self._terminate_reference(proc)
+                return True
 
         if proc is not None and terminate:
             proc.terminate()
         return True
+
+    @staticmethod
+    def _terminate_reference(proc: subprocess.Popen) -> None:
+        """Прервать скрипт разбора вместе с запущенным им CLI."""
+        try:
+            if os.name != "nt":
+                os.killpg(proc.pid, signal.SIGTERM)
+                return
+            system_root = os.environ.get("SystemRoot")
+            if system_root and proc.poll() is None:
+                taskkill = Path(system_root) / "System32" / "taskkill.exe"
+                done = subprocess.run(
+                    [str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=5,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                if done.returncode == 0:
+                    return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except ProcessLookupError:
+            pass

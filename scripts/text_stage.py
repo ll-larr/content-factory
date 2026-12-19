@@ -27,7 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from factory.env import load_env                               # noqa: E402
 from factory.manifest import ManifestError                     # noqa: E402
 from factory.production import _safe, check_text_stage         # noqa: E402
-from factory.project import ProjectError, load_project         # noqa: E402
+from factory.project import (TEXT_ENGINES, ProjectError, checked_fact_check_choice,
+                             checked_text_choice, load_project)  # noqa: E402
 from factory.text import factcheck as text_factcheck           # noqa: E402
 from factory.text import stages as text_stages                 # noqa: E402
 from factory.text.engine import TextEngineError, pick_engine   # noqa: E402
@@ -36,24 +37,20 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def _run_factcheck(args, project_dir: Path) -> int:
-    """Проверка фактов идёт двумя проходами с поиском между ними.
-
-    Отдельная ветка, а не общий путь: у стадии два вызова модели и поиск, и
-    сводить это к «собрал промпт — записал файлы» значило бы соврать про то,
-    что происходит. Оркестровка — в `factory/text/factcheck.py`, здесь только
-    печать, как и у остальных CLI конвейера.
-    """
+    """Собрать утверждения и источники через Codex и получить вердикт Jev."""
     if not args.episode:
         print("проверка фактов идёт по серии: добавь --episode")
         return 1
     try:
         engine = pick_engine(args.engine)
     except TextEngineError as e:
-        print(f"нечем писать: {e}")
+        print(f"проверка фактов недоступна: {_safe(e)}")
         return 1
 
     print(_said_engine(engine, args))
     print(f"стадия: проверка фактов · серия {args.episode}")
+    print("Codex + Jev. Утверждения и отрывки источников передаются в TypeSafe. "
+          "Проверка расходует лимиты обоих сервисов.")
     if args.request.strip():
         # Пожелание автора до проверяющего не доезжает СОЗНАТЕЛЬНО: он не верит
         # источнику автора по правилу жанра, и «эту дату проверять не надо»
@@ -89,19 +86,14 @@ def _run_factcheck(args, project_dir: Path) -> int:
 
 
 def _fill_from_brief(args, project_dir: Path) -> None:
-    """Подставить движок, модель и усилие из брифа там, где флаг не задан.
-
-    Флаг сильнее брифа: разовый запуск другой моделью не должен требовать
-    правки проекта, — но молчание флага означает «как записано у проекта», а не
-    «как настроен CLI на этой машине».
-    """
+    """Учесть настройки брифа при разовом или автономном запуске."""
     try:
-        choice = load_project(project_dir / "project.json").text_choice
+        brief = load_project(project_dir / "project.json")
     except (ProjectError, OSError, ValueError):
-        return
-    args.engine = args.engine or choice["engine"]
-    args.model = args.model or choice["model"]
-    args.effort = args.effort or choice["effort"]
+        brief = None
+    choice = checked_fact_check_choice if args.stage == text_factcheck.STAGE_ID else checked_text_choice
+    args.engine, args.model, args.effort = choice(
+        args.engine, args.model, args.effort, project=brief, codex_override=args.codex_override)
 
 
 def _said_approval(written: list[str], autonomous: bool) -> str:
@@ -139,13 +131,20 @@ def main(argv=None) -> int:
     ap.add_argument("--project", required=True)
     ap.add_argument("--stage", required=True)
     ap.add_argument("--episode")
-    ap.add_argument("--model")
-    ap.add_argument("--engine")
-    ap.add_argument("--effort", help="усилие Claude Code: low…max")
+    ap.add_argument("--model", help="модель выбранного движка")
+    ap.add_argument("--engine", help=", ".join(TEXT_ENGINES))
+    ap.add_argument("--effort", help="уровень усилия Claude Code или Codex")
+    ap.add_argument("--codex-override", action="store_true",
+                    help="с --engine codex использовать заданные модель и усилие или настройки CLI")
     ap.add_argument("--request", default="")
     ap.add_argument("--autonomous", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--run-id", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+
+    if (args.stage == text_factcheck.STAGE_ID and args.engine is not None
+            and args.engine.strip() != "codex"):
+        print("Проверка фактов использует Codex + Jev. Укажите --engine codex или опустите --engine.")
+        return 2
 
     load_env(ROOT)
 
@@ -153,7 +152,11 @@ def main(argv=None) -> int:
     # Чем писать — из БРИФА, если не сказано иначе флагом. Один источник на
     # панель, автономный режим и терминал: иначе «чем написан сценарий»
     # зависело бы от того, кто запустил стадию.
-    _fill_from_brief(args, project_dir)
+    try:
+        _fill_from_brief(args, project_dir)
+    except ProjectError as error:
+        print(f"некорректные настройки текстового движка: {_safe(error)}")
+        return 1
 
     if args.stage == text_factcheck.STAGE_ID:
         return _run_factcheck(args, project_dir)
@@ -199,6 +202,12 @@ def main(argv=None) -> int:
 
     if not prompt.stage.outputs:
         # Питч ничего не записывает: пока вариант не выбран, записывать нечего.
+        if expected is not None:
+            try:
+                text_stages.check_stage_versions(project_dir, expected)
+            except (OSError, ManifestError, text_stages.StageError) as error:
+                print(f"ответ устарел: {_safe(error)}")
+                return 1
         print()
         from factory.production import _redact
 

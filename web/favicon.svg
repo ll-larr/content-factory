@@ -1,8 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img"
-     aria-label="Пульт конвейера">
-  <rect width="32" height="32" rx="7" fill="#101820"/>
-  <circle cx="16" cy="16" r="8.5" fill="none" stroke="#E8B04B" stroke-width="2.5"/>
-  <circle cx="16" cy="16" r="2.5" fill="#E8B04B"/>
-  <path d="M16 4.5v3M16 24.5v3M4.5 16h3M24.5 16h3" stroke="#E8B04B"
-        stroke-width="2.5" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="tile" x2="1" y2="1">
+      <stop stop-color="#795af0"/>
+      <stop offset="1" stop-color="#5436c5"/>
+    </linearGradient>
+  </defs>
+  <rect width="36" height="36" rx="10" fill="url(#tile)"/>
+  <path d="M9.1 15.9 16.4 11.6M9.1 21.3l7.3 4.3" fill="none" stroke="#ded5ff"
+        stroke-linecap="round" stroke-width="1.8"/>
+  <path d="M14.4 10.1a1.4 1.4 0 0 1 2.1-1.2l12.2 7.9a1.4 1.4 0 0 1 0 2.4l-12.2 7.9a1.4 1.4 0 0 1-2.1-1.2z"
+        fill="#fff"/>
 </svg>

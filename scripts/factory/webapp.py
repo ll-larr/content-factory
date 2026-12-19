@@ -16,17 +16,19 @@ import math
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from threading import Lock
 
-from factory import estimate, keys
+from factory import estimate, keys, references
 from factory.manifest import Manifest, ManifestError
-from factory.preprod import (FACT_CHECK_STAGE, STAGE_LABELS, artifact_state,
-                             artifact_written, effective_feedback, episode_ids,
-                             episode_ref_ids, next_stage, project_artifacts,
-                             stage_problems, unit_stage, versioned_project)
+from factory.preprod import (FACT_CHECK_STAGE, STAGE_LABELS, artifact_state, artifact_written,
+                             effective_feedback, episode_ids, episode_ref_ids,
+                             fact_check_input_problems, next_stage,
+                             project_artifacts, stage_problems, unit_stage, versioned_project)
 from factory.project import (FORMAT_LABELS, LANGUAGES, TEXT_ENGINES, ProjectError,
-                             load_project, unconfigured_models, valid_resolution)
+                             checked_fact_check_choice, checked_text_choice, load_project, unconfigured_models,
+                             valid_resolution)
 from factory.project import TEXT_EFFORTS as project_text_efforts
 from factory.project import TEXT_MODEL_ALIASES as project_text_aliases
 from factory.providers import get_provider
@@ -168,6 +170,7 @@ def project_overview(project_dir: Path,
         # Чем пишутся тексты — такой же факт о проекте, как модель кадров.
         # Молчать о нём значит оставить человека гадать, кто написал сценарий.
         "text": project.text_choice,
+        "text_engine_explicit": project.text_engine_explicit,
         "models": project.models,
         "artifacts": _artifacts(project_dir),
         # Тексты, написанные и ждущие ОДОБРЕНИЯ человека. Место у ожидания
@@ -320,11 +323,8 @@ def _fact_check_block(project_dir: Path, episode: str,
         return None
 
     state = report_state(project_dir, episode)
-    # Чего не хватает, чтобы кнопку вообще было чем нажимать. Тот же гейт, что
-    # отказывает запуску (`factcheck.run`) и печатает `factory.py check`:
-    # предлагать действие, которое сервер отобьёт, — это разговор двух панелей
-    # об одном состоянии (D-3).
-    state["blockers"] = stage_problems(project_dir, FACT_CHECK_STAGE, episode)[0]
+    # Доступность Codex и Jev приходит из /api/text вместе с текстовыми стадиями.
+    state["blockers"] = fact_check_input_problems(project_dir, episode)
     return state
 
 
@@ -362,9 +362,15 @@ def media_path(project_dir: Path, rel: str) -> Path:
     candidate = project_dir / rel
     if Path(rel).is_absolute() or not inside(project_dir, candidate):
         raise WebappError(f"путь вне проекта: {rel}")
-    if not candidate.is_file():
+    resolved = candidate.resolve()
+    # Проверяем исходное имя и путь после разрешения ссылок и Windows-алиасов.
+    # Хранилище отдаёт только зарегистрированные кадры по каноническому URL.
+    for parts in (Path(rel).parts, resolved.relative_to(project_dir.resolve()).parts):
+        if parts and parts[0].partition(":")[0].rstrip(" .").casefold() == ".references":
+            return references.reference_media_path(project_dir, rel)
+    if not resolved.is_file():
         raise WebappError(f"нет файла: {rel}")
-    return candidate.resolve()
+    return resolved
 
 
 # Действия ревью и их переходы. Панель не изобретает своих: те же, что у
@@ -489,9 +495,7 @@ def approve_artifact(project_dir: Path, rel: str, *, auto: bool = False) -> dict
 PAID_RUNNABLE = ("characters", "storyboard", "segments", "audio", "foley", "lipsync")
 RUNNABLE_STAGES = PAID_RUNNABLE + ("render",)
 
-# Текстовые стадии: бесплатны для провайдеров видео, но платны по токенам, если
-# движок — модель по ключу. Список закрытый по той же причине, что у платных:
-# имя приходит из браузера и становится аргументом команды.
+# Панель передаёт имя текстовой стадии в text_stage.py после проверки по списку.
 TEXT_RUNNABLE = ("pitch", "research", "story", "script", "characters",
                  "storyboard", "audio_plan", "factcheck")
 
@@ -876,17 +880,12 @@ def balances(knowledge_dir: Path | str = Path("knowledge")) -> list[dict]:
     «ключа нет», и причина написана рядом. По балансу человек решает, хватит ли
     денег на съёмку, и выдуманное число здесь хуже отсутствующего.
     """
-    from factory.providers import is_search_provider
-
     rows = []
     for provider_name, spec in keys.PROVIDERS.items():
         row = {"provider": provider_name, "balance": None, "reason": ""}
-        # Поисковый провайдер не генерирует медиа и своего счёта в долларах не
-        # показывает: у Tavily кредиты, а не деньги. Показывать человеку
-        # трейсбек «unknown provider» вместо этого — врать о причине прочерка.
-        if is_search_provider(provider_name):
-            row["reason"] = ("поиск для проверки фактов; счёт в кредитах, "
-                             "баланс через API не отдаётся")
+        if provider_name == "Jev":
+            row["reason"] = "Проверка фактов. Лимиты и расходы указаны в кабинете TypeSafe."
+            row["console_url"] = spec["console_url"]
             rows.append(row)
             continue
         try:
@@ -1366,19 +1365,16 @@ def create_project(projects_root: Path | str, data: dict,
 # Список закрытый и живёт здесь один раз: имя роли приходит из браузера и
 # становится ключом в project.json. «Что угодно» в ключах брифа — не свобода,
 # а способ получить проект, который не читается.
-# Уровни усилия и псевдонимы моделей — из `factory/project.py`: там же, где их
-# читает конвейер. Панель их только показывает.
+# Подсказки по моделям и уровням усилия Claude Code из `factory/project.py`.
 TEXT_EFFORTS = project_text_efforts
 TEXT_MODEL_ALIASES = project_text_aliases
 
 
 def text_choice(project_dir: Path,
                 knowledge_dir: Path | str = Path("knowledge")) -> dict:
-    """Чем пишутся тексты этого проекта и из чего тут можно выбрать.
+    """Настройки проекта и подсказки для выбора модели и усилия Claude Code.
 
-    Отдельно от `model_roles`, потому что вопрос другой: там модели МЕДИА с
-    карточками, ценами и гейтом трат, здесь — движок текстовых стадий, у
-    которого ни карточки, ни цены за единицу нет. Общее только слово «модель».
+    Доступность движков и каталог моделей OpenRouter возвращает `text_engines`.
     """
     try:
         project = load_project(Path(project_dir) / "project.json")
@@ -1411,28 +1407,15 @@ MODEL_ROLES: dict[str, dict] = {
 
 
 def _checked_text_choice(choice: dict) -> dict:
-    """Проверить выбор движка текста ДО записи в бриф.
-
-    Уровень усилия и движок — закрытые списки: опечатка в них всплыла бы уже
-    внутри запущенной стадии, отказом чужой программы посреди журнала.
-    Модель остаётся свободной строкой: `claude --model` принимает и псевдоним,
-    и полное имя, и список псевдонимов у панели — подсказка, а не ограничение.
-    """
+    """Проверить выбор движка перед записью в бриф."""
     if not isinstance(choice, dict):
-        raise WebappError(f"выбор движка текста — объект, получено {choice!r}")
-
-    engine = choice.get("engine") or TEXT_ENGINES[0]
-    if engine not in TEXT_ENGINES:
-        raise WebappError(
-            f"неизвестный движок {engine!r}; известны {list(TEXT_ENGINES)}")
-
-    effort = choice.get("effort") or None
-    if effort is not None and effort not in TEXT_EFFORTS:
-        raise WebappError(
-            f"неизвестное усилие {effort!r}; известны {list(TEXT_EFFORTS)}")
-
-    model = (choice.get("model") or "").strip() or None
-    return {"engine": engine, "model": model, "effort": effort}
+        raise WebappError("выбор движка текста должен быть объектом")
+    try:
+        engine, model, effort = checked_text_choice(
+            choice.get("engine"), choice.get("model"), choice.get("effort"))
+    except ProjectError as error:
+        raise WebappError(str(error)) from None
+    return {"engine": engine or TEXT_ENGINES[0], "model": model, "effort": effort}
 
 
 def _role_current(project, role: str) -> dict:
@@ -1691,6 +1674,8 @@ def set_project_models(project_dir: Path, changes: dict,
     Записать негодную модель значит отложить отказ до момента, когда человек уже
     нажал «снимать».
     """
+    if not isinstance(changes, dict):
+        raise WebappError("выбор моделей должен быть объектом")
     project_dir = Path(project_dir)
     path = project_dir / "project.json"
     try:
@@ -1977,7 +1962,8 @@ def run_voice_samples(runner, language: str = "ru", model: str = VOICE_MODEL,
 # --- текстовые стадии ------------------------------------------------------
 
 def text_stages(project_dir: Path,
-                knowledge_dir: Path | str = Path("knowledge")) -> list[dict]:
+                knowledge_dir: Path | str = Path("knowledge"), *,
+                fact_check: dict | None = None) -> list[dict]:
     """Текстовые стадии, которые есть у жанра этого проекта.
 
     Панель не показывает кнопку того, чего в жанре не существует: у
@@ -1993,6 +1979,13 @@ def text_stages(project_dir: Path,
     except (ProjectError, GenreError, OSError, ValueError) as e:
         raise WebappError(str(e)) from None
 
+    requires_check = card.get("fact_check") == "required"
+    if requires_check and fact_check is None:
+        from factory.text.factcheck import availability
+
+        ok, reason = availability()
+        fact_check = {"available": ok, "reason": reason}
+
     rows = []
     for stage in STAGES.values():
         if stage.pipeline_stage and not stage_allowed(card, stage.pipeline_stage):
@@ -2000,16 +1993,12 @@ def text_stages(project_dir: Path,
         # Проверка фактов существует ровно там, где жанр её объявил. Показать
         # её мультфильму значило бы предложить работу, которой нет; спрятать у
         # познавательного — пообещать одобрение, которое гейт не даст.
-        if stage.requires_fact_check and card.get("fact_check") != "required":
+        if stage.requires_fact_check and not requires_check:
             continue
         # Причина недоступности приходит вместе со стадией, а не считается в
         # браузере: ответ на «почему нельзя» в продукте один, и формулирует его
         # тот же код, что отбивает запуск.
-        blocked = ""
-        if stage.requires_fact_check:
-            from factory.text.factcheck import availability
-            ok, why = availability()
-            blocked = "" if ok else why
+        blocked = fact_check["reason"] if stage.requires_fact_check and fact_check else ""
         rows.append({"id": stage.id, "label": stage.label,
                      "interactive": stage.interactive,
                      "blocked": blocked,
@@ -2020,7 +2009,7 @@ def text_stages(project_dir: Path,
 def text_engines() -> dict:
     """Чем можно писать тексты на этой машине и какие модели предложить."""
     from factory.text import catalog
-    from factory.text.engine import engine_states
+    from factory.text.codex_models import codex_models
     from factory.text.factcheck import availability
 
     models: list[dict] = []
@@ -2030,17 +2019,16 @@ def text_engines() -> dict:
     except catalog.CatalogError as e:
         problem = str(e)
 
-    # Проверка фактов — не деталь движка, а условие существования жанра: без
-    # неё познавательный сценарий не одобряется. Панель обязана сказать об этом
-    # прямо, а не молча предложить кнопку, которая откажет.
-    can_check, why_not = availability()
-    return {"engines": engine_states(), "models": models, "problem": problem,
+    engines = text_engine.engine_states()
+    can_check, why_not = availability(states=engines)
+    return {"engines": engines, "models": models, "codex_models": codex_models(), "problem": problem,
             "fact_check": {"available": can_check, "reason": why_not}}
 
 
 def run_text_stage(project_dir: Path, stage_id: str, *, request: str = "",
                    episode: str | None = None, model: str | None = None,
-                   engine: str | None = None,
+                   engine: str | None = None, effort: str | None = None,
+                   codex_override: bool = False,
                    repo_root: Path | str = Path(".")) -> dict:
     """Провести текстовую стадию: собрать промпт, спросить модель, записать файлы.
 
@@ -2051,41 +2039,56 @@ def run_text_stage(project_dir: Path, stage_id: str, *, request: str = "",
     from factory.text import stages as text_stages_mod
     from factory.text.engine import TextEngineError
 
-    if stage_id == factcheck_mod.STAGE_ID:
+    try:
+        project = load_project(Path(project_dir) / "project.json")
+        choice = checked_fact_check_choice if stage_id == FACT_CHECK_STAGE else checked_text_choice
+        engine, model, effort = choice(
+            engine, model, effort, project=project, codex_override=codex_override)
+    except (OSError, ValueError) as exc:
+        raise WebappError(str(exc)) from None
+
+    if stage_id == FACT_CHECK_STAGE:
         if not episode:
             raise WebappError("проверка фактов идёт по серии: выбери серию")
         try:
             chosen = text_engine.pick_engine(engine)
             result = factcheck_mod.run(project_dir, repo_root, episode,
-                                       engine=chosen, model=model)
+                                       engine=chosen, model=model, effort=effort)
         except (TextEngineError, factcheck_mod.FactCheckError) as e:
             raise WebappError(str(e)) from None
         return {"stage": stage_id, "engine": chosen.name, "model": model,
+                "judge": result["judge"], "judge_model": result["judge_model"],
                 "answer": result["answer"], "written": result["written"],
                 "verdict": result["verdict"]}
 
     try:
+        expected = (text_stages_mod.stage_versions(project_dir, stage_id, episode)
+                    if project.schema_version == 2 else None)
         prompt = text_stages_mod.build_prompt(
             stage_id, project_dir, repo_root, request=request, episode=episode)
-    except text_stages_mod.StageError as e:
+        if expected is not None:
+            text_stages_mod.check_stage_versions(project_dir, expected)
+    except (OSError, ManifestError, text_stages_mod.StageError) as e:
         raise WebappError(str(e)) from None
 
     try:
         chosen = text_engine.pick_engine(engine)
         answer = text_stages_mod.ask(chosen, prompt.system, prompt.user,
                                      project_dir=project_dir, stage_id=stage_id,
-                                     episode=episode, model=model)
+                                     episode=episode, model=model, effort=effort)
     except TextEngineError as e:
         raise WebappError(str(e)) from None
 
     written: list[str] = []
-    if prompt.stage.outputs:
-        try:
+    try:
+        if prompt.stage.outputs:
             files = text_stages_mod.parse_files(answer)
             written = text_stages_mod.write_files(
-                stage_id, project_dir, files, episode=episode)
-        except text_stages_mod.StageError as e:
-            raise WebappError(str(e)) from None
+                stage_id, project_dir, files, episode=episode, expected=expected)
+        elif expected is not None:
+            text_stages_mod.check_stage_versions(project_dir, expected)
+    except (OSError, ManifestError, text_stages_mod.StageError) as e:
+        raise WebappError(str(e)) from None
 
     return {"stage": stage_id, "engine": chosen.name, "model": model,
             "answer": answer, "written": written}
@@ -2094,24 +2097,38 @@ def run_text_stage(project_dir: Path, stage_id: str, *, request: str = "",
 def run_text_task(runner, projects_root: Path, project: str, stage_id: str, *,
                   request: str = "", episode: str | None = None,
                   model: str | None = None, engine: str | None = None,
+                  effort: str | None = None, codex_override: bool = False,
                   autonomous: bool = False,
                   repo_root: Path | str = Path(".")) -> dict:
     """Текстовая стадия как долгая задача сервера.
 
-    Модель думает минутами — столько же, сколько снимается отрезок. Держать это
-    во вкладке нельзя по той же причине: закрытая вкладка не должна обрывать уже
-    начатую работу, за которую платят по токенам.
+    Задача может идти несколько минут и продолжится после закрытия вкладки.
     """
-    if stage_id not in TEXT_RUNNABLE:
+    if not isinstance(stage_id, str) or stage_id not in TEXT_RUNNABLE:
         raise WebappError(
             f"неизвестная текстовая стадия {stage_id!r}; "
             f"известны: {sorted(TEXT_RUNNABLE)}")
-    if not is_safe_name(project) or (episode and not is_safe_name(episode)):
+    if not isinstance(project, str) or not is_safe_name(project) or (
+            episode is not None and (not isinstance(episode, str) or episode and not is_safe_name(episode))):
         raise WebappError("недопустимое имя проекта или серии")
+    if not isinstance(request, str):
+        raise WebappError("запрос к текстовой стадии должен быть строкой")
 
     project_dir = Path(projects_root) / project
     if not (project_dir / "project.json").is_file():
         raise WebappError(f"нет {project_dir / 'project.json'}")
+    try:
+        brief = load_project(project_dir / "project.json")
+        if stage_id == FACT_CHECK_STAGE:
+            engine, model, effort = checked_fact_check_choice(
+                engine, model, effort, project=brief, codex_override=codex_override)
+            blockers, _ = stage_problems(project_dir, stage_id, episode)
+            if blockers:
+                raise WebappError(". ".join(blockers))
+        else:
+            checked_text_choice(engine, model, effort, project=brief, codex_override=codex_override)
+    except (OSError, ValueError) as error:
+        raise WebappError(str(error)) from None
 
     scripts_dir = Path(__file__).resolve().parent.parent
     cmd = [sys.executable, str(scripts_dir / "text_stage.py"),
@@ -2122,6 +2139,10 @@ def run_text_task(runner, projects_root: Path, project: str, stage_id: str, *,
         cmd += ["--model", model]
     if engine:
         cmd += ["--engine", engine]
+    if effort:
+        cmd += ["--effort", effort]
+    if codex_override:
+        cmd.append("--codex-override")
     if request.strip():
         cmd += ["--request", request.strip()]
     if autonomous:
@@ -2133,3 +2154,93 @@ def run_text_task(runner, projects_root: Path, project: str, stage_id: str, *,
                                   "episode": episode, "stage": stage_id})
     except TaskBusyError as e:
         raise WebappError(str(e)) from None
+
+
+def reference_action(runner, project_dir: Path, payload: dict) -> dict:
+    """Мутации одного набора визуальных референсов."""
+    action = payload.get("action")
+    ref_id = payload.get("id")
+    revision = payload.get("revision")
+    if action == "delete":
+        references.delete_reference(project_dir, ref_id, revision)
+        return {"deleted": True}
+    if action == "remove_file":
+        return {"reference": references.remove_file(project_dir, ref_id, revision, payload.get("index"))}
+    if action == "update":
+        changes = {key: payload[key] for key in ("instructions", "enabled", "episode") if key in payload}
+        if not changes:
+            raise WebappError("Укажите изменившиеся поля референса.")
+        if "instructions" in changes and not isinstance(changes["instructions"], str):
+            raise WebappError("Инструкции должны быть строкой.")
+        if "enabled" in changes and type(changes["enabled"]) is not bool:
+            raise WebappError("Для активности референса укажите true или false.")
+        return {"reference": references.update_reference(project_dir, ref_id, revision, **changes)}
+    if action == "analyze":
+        return {"task": run_reference_task(
+            runner, project_dir, ref_id, revision, prompt=payload.get("prompt", ""),
+            episode=payload.get("episode"), engine=payload.get("engine"),
+            model=payload.get("model"), effort=payload.get("effort"),
+            codex_override=payload.get("codex_override", False))}
+    raise WebappError("Неизвестное действие с референсом.")
+
+
+def run_reference_task(runner, project_dir: Path, ref_id: str, revision: int, *,
+                       prompt: str = "", episode: str | None = None,
+                       engine: str | None = None, model: str | None = None,
+                       effort: str | None = None, codex_override: bool = False) -> dict:
+    """Сохранить инструкции только при успешном и не отменённом разборе."""
+    from factory.text.references import prepare_analysis
+
+    try:
+        prepared = prepare_analysis(
+            project_dir, ref_id, revision, prompt=prompt, episode=episode, engine=engine,
+            model=model, effort=effort, codex_override=codex_override, inherit_brief=True)
+    except (OSError, text_engine.TextEngineError) as error:
+        raise WebappError(str(error)) from None
+
+    started = False
+    work = None
+    try:
+        work = tempfile.TemporaryDirectory(prefix="factory-reference-analysis-")
+        directory = Path(work.name).resolve()
+        if inside(project_dir, directory):
+            raise WebappError("Для разбора нужен временный каталог вне проекта.")
+        prompt_file = directory / "prompt.txt"
+        result_file = directory / "result.txt"
+        prompt_file.write_bytes(prepared.prompt.encode("utf-8"))
+        script = Path(__file__).resolve().parents[1] / "analyze_references.py"
+        cmd = [sys.executable, str(script), "--project", str(project_dir),
+               "--id", ref_id, "--revision", str(revision), "--engine", prepared.engine_name,
+               "--prompt-file", str(prompt_file), "--result-file", str(result_file)]
+        for flag, value in (("episode", prepared.episode), ("model", prepared.model), ("effort", prepared.effort)):
+            if value is not None:
+                cmd.append(f"--{flag}={value}")
+        if codex_override:
+            cmd.append("--codex-override")
+
+        def finalize(success: bool) -> str | None:
+            try:
+                try:
+                    if not success:
+                        return None
+                    instructions = result_file.read_bytes().decode("utf-8")
+                finally:
+                    work.cleanup()
+                prepared.save(instructions)
+            except references.ReferenceError as error:
+                return str(error)
+            except (OSError, UnicodeError):
+                return "Не удалось получить или сохранить инструкции референса."
+            return None
+
+        task = runner.start(cmd, {"kind": "references", "stage": "references",
+                                  "project": project_dir.name, "episode": prepared.episode,
+                                  "reference_id": ref_id, "autonomous": False},
+                            finalize=finalize)
+        started = True
+        return task
+    except OSError:
+        raise WebappError("Не удалось запустить разбор референса.") from None
+    finally:
+        if not started and work is not None:
+            work.cleanup()

@@ -18,7 +18,7 @@ function blankPlan(episode) {
   };
 }
 
-function fakePanel({plans, edits = {}, overview = {}, history, catalog} = {}) {
+function fakePanel({plans, edits = {}, overview = {}, history, catalog, textStarted = true, checkProblem = ""} = {}) {
   const elements = new Map(), handlers = new Map(), reads = [], writes = [], messages = [];
   const veil = {hidden: true};
   const node = (id) => {
@@ -32,7 +32,7 @@ function fakePanel({plans, edits = {}, overview = {}, history, catalog} = {}) {
     },
     URLSearchParams, veil, veilBody: node("veil"),
     clearTimeout() {}, setTimeout() {},
-    state: {project, episode: "ep01", tab: "pipe"},
+    state: {project, episode: "ep01", tab: "pipe", text: {}},
     $: node, $$: (selector, root) => root?.querySelectorAll?.(selector) || [],
     esc: (value) => String(value ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"})[c]),
     money: (value) => `$${Number(value).toFixed(2)}`,
@@ -40,6 +40,9 @@ function fakePanel({plans, edits = {}, overview = {}, history, catalog} = {}) {
     closeDialog() { veil.hidden = true; },
     toast(message) { messages.push(message); },
     renderTask() {}, fitComposer() {}, factCheckBlock() { return '<div id="factcheck"></div>'; },
+    FACT_CHECK_NOTICE: "Codex + Jev. TypeSafe получает утверждения и отрывки, расходуются лимиты обоих сервисов.",
+    factCheckServiceProblem: () => checkProblem,
+    factCheckActionProblem: () => checkProblem,
     async api(route) {
       reads.push(route);
       const {pathname, searchParams} = new URL(route, "http://127.0.0.1");
@@ -59,7 +62,10 @@ function fakePanel({plans, edits = {}, overview = {}, history, catalog} = {}) {
       writes.push([route, json(payload)]);
       return {run: {run_id: "run-1", status: "active", mode: payload.mode, episodes: payload.episodes}};
     },
-    async runTextStage(stage, request, episode) { writes.push(["text-runner", {stage, request, episode}]); },
+    async runTextStage(stage, request, episode) {
+      writes.push(["text-runner", {stage, request, episode}]);
+      return textStarted;
+    },
   });
   vm.runInContext(source, scope);
   const panel = vm.runInContext("FactoryProduction", scope);
@@ -121,6 +127,77 @@ test("пустой проект показывает текстовый шаг �
   browser.node("#prompt").value = " Тема сцены ";
   await browser.click("next-text");
   assert.deepEqual(browser.writes, [["text-runner", {stage: "story", request: "Тема сцены", episode: "ep02"}]]);
+  assert.equal(browser.node("#prompt").value, "");
+});
+
+test("полный запуск сообщает об отсутствии Jev только для серий, которым нужна проверка", async () => {
+  const browser = fakePanel({checkProblem: "Задайте TYPESAFE_API_KEY.", overview: {
+    autonomy: "full", episodes: [{id: "ep01", fact_check: {passed: true}},
+      {id: "ep02", fact_check: {passed: false}}],
+  }});
+  await browser.mount();
+  await browser.panel.launch({mode: "full"});
+  assert.doesNotMatch(browser.node("#prod-quote").innerHTML, /TYPESAFE_API_KEY/);
+  assert.doesNotMatch(browser.node("#prod-quote").innerHTML, /type="submit"[^>]+disabled/);
+
+  await browser.click("estimate-episodes", {}, form({}, ["ep01", "ep02"]));
+  assert.match(browser.node("#prod-quote").innerHTML, /Codex \+ Jev/);
+  assert.match(browser.node("#prod-quote").innerHTML, /TYPESAFE_API_KEY/);
+  assert.match(browser.node("#prod-quote").innerHTML, /type="submit"[^>]+disabled/);
+  await browser.submit({}, ["ep01", "ep02"]);
+  assert.deepEqual(browser.writes, []);
+});
+
+test("текстовый шаг сохраняет черновик при ошибке и сохраняет новый ввод во время запуска", async () => {
+  const overview = {next: {kind: "text", run: "story", episode: "ep01"}};
+  const failed = fakePanel({overview, textStarted: false});
+  await failed.mount();
+  failed.node("#prompt").value = " Уточнение к сценарию ";
+  await failed.click("next-text");
+  assert.equal(failed.node("#prompt").value, " Уточнение к сценарию ");
+
+  let markStarted;
+  const textStarted = new Promise(resolve => { markStarted = resolve; });
+  const pending = fakePanel({overview, textStarted});
+  await pending.mount();
+  const prompt = pending.node("#prompt");
+  prompt.value = "Первый текст";
+  const click = pending.click("next-text");
+  prompt.value = "Следующее уточнение";
+  markStarted(true);
+  await click;
+  assert.equal(prompt.value, "Следующее уточнение");
+});
+
+test("план показывает готовность и миниатюры принятых материалов без загрузки отрезков", async () => {
+  const {plan, preview} = blankPlan("ep01");
+  const frame = "ep01/storyboard/station";
+  const shot = "ep01/segments/arrival";
+  const frameFile = "take_media/станция #1.png";
+  const portraitFile = "take_media/портрет.webp";
+  plan.shots_plan_exists = plan.audio_plan_exists = true;
+  plan.units = [
+    {item_id: frame, kind: "frame", role: "image", n: 1, status: "current", current: true, required: true,
+      selected: {file: frameFile}},
+    {item_id: shot, kind: "segment", role: "video", n: 1, status: "current", current: true, required: true,
+      media_dependencies: {start_frame: [frame]}, selected: {file: "take_media/arrival.mp4"}},
+    {item_id: "bible/characters/porter", kind: "character_ref", role: "image", character_id: "porter",
+      status: "current", current: true, required: false, selected: {file: portraitFile}},
+  ];
+  const browser = fakePanel({plans: {ep01: {plan, preview}}, edits: {characters: {porter: {name: "Проводник"}}}});
+  await browser.mount();
+
+  const html = browser.node("#prod-content").innerHTML;
+  const frameUrl = browser.panel.mediaUrl(project, frameFile);
+  const portraitUrl = browser.panel.mediaUrl(project, portraitFile);
+  assert.match(html, /<progress value="2" max="2"/);
+  assert.equal(html.split(`src="${frameUrl}"`).length - 1, 2, "Кадр виден сам по себе и в строке отрезка");
+  assert.ok(html.includes(`src="${portraitUrl}"`));
+  assert.match(html, /loading="lazy"/);
+  assert.match(html, /Проводник/);
+  assert.match(html, /data-prod="history" data-item="ep01\/segments\/arrival"/);
+  assert.doesNotMatch(html, /<(?:audio|video)\b|arrival\.mp4/);
+  assert.deepEqual(browser.writes, []);
 });
 
 test("полный прогон без планов заранее предлагает только настроенные внешние пары и поля", async () => {
@@ -256,7 +333,7 @@ test("смена набора серий отзывает старую смет�
   await browser.click("estimate-episodes", {}, form({}, ["ep01"]));
   release(blankPlan("ep02"));
   await slower;
-  assert.doesNotMatch(browser.node("#prod-quote").innerHTML, /<h3>ep02/);
+  assert.doesNotMatch(browser.node("#prod-quote").innerHTML, /Серия ep02/);
   await browser.submit({}, ["ep01"]);
   assert.deepEqual(browser.writes[0][1].episodes, ["ep01"]);
 });

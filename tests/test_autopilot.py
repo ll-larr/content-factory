@@ -47,6 +47,17 @@ def root(tmp_path, monkeypatch):
     return projects
 
 
+@pytest.fixture
+def educational(root, monkeypatch):
+    project = root / "pilot"
+    brief = {**PROJECT, "genre": "educational", "models": {**PROJECT["models"],
+             "text": {"engine": "openrouter", "model": "custom/model", "effort": "xhigh"}}}
+    (project / "project.json").write_text(json.dumps(brief, ensure_ascii=False), encoding="utf-8")
+    (project / "episodes/ep01/script.md").write_text("---\nkind: script\nstatus: draft\n---\n\nТекст.", encoding="utf-8")
+    monkeypatch.setattr("factory.text.factcheck.availability", lambda: (True, ""))
+    return root
+
+
 def done_task(stage="script", episode="ep01", status="done"):
     return {"kind": "text", "project": "pilot", "episode": episode,
             "stage": stage, "status": status, "lines": [], "autonomous": True}
@@ -87,16 +98,29 @@ def test_busy_kick_cannot_approve_before_start(root, monkeypatch):
         autopilot.kick(runner, root, "pilot")
 
 
-def test_next_stage_starts_without_a_browser(root, monkeypatch):
+def test_next_stage_starts_without_a_browser(educational, monkeypatch):
     """Шаг конвейера продолжает СЕРВЕР: вкладка может быть закрыта."""
     runner = FakeRunner()
     monkeypatch.setattr(autopilot, "next_stage",
                         lambda pdir: ("factcheck", "ep01"))
 
-    autopilot.step(runner, root, done_task(), repo_root=REPO_ROOT)
+    autopilot.step(runner, educational, done_task(), repo_root=REPO_ROOT)
 
     assert runner.started, "следующая стадия не запущена"
     assert runner.started[0]["meta"]["stage"] == "factcheck"
+    command = runner.started[0]["cmd"]
+    assert command[command.index("--engine") + 1] == "codex"
+    assert "--model" not in command and "--effort" not in command
+
+
+def test_full_run_needing_factcheck_reports_missing_jev_before_start(educational, monkeypatch):
+    runner = FakeRunner()
+    monkeypatch.setattr("factory.text.factcheck.availability", lambda: (False, "Задайте TYPESAFE_API_KEY."))
+
+    with pytest.raises(webapp.WebappError, match="TYPESAFE_API_KEY"):
+        autopilot.kick(runner, educational, "pilot")
+
+    assert runner.started == []
 
 
 def test_manual_mode_is_not_driven(root, monkeypatch):
@@ -152,16 +176,12 @@ def test_texts_are_approved_by_the_mode_itself(root, monkeypatch):
     assert ("bible/idea.md", True) in approved, "одобрено и помечено как авто"
 
 
-def test_gate_refusing_approval_does_not_stop_the_run(root, monkeypatch):
+def test_gate_refusing_approval_does_not_stop_the_run(educational, monkeypatch):
     """Сценарий без проверки фактов одобрить нельзя — и это не остановка.
 
     Следующий шаг резолвера как раз и есть проверка: живой прогон 2026-09-09
     встал именно здесь, приняв отказ гейта за отказ конвейера.
     """
-    script = root / "pilot" / "episodes" / "ep01" / "script.md"
-    script.write_text("---\nkind: script\nstatus: draft\n---\nтекст\n",
-                      encoding="utf-8")
-
     def refusing(project_dir, rel, *, auto=False):
         raise webapp.WebappError("нельзя одобрить — факты не проверены")
 
@@ -169,7 +189,7 @@ def test_gate_refusing_approval_does_not_stop_the_run(root, monkeypatch):
     monkeypatch.setattr(autopilot, "approve_artifact", refusing)
     monkeypatch.setattr(autopilot, "next_stage", lambda pdir: ("factcheck", "ep01"))
 
-    autopilot.step(runner, root, done_task(), repo_root=REPO_ROOT)
+    autopilot.step(runner, educational, done_task(), repo_root=REPO_ROOT)
 
     assert runner.started and runner.started[0]["meta"]["stage"] == "factcheck"
 

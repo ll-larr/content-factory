@@ -1,859 +1,723 @@
-"""Проверка фактов познавательного жанра: maker-checker, поиск, гейт одобрения.
+"""Фактчек, отчёты и гейты на локальных заглушках Codex и Jev."""
 
-Сети здесь нет: движок и поисковый провайдер подменяются заглушками. Проверяется
-не то, что модель умная, а то, что конвейер не выдаёт непроверенное за
-проверенное — ради этого стадия и заводилась.
-"""
 import json
 from pathlib import Path
 
 import pytest
 
 from factory import preprod
-from factory.providers import ProviderError, get_search_provider
-from factory.providers.tavily import TavilyProvider
-from factory.text import factcheck
+from factory.artifact import Artifact, load_artifact, save_artifact
+from factory.providers import ProviderError
+from factory.text import factcheck, stages
+from factory.text.engine import TextEngineError
 
 REPO = Path(__file__).resolve().parents[1]
 KNOWLEDGE = REPO / "knowledge"
+EP = "ep01"
+SCRIPT_REL = "episodes/ep01/script.md"
+REPORT_REL = "episodes/ep01/fact-check.md"
+CLAIM = "Аполлон-11 сел на Луну в 1969 году."
+WRONG_CLAIM = CLAIM.replace("1969", "1970")
+SCRIPT = f"---\nkind: script\nstatus: draft\ncharacters: []\n---\nДиктор: {CLAIM}\n"
 
-SCRIPT = """---
-kind: script
-status: draft
-characters: []
----
-Диктор: Аполлон-11 сел на Луну в 1969 году.
-"""
-
-CLAIMS_ANSWER = """Проверяемых утверждений одно.
-
-=== CLAIM ===
-утверждение: Аполлон-11 сел на Луну в 1969 году
-запрос: Apollo 11 Moon landing 1969
-=== END CLAIM ===
-"""
-
-URLS = [f"https://{host}/apollo11" for host in
-        ("nasa.gov", "esa.int", "si.edu", "britannica.com", "bbc.co.uk")]
+URLS = [f"https://{host}/history/apollo11/landing?chapter=2&lang=en" for host in
+        ("www.nasa.gov", "www.esa.int", "airandspace.si.edu", "britannica.com", "www.bbc.co.uk")]
+EXCERPTS = [
+    "Apollo 11 made its historic landing on 20 July 1969.",
+    "On July 20, 1969, the first lunar landing was accomplished on Apollo 11.",
+    "In 1969 the Apollo 11 crew successfully landed astronauts on the Moon.",
+    "The Apollo 11 lunar module landed on the Moon in July 1969.",
+    "The Eagle touched down on 20 July 1969 during the Apollo 11 mission.",
+]
 
 
-def sources(urls=URLS, number=1):
-    lines = [f"{url} | Архив {i}" for i, url in enumerate(urls)]
-    return "\n".join([f"=== SOURCES: {number} ===", *lines, "=== END SOURCES ==="])
+def evidence(urls=URLS):
+    return [{"url": url, "origin": f"Архив {i + 1}", "excerpt": EXCERPTS[i % len(EXCERPTS)]}
+            for i, url in enumerate(urls)]
 
 
-VERDICT_ANSWER = f"""=== VERDICT: passed ===
+def claims_answer(*texts, chunk=1):
+    return json.dumps({"chunk": chunk, "claims": texts}, ensure_ascii=False)
 
-=== FILE: episodes/ep01/fact-check.md ===
-| утверждение | вердикт |
-|---|---|
-| Аполлон-11 сел на Луну в 1969 | подтверждено |
-{sources()}
-=== END FILE ===
-"""
+
+def finding(number=1, original=CLAIM, *, sources=None, fix=None):
+    return {"id": number, "original": original, "fix": fix,
+            "sources": evidence() if sources is None else sources}
+
+
+def search_answer(*rows):
+    return json.dumps({"claims": rows}, ensure_ascii=False)
+
+
+CLAIMS_ANSWER = claims_answer(CLAIM)
+SEARCH_ANSWER = search_answer(finding())
+FIX_CLAIMS_ANSWER = claims_answer(WRONG_CLAIM)
+FIX_ANSWER = search_answer(finding(original=WRONG_CLAIM, fix={"old": "1970", "new": "1969"}))
 
 
 class FakeEngine:
-    """Движок без сети: отдаёт заготовленные ответы по одному на вызов."""
-    label = "фейковый движок"
+    name = "codex"
+    label = "Codex"
 
-    def __init__(self, answers, name="fake"):
-        self.name = name
-        self._answers = list(answers)
+    def __init__(self, extracts=(CLAIMS_ANSWER,), searches=(SEARCH_ANSWER,)):
+        self.extracts = iter(extracts)
+        self.searches = iter(searches)
+        self.calls = []
+
+    def _reply(self, kind, answers, system, user, model, effort):
+        self.calls.append({"kind": kind, "system": system, "user": user, "model": model, "effort": effort})
+        return next(answers)
+
+    def complete(self, system, user, *, model=None, effort=None):
+        return self._reply("extract", self.extracts, system, user, model, effort)
+
+    def complete_with_web_search(self, system, user, *, model=None, effort=None):
+        return self._reply("search", self.searches, system, user, model, effort)
+
+
+class FakeJudge:
+    model = "jev-test"
+
+    def __init__(self, choices=None):
+        self.choices = choices
         self.calls = []
 
     def available(self):
         return True
 
-    def complete(self, system, user, *, model=None, effort=None):
-        self.calls.append({"system": system, "user": user, "model": model})
-        if not self._answers:
-            raise AssertionError("движок позвали больше раз, чем ожидалось")
-        return self._answers.pop(0)
-
-
-class FakeSearch:
-    name = "fake-search"
-
-    def __init__(self, results=None, fail=False):
-        self.results = results if results is not None else [
-            {"title": "Архив", "url": url, "snippet": "20 июля 1969",
-             "score": 0.9} for url in URLS]
-        self.fail = fail
-        self.queries = []
-
-    def search(self, query, *, max_results=8):
-        self.queries.append(query)
-        if self.fail:
-            raise ProviderError("сеть отвалилась")
-        return self.results
+    def judge(self, claim, excerpts):
+        self.calls.append((claim, list(excerpts)))
+        return [{"choice": choice, "confidence": 0.9} for choice in self.choices or ["supports"] * len(excerpts)]
 
 
 @pytest.fixture
 def project(tmp_path):
-    """Познавательный проект с написанным, но неодобренным сценарием."""
     pdir = tmp_path / "познавательный"
     (pdir / "bible").mkdir(parents=True)
-    (pdir / "episodes" / "ep01").mkdir(parents=True)
+    (pdir / "episodes" / EP).mkdir(parents=True)
     (pdir / "project.json").write_text(json.dumps({
         "name": "познавательный", "type": "series", "genre": "educational",
         "theme": "космос", "episodes": 1, "episode_duration_sec": 60,
         "language": "ru",
         "models": {"image": {"model": "z_image_turbo"},
-                   "video": {"model": "vidu_q2_turbo"}},
-    }, ensure_ascii=False), encoding="utf-8")
-    (pdir / "episodes" / "ep01" / "script.md").write_text(SCRIPT, encoding="utf-8")
-    # Правила ремесла — выход этапа story: без них резолвер честно возвращает
-    # story, и до проверки фактов очередь не доходит.
-    (pdir / "bible" / "craft-notes.md").write_text(
-        "не объяснять шутки\n", encoding="utf-8")
+                   "video": {"model": "vidu_q2_turbo"}}},
+    ensure_ascii=False), encoding="utf-8")
+    (pdir / SCRIPT_REL).write_text(SCRIPT, encoding="utf-8")
+    (pdir / "bible/craft-notes.md").write_text("не объяснять шутки\n", encoding="utf-8")
     return pdir
 
 
 @pytest.fixture
-def cartoon(tmp_path):
-    """Мультфильм: проверять факты нечего и требовать её нельзя."""
-    pdir = tmp_path / "мультик"
-    (pdir / "bible").mkdir(parents=True)
-    (pdir / "episodes" / "ep01").mkdir(parents=True)
-    (pdir / "project.json").write_text(json.dumps({
-        "name": "мультик", "type": "animated_series", "audience": "6+",
-        "theme": "маяк", "episodes": 1, "episode_duration_sec": 60,
-        "language": "ru",
-        "models": {"image": {"model": "z_image_turbo"},
-                   "video": {"model": "vidu_q2_turbo"}},
-    }, ensure_ascii=False), encoding="utf-8")
-    (pdir / "episodes" / "ep01" / "script.md").write_text(SCRIPT, encoding="utf-8")
-    return pdir
+def cartoon(project):
+    path = project / "project.json"
+    card = json.loads(path.read_text(encoding="utf-8"))
+    card.pop("genre")
+    card.update(type="animated_series", audience="6+")
+    path.write_text(json.dumps(card, ensure_ascii=False), encoding="utf-8")
+    return project
 
 
-# --- поисковый провайдер ---------------------------------------------------
+def run_check(project, *, engine=None, judge=None, **options):
+    return factcheck.run(project, REPO, EP, engine=engine or FakeEngine(),
+                         judge=judge if judge is not None else FakeJudge(),
+                         log=lambda *_: None, **options)
 
-def test_tavily_shapes_results_and_hides_provider_fields(monkeypatch):
-    monkeypatch.setenv("TAVILY_API_KEY", "tvly-тест")
-    p = TavilyProvider()
-    monkeypatch.setattr(p, "_request", lambda m, u, json_body=None: {
-        "results": [{"title": "NASA", "url": "https://nasa.gov", "content": "текст",
-                     "score": 0.9, "favicon": "мусор"}]})
 
-    found = p.search("apollo 11")
+def _write_script(project, body):
+    script = load_artifact(project / SCRIPT_REL)
+    script.body = body
+    save_artifact(script)
+    return script.path
 
-    assert found == [{"title": "NASA", "url": "https://nasa.gov",
-                      "snippet": "текст", "score": 0.9}]
 
+def _bible(project):
+    for rel in ("bible/idea.md", "bible/season-arc.md"):
+        save_artifact(Artifact(project / rel, {"status": "draft"}, "текст"))
 
-def test_tavily_rejects_empty_query_before_spending_a_credit(monkeypatch):
-    monkeypatch.setenv("TAVILY_API_KEY", "tvly-тест")
-    p = TavilyProvider()
-    monkeypatch.setattr(p, "_request", lambda *a, **k: pytest.fail("сеть не нужна"))
-
-    with pytest.raises(ProviderError):
-        p.search("   ")
-
-
-def test_tavily_refuses_answer_without_results(monkeypatch):
-    """Пустой список вместо ошибки заставил бы проверяющего завалить верный факт."""
-    monkeypatch.setenv("TAVILY_API_KEY", "tvly-тест")
-    p = TavilyProvider()
-    monkeypatch.setattr(p, "_request", lambda m, u, json_body=None: {"detail": "429"})
-
-    with pytest.raises(ProviderError):
-        p.search("apollo 11")
-
-
-def test_tavily_asks_for_deep_excerpts_and_no_generated_answer(monkeypatch):
-    """Ответ самой Tavily — ещё один пересказ; источники смотрим сами."""
-    monkeypatch.setenv("TAVILY_API_KEY", "tvly-тест")
-    p = TavilyProvider()
-    sent = {}
-
-    def fake(method, url, json_body=None):
-        sent.update({"method": method, "url": url, "body": json_body})
-        return {"results": []}
-
-    monkeypatch.setattr(p, "_request", fake)
-    p.search("apollo 11")
-
-    assert sent["method"] == "POST"
-    assert sent["body"]["search_depth"] == "advanced"
-    assert sent["body"]["include_answer"] is False
-    assert sent["body"]["max_results"] >= 5
-
-
-def test_search_provider_without_key_is_unavailable(monkeypatch):
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    assert TavilyProvider().available() is False
-    with pytest.raises(ProviderError):
-        get_search_provider()
-
-
-# --- доступность -----------------------------------------------------------
-
-def test_unavailable_without_search_key_and_without_agent(monkeypatch):
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    monkeypatch.setattr("shutil.which", lambda name: None)
-
-    ok, reason = factcheck.availability()
-
-    assert ok is False
-    assert "TAVILY_API_KEY" in reason and "Claude Code" in reason
-
-
-def test_agent_can_check_without_search_key(monkeypatch):
-    """Claude Code ищет своими инструментами — отдельный ключ ему не нужен."""
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-
-    ok, _ = factcheck.availability(FakeEngine([], name="claude-code"))
-
-    assert ok is True
-
-
-def test_model_by_key_cannot_check_without_search_key(monkeypatch):
-    """У модели по ключу инструментов поиска нет: без Tavily ей нечем проверять."""
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    monkeypatch.setattr("shutil.which", lambda name: "C:/claude.exe")
-
-    ok, reason = factcheck.availability(FakeEngine([], name="openrouter"))
-
-    assert ok is False
-    assert reason
-
-
-# --- разбор ответов --------------------------------------------------------
-
-def test_parse_claims_reads_statement_and_query():
-    claims = factcheck.parse_claims(CLAIMS_ANSWER)
-    assert len(claims) == 1
-    assert claims[0].text.startswith("Аполлон-11")
-    assert claims[0].query == "Apollo 11 Moon landing 1969"
-
-
-def test_parse_claims_allows_zero_claims():
-    assert factcheck.parse_claims("проверяемых утверждений нет") == []
-
-
-def test_claim_without_query_is_an_error():
-    """Утверждение без запроса нечем проверять — пропустить его нельзя."""
-    with pytest.raises(factcheck.FactCheckError):
-        factcheck.parse_claims(
-            "=== CLAIM ===\nутверждение: земля круглая\n=== END CLAIM ===")
-
-
-def test_parse_verdict_reads_both_values():
-    assert factcheck.parse_verdict("=== VERDICT: passed ===") == "passed"
-    assert factcheck.parse_verdict("текст\n=== VERDICT: failed ===\n") == "failed"
-
-
-def test_missing_verdict_is_an_error_not_a_guess():
-    with pytest.raises(factcheck.FactCheckError):
-        factcheck.parse_verdict("всё хорошо, я проверил")
-
-
-# --- поиск между проходами -------------------------------------------------
-
-def test_failed_search_is_reported_not_swallowed():
-    claims = factcheck.parse_claims(CLAIMS_ANSWER)
-    factcheck.gather(claims, FakeSearch(fail=True), log=lambda *_: None)
-
-    assert claims[0].sources == []
-    assert "сеть отвалилась" in claims[0].error
-
-
-def test_verdict_task_carries_found_sources():
-    claims = factcheck.parse_claims(CLAIMS_ANSWER)
-    factcheck.gather(claims, FakeSearch(), log=lambda *_: None)
-
-    task = factcheck.verdict_task(claims, searched=True)
-
-    assert "https://nasa.gov/apollo11" in task
-    assert "20 июля 1969" in task
-
-
-def test_verdict_task_tells_agent_to_search_itself_when_no_excerpts():
-    claims = factcheck.parse_claims(CLAIMS_ANSWER)
-    task = factcheck.verdict_task(claims, searched=False)
-    assert "ищи сам" in task
-
-
-def test_every_claim_is_searched_without_a_cap():
-    """Потолка запросов нет (решение 2026-09-09).
-
-    Он резал не расходы, а достоверность: серия падала в `failed` не потому,
-    что факт неверен, а потому, что утверждений оказалось много.
-    """
-    claims = [factcheck.Claim(text=f"утв {i}", query=f"q{i}") for i in range(50)]
-    search = FakeSearch()
-
-    factcheck.gather(claims, search, log=lambda *_: None)
-
-    assert search.queries == [f"q{i}" for i in range(50)]
-    assert all(c.sources for c in claims)
-
-
-# --- прогон целиком --------------------------------------------------------
-
-def test_run_writes_report_and_stamps_script_hash(project):
-    engine = FakeEngine([CLAIMS_ANSWER, VERDICT_ANSWER])
-
-    result = factcheck.run(project, REPO, "ep01", engine=engine,
-                           search=FakeSearch(), log=lambda *_: None)
-
-    assert result["verdict"] == "passed"
-    report = project / "episodes" / "ep01" / "fact-check.md"
-    assert report.is_file()
-    body = report.read_text(encoding="utf-8")
-    assert "verdict: passed" in body
-    assert "script_sha:" in body
-    assert preprod.artifact_state(project, report) == "draft"
-
-
-def test_checker_never_sees_how_the_script_was_written(project):
-    """Пустой контекст: ни идеи, ни арки, ни правил ремесла в промпте нет."""
-    (project / "bible" / "idea.md").write_text(
-        "---\nstatus: approved\n---\nсекретный замысел автора\n", encoding="utf-8")
-    engine = FakeEngine([CLAIMS_ANSWER, VERDICT_ANSWER])
-
-    factcheck.run(project, REPO, "ep01", engine=engine, search=FakeSearch(),
-                  log=lambda *_: None)
-
-    for call in engine.calls:
-        assert "секретный замысел" not in call["user"]
-
-
-def test_whole_script_as_a_file_block_is_refused(project):
-    """Сценарий целиком проверяющий больше не пишет — попытка отбивается.
-
-    Он не помещается в один ответ вместе с отчётом: живой прогон 2026-09-10
-    вернул обрывок с середины, без вердикта. Правки едут парами «было → стало».
-    """
-    whole = """=== VERDICT: passed ===
-
-=== FILE: episodes/ep01/script.md ===
-Диктор: Аполлон-11 сел на Луну в 1969 году.
-=== END FILE ===
-
-=== FILE: episodes/ep01/fact-check.md ===
-исправлено: 1970 → 1969
-=== END FILE ===
-"""
-    engine = FakeEngine([CLAIMS_ANSWER, whole])
-
-    with pytest.raises(factcheck.FactCheckError, match="script.md"):
-        factcheck.run(project, REPO, "ep01", engine=engine, search=FakeSearch(),
-                      log=lambda *_: None)
-
-
-def test_verdict_without_report_is_refused(project):
-    """Вердикт без отчёта — не документ: проверить его человеку нечем."""
-    engine = FakeEngine([CLAIMS_ANSWER, """=== VERDICT: passed ===
-
-=== FILE: episodes/ep01/script.md ===
-тело
-=== END FILE ===
-"""])
-
-    with pytest.raises(factcheck.FactCheckError):
-        factcheck.run(project, REPO, "ep01", engine=engine, search=FakeSearch(),
-                      log=lambda *_: None)
-
-
-def test_run_refuses_unsafe_episode_name(project):
-    with pytest.raises(factcheck.FactCheckError):
-        factcheck.run(project, REPO, "../../секреты", engine=FakeEngine([]),
-                      search=FakeSearch(), log=lambda *_: None)
-
-
-# --- вердикт как состояние проекта ----------------------------------------
-
-def test_problem_when_check_never_ran(project):
-    assert "проверки фактов не было" in factcheck.report_problem(project, "ep01")
-
-
-def test_problem_when_verdict_failed(project):
-    engine = FakeEngine([CLAIMS_ANSWER, VERDICT_ANSWER.replace("passed", "failed")])
-    factcheck.run(project, REPO, "ep01", engine=engine, search=FakeSearch(),
-                  log=lambda *_: None)
-
-    assert "не пройдена" in factcheck.report_problem(project, "ep01")
-
-
-def test_passed_check_leaves_no_problem(project):
-    engine = FakeEngine([CLAIMS_ANSWER, VERDICT_ANSWER])
-    factcheck.run(project, REPO, "ep01", engine=engine, search=FakeSearch(),
-                  log=lambda *_: None)
-
-    assert factcheck.report_problem(project, "ep01") is None
-
-
-def test_editing_the_script_invalidates_the_check(project):
-    """«Проверено» относится к тексту, а не к имени файла."""
-    engine = FakeEngine([CLAIMS_ANSWER, VERDICT_ANSWER])
-    factcheck.run(project, REPO, "ep01", engine=engine, search=FakeSearch(),
-                  log=lambda *_: None)
-    script = project / "episodes" / "ep01" / "script.md"
-    script.write_text(SCRIPT.replace("1969", "1970"), encoding="utf-8")
-
-    assert "другой версии сценария" in factcheck.report_problem(project, "ep01")
-
-
-# --- гейты конвейера -------------------------------------------------------
 
 def _approve(path: Path, body: str) -> None:
-    """Одобренный артефакт: content_sha обязан совпасть с телом."""
-    from factory.artifact import Artifact, save_artifact
-
-    art = Artifact(path=path, meta={"status": "approved"}, body=body)
+    art = Artifact(path, {"status": "approved"}, body)
     art.meta["content_sha"] = art.sha
     save_artifact(art)
 
 
+# Доступность и входные гейты.
+
+def test_availability_requires_a_jev_key_even_with_codex(monkeypatch):
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    ok, reason = factcheck.availability(states=[{"name": "codex", "available": True}])
+    assert not ok and "TYPESAFE_API_KEY" in reason
+
+
+def test_availability_requires_codex_even_with_other_engines(monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "fixture-jev-key")
+    states = [{"name": "claude-code", "available": True}, {"name": "openrouter", "available": True},
+              {"name": "codex", "available": False, "reason": "Требуется вход."}]
+    ok, reason = factcheck.availability(states=states)
+    assert not ok and "Codex" in reason and "Требуется вход." in reason
+    states[-1]["available"] = True
+    assert factcheck.availability(states=states) == (True, "")
+
+
+def test_missing_key_blocks_before_codex_calls(project, monkeypatch):
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    engine = FakeEngine()
+    with pytest.raises(factcheck.FactCheckBlocked, match="TYPESAFE_API_KEY"):
+        factcheck.run(project, REPO, EP, engine=engine)
+    assert engine.calls == []
+    assert not (project / REPORT_REL).exists()
+
+
+def test_a_different_engine_cannot_run_factcheck(project):
+    engine = FakeEngine()
+    engine.name = "openrouter"
+    with pytest.raises(factcheck.FactCheckBlocked, match="Codex"):
+        run_check(project, engine=engine)
+    assert engine.calls == []
+
+
+def test_script_and_genre_gate(project):
+    engine = FakeEngine()
+    (project / SCRIPT_REL).unlink()
+    with pytest.raises(factcheck.FactCheckBlocked, match="сначала этап script"):
+        run_check(project, engine=engine)
+    assert engine.calls == []
+    assert any("сначала этап script" in p for p in preprod.stage_problems(project, "factcheck", EP)[0])
+
+
+def test_run_refuses_a_genre_that_does_not_check_facts(cartoon):
+    with pytest.raises(factcheck.FactCheckBlocked, match="не существует у этого жанра"):
+        run_check(cartoon)
+    assert "не существует у этого жанра" in preprod.stage_problems(cartoon, "factcheck", EP)[0][0]
+
+
+def test_run_refuses_unsafe_episode_name(project):
+    with pytest.raises(factcheck.FactCheckError, match="недопустимое имя"):
+        factcheck.run(project, REPO, "../../секреты", engine=FakeEngine(), judge=FakeJudge())
+
+
+# Codex готовит данные, оценка и запись принадлежат пайплайну.
+
+def test_run_assigns_search_to_codex_and_sends_only_excerpts_and_claim_to_jev(project, monkeypatch):
+    _bible(project)
+    (project / "bible/idea.md").write_text("секретный замысел автора", encoding="utf-8")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "LOCAL-KEY-PRIVATE-0123")
+    script = load_artifact(project / SCRIPT_REL)
+    script.meta["private_key"] = "LOCAL-KEY-PRIVATE-0123"
+    script.body += "\n\nЗаметка автора LOCAL-KEY-PRIVATE-0123. C:\\копия\\секрет.txt"
+    save_artifact(script)
+    engine, judge = FakeEngine(), FakeJudge()
+    result = run_check(project, engine=engine, judge=judge, model="codex-fixture", effort="high")
+
+    assert result["verdict"] == "passed"
+    assert result["written"] == [REPORT_REL] and result["fixes"] == 0
+    assert [call["kind"] for call in engine.calls] == ["extract", "search"]
+    for call in engine.calls:
+        for secret in ("секретный замысел", "private_key", "LOCAL-KEY-PRIVATE-0123", "секрет.txt"):
+            assert secret not in call["user"]
+        assert call["model"] == "codex-fixture" and call["effort"] == "high"
+    assert CLAIM in engine.calls[0]["user"] and CLAIM in engine.calls[1]["user"]
+    assert "Заметка автора" not in engine.calls[1]["user"]
+    assert judge.calls == [(CLAIM, EXCERPTS)]
+
+    report = load_artifact(project / REPORT_REL)
+    assert report.meta["verdict"] == "passed"
+    assert report.meta["script_sha"] == load_artifact(project / SCRIPT_REL).sha
+    assert report.body == result["answer"] and "Jev подтверждает" in report.body
+    assert preprod.artifact_state(project, project / REPORT_REL) == "draft"
+    state = factcheck.report_state(project, EP)
+    assert state["engine"] == "codex" and state["model"] == "codex-fixture"
+    assert state["judge"] == "jev" and state["judge_model"] == FakeJudge.model
+    assert state["passed"] and state["sources"] == URLS
+
+
+def test_url_with_key_is_rejected_without_leaking_to_report_or_jev(project, monkeypatch):
+    secret = "PRIVATE-KEY-0123"
+    monkeypatch.setenv("TYPESAFE_API_KEY", secret)
+    sources = evidence()
+    sources[0]["url"] += f"&key={secret}"
+    judge = FakeJudge()
+    result = run_check(project, engine=FakeEngine(searches=[search_answer(finding(sources=sources))]), judge=judge)
+    assert result["verdict"] == "failed"
+    assert judge.calls == [(CLAIM, EXCERPTS[1:])]
+    assert secret not in result["answer"]
+    assert "конфиденциальные данные" in result["answer"]
+    assert factcheck.report_sources(project, EP) == URLS[1:]
+
+
+def test_missing_codex_web_search_blocks_before_jev(project):
+    class Searchless(FakeEngine):
+        def complete_with_web_search(self, *args, **kwargs):
+            raise TextEngineError("Codex не подтвердил веб-поиск.")
+
+    judge = FakeJudge()
+    with pytest.raises(factcheck.FactCheckError, match="не подтвердил веб-поиск"):
+        run_check(project, engine=Searchless(), judge=judge)
+    assert judge.calls == []
+    assert not (project / REPORT_REL).exists()
+
+
+def test_sentence_with_pronoun_goes_to_jev_with_literal_context(project):
+    context = f"{CLAIM} Она длилась восемь дней."
+    _write_script(project, context)
+    engine = FakeEngine([claims_answer(context)], [search_answer(finding(original=context))])
+    judge = FakeJudge()
+    assert run_check(project, engine=engine, judge=judge)["verdict"] == "passed"
+    assert judge.calls == [(context, EXCERPTS)]
+
+
+def test_context_crosses_a_chunk_boundary_without_duplicate_claims(project, monkeypatch):
+    filler = "Экран остаётся тёмным, играет музыка." * 3
+    context = f"{CLAIM}\n\nОна длилась восемь дней."
+    _write_script(project, f"{filler}\n\n{context}")
+    monkeypatch.setattr(factcheck, "_CHUNK_CHARS", len(filler) + len(CLAIM) + 4)
+    engine = FakeEngine([claims_answer(context, chunk=1), claims_answer(context, chunk=2)], [
+        search_answer(finding(original=context))])
+    judge = FakeJudge()
+
+    assert run_check(project, engine=engine, judge=judge)["claims"] == 1
+    assert judge.calls == [(context, EXCERPTS)]
+    first, second = [json.loads(call["user"].partition("\n\n")[2]) for call in engine.calls[:2]]
+    assert first["after"] == "Она длилась восемь дней." and CLAIM in second["before"]
+
+
+def test_chunk_and_search_batch_limits_do_not_skip_claims(project):
+    claims = [f"У объекта номер {number} указано в каталоге." for number in range(50)]
+    _write_script(project, "\n\n".join(f"{claim}\n{('фон ' * 45)}" for claim in claims))
+
+    class ManyFacts(FakeEngine):
+        def complete(self, system, user, **kwargs):
+            part = json.loads(user.partition("\n\n")[2])
+            self.calls.append(("extract", part["chunk"]))
+            return claims_answer(*(claim for claim in claims if claim in part["body"]), chunk=part["chunk"])
+
+        def complete_with_web_search(self, system, user, **kwargs):
+            batch = json.loads(user.partition("\n\n")[2])
+            self.calls.append(("search", len(batch)))
+            return search_answer(*(finding(item["id"], item["original"]) for item in batch))
+
+    engine, judge = ManyFacts(), FakeJudge()
+    result = run_check(project, engine=engine, judge=judge)
+    assert result["verdict"] == "passed" and result["claims"] == 50
+    assert [claim for claim, _ in judge.calls] == claims
+    assert len([1 for step, _ in engine.calls if step == "extract"]) > 1
+    searches = [size for step, size in engine.calls if step == "search"]
+    assert len(searches) > 1 and sum(searches) == 50 and max(searches) < 50
+
+
+@pytest.mark.parametrize("body", [None, "Шум за кадром."])
+def test_a_script_without_facts_cannot_pass(project, body):
+    script = _write_script(project, body or "")
+    original = script.read_bytes()
+    engine, judge = FakeEngine([claims_answer()], []), FakeJudge()
+    result = run_check(project, engine=engine, judge=judge)
+    assert result["verdict"] == "failed" and result["claims"] == 0
+    assert "нет проверяемых утверждений" in result["answer"]
+    assert judge.calls == [] and not any(call["kind"] == "search" for call in engine.calls)
+    assert script.read_bytes() == original
+
+
+@pytest.mark.parametrize("invalid", [
+    "",
+    '{"chunk":1,"claims":[],"claims":[]}',
+    '{"chunk":2,"claims":[]}',
+    '{"chunk":true,"claims":[]}',
+    '{"chunk":1,"claims":["Пересказ вместо точной цитаты."]}',
+])
+def test_bad_extraction_is_refused_before_search(project, invalid):
+    engine, judge = FakeEngine([invalid], []), FakeJudge()
+    with pytest.raises(factcheck.FactCheckError):
+        run_check(project, engine=engine, judge=judge)
+    assert len(engine.calls) == 1 and judge.calls == []
+    assert not (project / REPORT_REL).exists()
+
+
+@pytest.mark.parametrize("invalid", [
+    search_answer(),
+    search_answer(finding(), finding()),
+    search_answer(finding(number=2)),
+    search_answer(finding(original="Новая формулировка без привязки к сценарию.")),
+    json.dumps({"verdict": "passed", "claims": [finding()]}),
+    "=== FILE: episodes/ep01/script.md ===\nпосторонний сценарий\n=== END FILE ===",
+])
+def test_incomplete_or_forged_codex_result_is_refused_before_jev(project, invalid):
+    engine, judge = FakeEngine(searches=[invalid]), FakeJudge()
+    with pytest.raises(factcheck.FactCheckError):
+        run_check(project, engine=engine, judge=judge)
+    assert judge.calls == []
+    assert not (project / REPORT_REL).exists()
+
+
+def test_code_fenced_json_is_supported(project):
+    engine = FakeEngine([f"```json\n{CLAIMS_ANSWER}\n```"])
+    assert run_check(project, engine=engine)["verdict"] == "passed"
+
+
+# Только решения Jev о независимых источниках идут в зачёт.
+
+@pytest.mark.parametrize("sources", [
+    [],
+    [{"url": url, "origin": f"Архив {i + 1}"} for i, url in enumerate(URLS)],
+    [{"url": url, "origin": f"Архив {i + 1}", "excerpt": url} for i, url in enumerate(URLS)],
+    evidence([f"https://site{i}.bbc.co.uk/story/landing" for i in range(5)]),
+    [{**source, "origin": "Официальный  архив!" if i % 2 else "официальный архив"}
+     for i, source in enumerate(evidence())],
+    [{**source, "excerpt": EXCERPTS[0]} for source in evidence()],
+    evidence([*URLS[:4], "https://127.0.0.1/"]),
+])
+def test_sources_without_independent_excerpts_cannot_pass(project, sources):
+    result = run_check(project, engine=FakeEngine(searches=[search_answer(finding(sources=sources))]))
+    assert result["verdict"] == "failed"
+    assert "первоисточник" in factcheck.report_problem(project, EP)
+    assert factcheck.report_state(project, EP)["verdict"] == "failed"
+
+
+def test_repeated_domain_can_supply_an_alternate_independent_origin(project):
+    sources = evidence()
+    sources[4]["origin"] = sources[0]["origin"]
+    alternate = {"url": "https://www.nasa.gov/archive/another",
+                 "origin": "Другой архив", "excerpt": "Apollo 11 reached the lunar surface in 1969."}
+    engine = FakeEngine(searches=[search_answer(finding(sources=[*sources, alternate]))])
+    result = run_check(project, engine=engine)
+    assert result["verdict"] == "passed"
+    assert result["answer"].count(" · учтён") == 5
+
+
+def test_identical_excerpt_is_checked_once_and_copies_do_not_count(project):
+    sources = evidence()
+    sources[-1]["excerpt"] = sources[0]["excerpt"]
+    judge = FakeJudge()
+    result = run_check(project, engine=FakeEngine(searches=[search_answer(finding(sources=sources))]), judge=judge)
+    assert judge.calls == [(CLAIM, EXCERPTS[:4])]
+    assert result["verdict"] == "failed"
+    assert "повтор источника" in result["answer"]
+
+
+def test_jev_marks_an_excerpt_insufficient(project):
+    judge = FakeJudge(["supports"] * 4 + ["insufficient"])
+    result = run_check(project, judge=judge)
+    assert result["verdict"] == "failed"
+    assert "4 из 5" in result["answer"] and "недостаточно сведений" in result["answer"]
+
+
+def test_a_duplicate_domain_and_origin_can_still_contradict(project):
+    sources = evidence()
+    contradiction = "Apollo 11 lunar landing is dated to a different year in this entry."
+    sources.append({**sources[0], "excerpt": contradiction})
+    judge = FakeJudge(["supports"] * 5 + ["contradicts"])
+    result = run_check(project, engine=FakeEngine(searches=[search_answer(finding(sources=sources))]), judge=judge)
+    assert judge.calls == [(CLAIM, [*EXCERPTS, contradiction])]
+    assert result["verdict"] == "failed"
+    assert "Jev обнаружил противоречие" in factcheck.report_problem(project, EP)
+    assert "Jev противоречит" in result["answer"]
+
+
+def test_a_choice_cannot_be_missing(project):
+    judge = FakeJudge(["supports"] * 4)
+    with pytest.raises(factcheck.FactCheckError, match="Jev вернул неполный ответ"):
+        run_check(project, judge=judge)
+    assert not (project / REPORT_REL).exists()
+
+
+def test_error_from_jev_keeps_existing_artifacts_and_redacts_details(project, monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "PRIVATE-KEY-0123")
+    run_check(project)
+    script = _write_script(project, WRONG_CLAIM)
+    original, prior = script.read_bytes(), (project / REPORT_REL).read_bytes()
+
+    class FailedJudge(FakeJudge):
+        def judge(self, claim, excerpts):
+            raise ProviderError(r"ограничение сервиса PRIVATE-KEY-0123 C:\private\report.txt")
+
+    engine = FakeEngine([FIX_CLAIMS_ANSWER], [FIX_ANSWER])
+    with pytest.raises(factcheck.FactCheckError, match="ограничение сервиса") as error:
+        run_check(project, engine=engine, judge=FailedJudge())
+    assert "PRIVATE-KEY-0123" not in str(error.value) and "report.txt" not in str(error.value)
+    assert script.read_bytes() == original
+    assert (project / REPORT_REL).read_bytes() == prior
+
+
+# Точечные правки и согласованность файлов.
+
+def test_applies_only_the_literal_fragment_jev_checks_and_preserves_metadata(project):
+    script = load_artifact(project / SCRIPT_REL)
+    script.body = f"Диктор: {WRONG_CLAIM}\nВторая строка цела."
+    script.meta.update(status="approved", characters=["Диктор"], approved_by="author", content_sha=script.sha)
+    save_artifact(script)
+    engine, judge = FakeEngine([FIX_CLAIMS_ANSWER], [FIX_ANSWER]), FakeJudge()
+    result = run_check(project, engine=engine, judge=judge)
+
+    assert result["verdict"] == "passed" and result["fixes"] == 1
+    assert result["written"] == [SCRIPT_REL, REPORT_REL]
+    assert judge.calls == [(CLAIM, EXCERPTS)]
+    assert WRONG_CLAIM in result["answer"] and CLAIM in result["answer"]
+    fixed = load_artifact(project / SCRIPT_REL)
+    assert fixed.body == f"Диктор: {CLAIM}\nВторая строка цела."
+    assert fixed.meta == {"kind": "script", "status": "draft", "characters": ["Диктор"]}
+    assert factcheck.report_problem(project, EP) is None
+
+
+def test_one_failed_assertion_prevents_all_fixes(project):
+    independent_claim = "Миссия длилась восемь суток."
+    script = _write_script(project, f"Диктор: {WRONG_CLAIM}\n{independent_claim}")
+    original = script.read_bytes()
+    engine = FakeEngine([claims_answer(WRONG_CLAIM, independent_claim)], [
+        search_answer(finding(original=WRONG_CLAIM, fix={"old": "1970", "new": "1969"}),
+                      finding(2, independent_claim, sources=evidence()[:4]))])
+    result = run_check(project, engine=engine)
+    assert result["verdict"] == "failed" and result["fixes"] == 0
+    assert "Утверждение 2" in factcheck.report_problem(project, EP)
+    assert script.read_bytes() == original
+
+
+@pytest.mark.parametrize("old,new,problem", [
+    ("1971", "1969", "1971"),
+    ("1970", " ", "без точного"),
+    ("1970", "1970", "совпадают"),
+])
+def test_invalid_proposed_replacement_never_reaches_jev(project, old, new, problem):
+    script = _write_script(project, WRONG_CLAIM)
+    original = script.read_bytes()
+    engine = FakeEngine([FIX_CLAIMS_ANSWER], [search_answer(
+        finding(original=WRONG_CLAIM, fix={"old": old, "new": new}))])
+    judge = FakeJudge()
+    with pytest.raises(factcheck.FactCheckError, match=problem):
+        run_check(project, engine=engine, judge=judge)
+    assert judge.calls == []
+    assert script.read_bytes() == original
+
+
+def test_ambiguous_source_fragment_is_rejected(project):
+    _write_script(project, f"{WRONG_CLAIM}\n{WRONG_CLAIM}")
+    with pytest.raises(factcheck.FactCheckError, match="неоднозначно"):
+        run_check(project, engine=FakeEngine([FIX_CLAIMS_ANSWER], [FIX_ANSWER]))
+
+
+def test_correction_is_verified_in_every_claim_which_contains_it(project):
+    second = f"{WRONG_CLAIM} Миссия длилась восемь суток."
+    _write_script(project, second)
+    engine = FakeEngine([claims_answer(WRONG_CLAIM, second)], [
+        search_answer(finding(original=WRONG_CLAIM, fix={"old": "1970", "new": "1969"}), finding(2, second))])
+    judge = FakeJudge()
+    assert run_check(project, engine=engine, judge=judge)["verdict"] == "passed"
+    assert judge.calls == [(CLAIM, EXCERPTS), (second.replace("1970", "1969"), EXCERPTS)]
+
+
+def test_author_changes_in_v1_during_jev_are_never_overwritten(project):
+    script = _write_script(project, WRONG_CLAIM)
+    before = run_check(project, engine=FakeEngine([FIX_CLAIMS_ANSWER], [FIX_ANSWER]), judge=FakeJudge(["insufficient"] * 5))
+    assert before["verdict"] == "failed"
+    prior = (project / REPORT_REL).read_bytes()
+
+    class LateJudge(FakeJudge):
+        def judge(self, claim, excerpts):
+            art = load_artifact(script)
+            art.meta["characters"] = ["Правки автора"]
+            save_artifact(art)
+            return super().judge(claim, excerpts)
+
+    with pytest.raises(factcheck.FactCheckError, match="изменились"):
+        run_check(project, engine=FakeEngine([FIX_CLAIMS_ANSWER], [FIX_ANSWER]), judge=LateJudge())
+    assert (project / REPORT_REL).read_bytes() == prior
+    assert load_artifact(script).body == WRONG_CLAIM
+    assert load_artifact(script).meta["characters"] == ["Правки автора"]
+
+
+# Состояние отчёта, одобрение и панель.
+
+def test_problem_when_check_never_ran(project):
+    problem = factcheck.report_problem(project, EP)
+    assert "проверки фактов не было" in problem
+    assert "python " not in problem and "text_stage" not in problem
+    state = factcheck.report_state(project, EP)
+    assert state["exists"] is False and state["passed"] is False and state["sources"] == []
+
+
+@pytest.mark.parametrize("edit", ["body", "frontmatter"])
+def test_editing_the_script_invalidates_the_check(project, edit):
+    run_check(project)
+    script = load_artifact(project / SCRIPT_REL)
+    if edit == "body":
+        script.body = WRONG_CLAIM
+    else:
+        script.meta["characters"] = ["Другой диктор"]
+    save_artifact(script)
+    assert "другой версии сценария" in factcheck.report_problem(project, EP)
+
+
+def test_edited_report_cannot_permit_approval(project):
+    run_check(project)
+    path = project / REPORT_REL
+    path.write_text(path.read_text(encoding="utf-8").replace(URLS[0], "https://other.org"), encoding="utf-8")
+    assert "отчёт изменён" in factcheck.report_problem(project, EP)
+
+
+def test_failed_report_cannot_be_approved_by_editing_its_verdict(project):
+    run_check(project, judge=FakeJudge(["insufficient"] * 5))
+    path = project / REPORT_REL
+    path.write_text(path.read_text(encoding="utf-8").replace("verdict: failed", "verdict: passed"), encoding="utf-8")
+    assert "отчёт изменён" in factcheck.report_problem(project, EP)
+
+
+def test_legacy_report_remains_visible_but_cannot_permit_approval(project, capsys):
+    import factory_cli_entry as fc
+
+    body = ("NASA — https://nasa.gov/a, ESA — (https://esa.int/b).\n"
+            "Снова https://nasa.gov/a, javascript:alert(1), data:text/html,x.")
+    report = Artifact(project / REPORT_REL,
+                      {"verdict": "passed", "script_sha": load_artifact(project / SCRIPT_REL).sha}, body)
+    report.meta["evidence_sha"] = report.sha
+    save_artifact(report)
+    _bible(project)
+
+    state = factcheck.report_state(project, EP)
+    assert state["exists"] and state["verdict"] == "passed" and not state["passed"]
+    assert "заново" in state["problem"] and "Jev" in state["problem"]
+    assert state["sources"] == ["https://nasa.gov/a", "https://esa.int/b"]
+
+    assert fc.main(["approve", "--project", str(project), SCRIPT_REL]) == 3
+    assert "Jev" in capsys.readouterr().out
+
 
 def test_cartoon_never_needs_a_fact_check(cartoon):
-    assert preprod.fact_check_problem(cartoon, "ep01") is None
+    assert preprod.fact_check_problem(cartoon, EP) is None
 
 
 def test_changing_working_directory_does_not_remove_required_check(project, monkeypatch):
     monkeypatch.chdir(project.parent)
-    assert preprod.fact_check_problem(project, "ep01")
+    assert preprod.fact_check_problem(project, EP)
 
 
 def test_educational_script_stage_lists_the_check_as_its_own_work(project):
-    blockers, own_work = preprod.stage_problems(project, "script", "ep01")
-
-    # Ненаписанная библия — чужой вход и настоящий блокер; непроверенные факты —
-    # работа самого этапа script, и путать эти два списка нельзя (U-11).
+    blockers, own_work = preprod.stage_problems(project, "script", EP)
     assert any("проверки фактов не было" in p for p in own_work)
     assert not any("проверки фактов" in p for p in blockers)
 
 
 def test_storyboard_is_blocked_until_facts_are_checked(project):
-    blockers, _ = preprod.stage_problems(project, "storyboard", "ep01")
+    blockers, _ = preprod.stage_problems(project, "storyboard", EP)
     assert any("проверк" in p for p in blockers)
 
 
 def test_research_comes_before_everything_for_this_genre(project):
-    """У познавательного жанра исследование — первая фаза, и резолвер
-    начинает с неё, а не с идеи."""
     assert preprod.next_stage(project) == ("research", None)
 
 
-def test_next_stage_sends_written_script_to_the_check(project):
+def test_next_stage_waits_for_story_approval(project):
     _approve(project / "research.md", "источники")
     for rel in ("bible/idea.md", "bible/season-arc.md", "bible/style-guide.md"):
-        path = project / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("---\nstatus: draft\n---\nтекст\n", encoding="utf-8")
-
-    # Пока библия не одобрена, очередь у неё — проверка ждёт своей очереди.
+        save_artifact(Artifact(project / rel, {"status": "draft"}, "текст"))
     assert preprod.next_stage(project) == ("story", None)
 
 
 def test_next_stage_prefers_factcheck_over_rewriting_the_script(project, monkeypatch):
     _approve(project / "research.md", "источники")
     monkeypatch.setattr(preprod, "artifact_state",
-                        lambda pdir, path: "approved"
-                        if "script.md" not in str(path) else "draft")
-
-    assert preprod.next_stage(project) == ("factcheck", "ep01")
+                        lambda pdir, path: "approved" if "script.md" not in str(path) else "draft")
+    assert preprod.next_stage(project) == ("factcheck", EP)
 
 
-def test_factcheck_stage_gate_needs_a_script(project):
-    (project / "episodes" / "ep01" / "script.md").unlink()
-
-    blockers, _ = preprod.stage_problems(project, "factcheck", "ep01")
-
-    assert any("сначала этап script" in p for p in blockers)
-
-
-def test_factcheck_stage_does_not_exist_for_a_cartoon(cartoon):
-    blockers, _ = preprod.stage_problems(cartoon, "factcheck", "ep01")
-    assert any("не существует у этого жанра" in p for p in blockers)
-
-
-def test_factcheck_gate_open_after_a_passed_check(project, monkeypatch):
-    monkeypatch.setenv("TAVILY_API_KEY", "tvly-тест")
-    engine = FakeEngine([CLAIMS_ANSWER, VERDICT_ANSWER])
-    factcheck.run(project, REPO, "ep01", engine=engine, search=FakeSearch(),
-                  log=lambda *_: None)
-
-    assert preprod.stage_gate(project, "factcheck", "ep01") == []
-
-
-# --- одобрение сценария ----------------------------------------------------
-
-def _bible(project):
-    """Зависимости сценария: без них approve откажет по другой причине."""
-    for rel in ("bible/idea.md", "bible/season-arc.md"):
-        path = project / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("---\nstatus: draft\n---\nтекст\n", encoding="utf-8")
+def test_factcheck_gate_opens_after_a_passed_check(project, monkeypatch):
+    monkeypatch.setattr(factcheck, "availability", lambda **_: (True, ""))
+    run_check(project)
+    assert preprod.stage_gate(project, "factcheck", EP) == []
 
 
 def test_approve_refuses_an_unchecked_educational_script(project, capsys):
-    """Одна дверь, один замок: approve — единственное место, ставящее approved."""
     import factory_cli_entry as fc
+
     _bible(project)
-
-    code = fc.main(["approve", "--project", str(project),
-                    "episodes/ep01/script.md"])
-
-    assert code == 3
-    assert "факты не проверены" in capsys.readouterr().out
-    assert preprod.artifact_state(project, project / "episodes/ep01/script.md") \
-        == "draft"
+    assert fc.main(["approve", "--project", str(project), SCRIPT_REL]) == 3
+    output = capsys.readouterr().out
+    assert "факты не проверены" in output and "text_stage" in output
+    assert preprod.artifact_state(project, project / SCRIPT_REL) == "draft"
 
 
 def test_approve_passes_after_a_successful_check(project):
     import factory_cli_entry as fc
+
     _bible(project)
-    factcheck.run(project, REPO, "ep01",
-                  engine=FakeEngine([CLAIMS_ANSWER, VERDICT_ANSWER]),
-                  search=FakeSearch(), log=lambda *_: None)
-
-    code = fc.main(["approve", "--project", str(project),
-                    "episodes/ep01/script.md"])
-
-    assert code == 0
-    assert preprod.artifact_state(project, project / "episodes/ep01/script.md") \
-        == "approved"
+    run_check(project)
+    assert fc.main(["approve", "--project", str(project), SCRIPT_REL]) == 0
+    assert preprod.artifact_state(project, project / SCRIPT_REL) == "approved"
+    assert factcheck.report_problem(project, EP) is None
 
 
 def test_approve_of_a_cartoon_script_is_untouched(cartoon):
-    """Жанру без проверки фактов новая дверь ничего не закрывает."""
     import factory_cli_entry as fc
+
     _bible(cartoon)
-
-    assert fc.main(["approve", "--project", str(cartoon),
-                    "episodes/ep01/script.md"]) == 0
+    assert fc.main(["approve", "--project", str(cartoon), SCRIPT_REL]) == 0
 
 
-# --- панель ----------------------------------------------------------------
-
-def test_panel_shows_the_check_only_where_the_genre_demands_it(project, cartoon):
+def test_panel_shows_the_check_only_where_the_genre_demands_it(project, monkeypatch):
     from factory import webapp
 
+    monkeypatch.setattr(factcheck, "availability", lambda **_: (True, ""))
     assert "factcheck" in {s["id"] for s in webapp.text_stages(project, KNOWLEDGE)}
-    assert "factcheck" not in {s["id"]
-                               for s in webapp.text_stages(cartoon, KNOWLEDGE)}
 
 
 def test_panel_says_why_the_check_is_unavailable(project, monkeypatch):
-    """Кнопка, которая молча откажет, хуже кнопки с причиной."""
     from factory import webapp
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    monkeypatch.setattr("shutil.which", lambda name: None)
 
-    row = next(s for s in webapp.text_stages(project, KNOWLEDGE)
-               if s["id"] == "factcheck")
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.setattr(factcheck, "engine_states", lambda: [{"name": "codex", "available": True}])
+    row = next(s for s in webapp.text_stages(project, KNOWLEDGE) if s["id"] == "factcheck")
+    assert "TYPESAFE_API_KEY" in row["blocked"]
 
-    assert "TAVILY_API_KEY" in row["blocked"]
-
-
-# --- панель показывает проверку -------------------------------------------
 
 def test_panel_block_absent_for_a_genre_that_does_not_check(cartoon, monkeypatch):
-    """Пустой блок на экране мультфильма — обещание работы, которой не будет."""
     from factory import webapp
-    monkeypatch.chdir(cartoon.parent)
 
-    view = webapp.project_overview(cartoon, KNOWLEDGE)
-    assert view["episodes"][0]["fact_check"] is None
+    monkeypatch.chdir(cartoon.parent)
+    assert webapp.project_overview(cartoon, KNOWLEDGE)["episodes"][0]["fact_check"] is None
+    assert "factcheck" not in {s["id"] for s in webapp.text_stages(cartoon, KNOWLEDGE)}
 
 
 def test_panel_block_repeats_the_gate_verbatim(project, monkeypatch):
-    """Панель и approve обязаны называть одну причину: два ответа об одном
-    состоянии человек прочитает как ошибку панели."""
-    from factory import webapp
-    monkeypatch.chdir(project.parent)
-
-    view = webapp.project_overview(project, KNOWLEDGE)
-    block = view["episodes"][0]["fact_check"]
-
-    # Сравниваем с `report_problem` — тем самым источником, к которому сводится
-    # и `preprod.fact_check_problem`, которым отказывает approve. Звать сам
-    # `fact_check_problem` здесь нельзя: он читает карточки жанров от текущего
-    # каталога, а тест в него и чдирит.
-    assert block["passed"] is False
-    assert block["problem"] == factcheck.report_problem(project, "ep01")
-
-
-def test_panel_block_after_a_passed_check(project, monkeypatch):
     from factory import webapp
 
-    factcheck.run(project, REPO, "ep01",
-                  engine=FakeEngine([CLAIMS_ANSWER, VERDICT_ANSWER]),
-                  search=FakeSearch(), log=lambda *_: None)
     monkeypatch.chdir(project.parent)
-
     block = webapp.project_overview(project, KNOWLEDGE)["episodes"][0]["fact_check"]
-    assert block["passed"] is True
-    assert block["verdict"] == "passed"
-    assert block["claims"] == 1
-    assert block["report"] == "episodes/ep01/fact-check.md"
+    assert block["passed"] is False
+    assert block["problem"] == factcheck.report_problem(project, EP)
 
 
-def test_sources_are_collected_without_duplicates(project):
-    report = project / "episodes" / "ep01" / "fact-check.md"
-    report.parent.mkdir(parents=True, exist_ok=True)
-    report.write_text(
-        "---\nkind: fact-check\nstatus: draft\n---\n"
-        "NASA — https://nasa.gov/a, ESA — (https://esa.int/b).\n"
-        "Снова https://nasa.gov/a\n", encoding="utf-8")
+def test_panel_shows_result_and_judge_after_a_passed_check(project):
+    from factory import webapp
 
-    assert factcheck.report_sources(project, "ep01") == [
-        "https://nasa.gov/a", "https://esa.int/b"]
+    run_check(project)
+    block = webapp.project_overview(project, KNOWLEDGE)["episodes"][0]["fact_check"]
+    assert block["passed"] is True and block["verdict"] == "passed"
+    assert block["claims"] == 1 and block["report"] == REPORT_REL
+    assert block["judge"] == "jev" and block["judge_model"] == FakeJudge.model
 
-
-def test_only_http_links_leave_the_report(project):
-    """Ссылки пишет модель. `javascript:` в разметке панели — не источник."""
-    report = project / "episodes" / "ep01" / "fact-check.md"
-    report.parent.mkdir(parents=True, exist_ok=True)
-    report.write_text(
-        "---\nkind: fact-check\nstatus: draft\n---\n"
-        "javascript:alert(1) и data:text/html,x и https://nasa.gov/ok\n",
-        encoding="utf-8")
-
-    assert factcheck.report_sources(project, "ep01") == ["https://nasa.gov/ok"]
-
-
-def test_report_state_of_a_missing_report_is_not_an_error(project):
-    state = factcheck.report_state(project, "ep01")
-
-    assert state["exists"] is False
-    assert state["passed"] is False
-    assert state["sources"] == []
-
-
-def test_state_message_carries_no_terminal_command(project):
-    """У терминала и панели разные лекарства от одной болезни: команда посреди
-    панели читалась бы как «иди в другое место», при том что кнопка рядом."""
-    assert "python " not in factcheck.report_problem(project, "ep01")
-    assert "text_stage" not in factcheck.report_problem(project, "ep01")
-
-
-def test_cli_refusal_still_names_the_command(project, capsys):
-    """CLI обязан сказать, чем чинить: там кнопки нет."""
-    import factory_cli_entry as fc
-    _bible(project)
-
-    fc.main(["approve", "--project", str(project), "episodes/ep01/script.md"])
-
-    out = capsys.readouterr().out
-    assert "text_stage.py" in out and "--stage factcheck" in out
-
-
-def test_run_refuses_before_the_engine_when_there_is_no_script(project):
-    """Гейт стоит ВНУТРИ run: путей запуска два, и забыть его на одном нельзя."""
-    (project / "episodes" / "ep01" / "script.md").unlink()
-    # Пустой список ответов: позови эта ветка движок — тест упадёт на нём.
-    engine = FakeEngine([])
-
-    with pytest.raises(factcheck.FactCheckBlocked) as e:
-        factcheck.run(project, REPO, "ep01", engine=engine,
-                      search=FakeSearch(), log=lambda *_: None)
-
-    assert "сначала этап script" in str(e.value)
-    assert engine.calls == []
-
-
-def test_run_refuses_a_genre_that_does_not_check_facts(cartoon):
-    with pytest.raises(factcheck.FactCheckBlocked):
-        factcheck.run(cartoon, REPO, "ep01", engine=FakeEngine([]),
-                      search=FakeSearch(), log=lambda *_: None)
-
-
-def test_blocked_is_a_factcheck_error(project):
-    """Старые обработчики ловят FactCheckError — отказ гейта им не проскочит."""
-    assert issubclass(factcheck.FactCheckBlocked, factcheck.FactCheckError)
-
-
-def test_missing_verdict_error_quotes_the_answer(project):
-    """Чёрный ящик: без хвоста ответа не отличить сломанную модель от пустой серии."""
-    with pytest.raises(factcheck.FactCheckError) as e:
-        factcheck.parse_verdict("проверять нечего: сценария нет")
-
-    assert "проверять нечего: сценария нет" in str(e.value)
-
-
-def test_empty_answer_is_named_as_empty():
-    with pytest.raises(factcheck.FactCheckError) as e:
-        factcheck.parse_verdict("")
-    assert "ответ пуст" in str(e.value)
-
-
-# --- панель ----------------------------------------------------------------
 
 def test_panel_hides_the_button_when_there_is_nothing_to_check(project):
-    """Панель обязана молчать о работе, которую сервер тут же отобьёт."""
     from factory import webapp
 
-    (project / "episodes" / "ep01" / "script.md").unlink()
-    block = webapp._fact_check_block(project, "ep01", KNOWLEDGE)
-
+    (project / SCRIPT_REL).unlink()
+    block = webapp._fact_check_block(project, EP, KNOWLEDGE)
     assert any("сначала этап script" in b for b in block["blockers"])
 
 
-def test_panel_offers_the_check_when_the_script_is_written(project, monkeypatch):
+def test_panel_offers_the_check_when_the_script_is_written(project):
     from factory import webapp
 
-    monkeypatch.setenv("TAVILY_API_KEY", "tvly-тест")
-    block = webapp._fact_check_block(project, "ep01", KNOWLEDGE)
-
-    assert block["blockers"] == []
-    assert block["passed"] is False
+    block = webapp._fact_check_block(project, EP, KNOWLEDGE)
+    assert block["blockers"] == [] and block["passed"] is False
 
 
 def test_panel_run_refuses_without_a_script(project, monkeypatch):
     from factory import webapp
 
-    (project / "episodes" / "ep01" / "script.md").unlink()
-    monkeypatch.setattr(webapp.text_engine, "pick_engine",
-                        lambda preferred=None: FakeEngine([]))
-
-    with pytest.raises(webapp.WebappError) as e:
-        webapp.run_text_stage(project, "factcheck", episode="ep01",
-                              repo_root=REPO)
-
-    assert "сначала этап script" in str(e.value)
+    (project / SCRIPT_REL).unlink()
+    monkeypatch.setattr(webapp.text_engine, "pick_engine", lambda preferred=None: FakeEngine())
+    with pytest.raises(webapp.WebappError, match="сначала этап script"):
+        webapp.run_text_stage(project, "factcheck", episode=EP, repo_root=REPO)
 
 
-# --- точечные правки вместо целого сценария (2026-09-10) -------------------
-
-FIX_ANSWER = f"""=== VERDICT: passed ===
-
-=== FIX ===
---- было ---
-Аполлон-11 сел на Луну в 1970 году.
---- стало ---
-Аполлон-11 сел на Луну в 1969 году.
-=== END FIX ===
-
-=== FILE: episodes/ep01/fact-check.md ===
-исправлено: 1970 → 1969
-{sources()}
-=== END FILE ===
-"""
-
-
-@pytest.mark.parametrize("search,claims,answer", [
-    (FakeSearch([]), CLAIMS_ANSWER, VERDICT_ANSWER),
-    (FakeSearch(fail=True), CLAIMS_ANSWER, VERDICT_ANSWER),
-    (FakeSearch(), "", VERDICT_ANSWER),
-    (FakeSearch(), CLAIMS_ANSWER * 2, VERDICT_ANSWER),
-    (FakeSearch(), CLAIMS_ANSWER, VERDICT_ANSWER.replace(sources(), "")),
-    (FakeSearch(), CLAIMS_ANSWER, VERDICT_ANSWER.replace(URLS[0], URLS[1])),
-    (FakeSearch(), CLAIMS_ANSWER, VERDICT_ANSWER.replace("Архив 0", "архив 1")),
-    (FakeSearch(), CLAIMS_ANSWER, VERDICT_ANSWER.replace(URLS[0], "https://other.org")),
-])
-def test_model_cannot_pass_without_evidence_for_each_claim(project, search, claims, answer):
-    result = factcheck.run(project, REPO, "ep01", engine=FakeEngine([claims, answer]),
-                           search=search, log=lambda *_: None)
-    assert result["verdict"] == "failed"
-    state = factcheck.report_state(project, "ep01")
-    assert not state["passed"] and state["verdict"] == "failed"
-    assert "источник" in state["problem"]
-
-
-@pytest.mark.parametrize("urls,expected", [
-    (URLS, "passed"),
-    ([f"https://{i}.bbc.co.uk/story" for i in range(5)], "failed"),
-    ([*URLS[:4], "https://127.0.0.1/"], "failed"),
-])
-def test_agent_search_checks_distinct_domains(project, monkeypatch, urls, expected):
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    answer = VERDICT_ANSWER.replace(sources(), sources(urls))
-    engine = FakeEngine([CLAIMS_ANSWER, answer], name="claude-code")
-    result = factcheck.run(project, REPO, "ep01", engine=engine, log=lambda *_: None)
-    assert result["verdict"] == expected
-
-
-def test_unverified_corrections_never_modify_the_script(project):
-    script = project / "episodes/ep01/script.md"
-    original = SCRIPT.replace("1969", "1970")
-    script.write_text(original, encoding="utf-8")
-    result = factcheck.run(project, REPO, "ep01", engine=FakeEngine([CLAIMS_ANSWER, FIX_ANSWER]),
-                           search=FakeSearch([]), log=lambda *_: None)
-    assert script.read_text(encoding="utf-8") == original
-    assert result["fixes"] == 0
-
-
-def test_edited_or_legacy_report_no_longer_permits_approval(project):
-    factcheck.run(project, REPO, "ep01", engine=FakeEngine([CLAIMS_ANSWER, VERDICT_ANSWER]),
-                  search=FakeSearch(), log=lambda *_: None)
-    report = project / factcheck.report_rel("ep01")
-    report.write_text(report.read_text(encoding="utf-8").replace(URLS[0], "https://other.org"),
-                      encoding="utf-8")
-    assert factcheck.report_problem(project, "ep01")
-
-
-def test_fixes_are_parsed_as_pairs():
-    fixes = factcheck.parse_fixes(FIX_ANSWER)
-    assert len(fixes) == 1
-    assert fixes[0].old.strip().endswith("1970 году.")
-    assert fixes[0].new.strip().endswith("1969 году.")
-
-
-def test_fix_without_a_half_is_an_error():
-    """Правка без «стало» нечего применять, а молча пропустить — соврать."""
-    with pytest.raises(factcheck.FactCheckError):
-        factcheck.parse_fixes(
-            "=== FIX ===\n--- было ---\nчто-то\n=== END FIX ===")
-
-
-def test_fixes_apply_pointwise_and_keep_frontmatter(project):
-    """Меняется только названный фрагмент; состав серии остаётся на месте."""
-    script = project / "episodes" / "ep01" / "script.md"
-    script.write_text(
-        "---\nkind: script\nstatus: draft\ncharacters: [Диктор]\n---\n"
-        "Диктор: Аполлон-11 сел на Луну в 1970 году.\nВторая строка цела.\n",
-        encoding="utf-8")
-
-    factcheck.apply_fixes(project, "ep01", factcheck.parse_fixes(FIX_ANSWER))
-
-    body = script.read_text(encoding="utf-8")
-    assert "1969" in body and "1970" not in body
-    assert "characters:" in body and "Диктор" in body
-    assert "Вторая строка цела." in body
-
-
-def test_fragment_not_found_is_refused_by_name(project):
-    """Не найден — отказ с самим фрагментом: гадать, что имелось в виду, нельзя."""
-    fixes = factcheck.parse_fixes(FIX_ANSWER)
-
-    with pytest.raises(factcheck.FactCheckError) as e:
-        factcheck.apply_fixes(project, "ep01", fixes)
-
-    assert "1970" in str(e.value)
-
-
-def test_ambiguous_fragment_is_refused(project):
-    """Фрагмент встречается дважды — какой из них правят, неизвестно."""
-    script = project / "episodes" / "ep01" / "script.md"
-    script.write_text(
-        "---\nkind: script\nstatus: draft\n---\n"
-        "Аполлон-11 сел на Луну в 1970 году.\n"
-        "Аполлон-11 сел на Луну в 1970 году.\n", encoding="utf-8")
-
-    with pytest.raises(factcheck.FactCheckError, match="неоднозначна"):
-        factcheck.apply_fixes(project, "ep01", factcheck.parse_fixes(FIX_ANSWER))
-
-
-def test_run_applies_fixes_end_to_end(project):
-    """Проверяющий больше НЕ переписывает сценарий целиком.
-
-    Сценарий получасовой серии — 68 КБ; вместе с отчётом он не помещается в один
-    ответ модели, и живой прогон 2026-09-10 получил обрывок с середины, без
-    вердикта. Правки едут точечными парами «было → стало».
-    """
-    script = project / "episodes" / "ep01" / "script.md"
-    script.write_text(
-        "---\nkind: script\nstatus: draft\ncharacters: []\n---\n"
-        "Диктор: Аполлон-11 сел на Луну в 1970 году.\n", encoding="utf-8")
-    engine = FakeEngine([CLAIMS_ANSWER, FIX_ANSWER])
-
-    result = factcheck.run(project, REPO, "ep01", engine=engine,
-                           search=FakeSearch(), log=lambda *_: None)
-
-    assert result["verdict"] == "passed"
-    assert result["fixes"] == 1
-    assert "1969" in script.read_text(encoding="utf-8")
+def test_v1_snapshot_covers_exactly_script_and_report(project):
+    snapshot = stages.stage_versions(project, "factcheck", EP)
+    assert set(snapshot) == {SCRIPT_REL, REPORT_REL}
+    assert len(snapshot[SCRIPT_REL]) == 64 and snapshot[REPORT_REL] is None

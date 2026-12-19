@@ -1,77 +1,177 @@
 <!doctype html>
-<html lang="ru">
+<html lang="ru" data-astryx-theme="neutral" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Пульт конвейера</title>
+<meta name="theme-color" content="#ffffff">
+<title>Content Factory · Студия</title>
+<script src="/theme.js"></script>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="/astryx/fonts/onest-cyrillic-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/astryx/theme.css">
+<link rel="stylesheet" href="/astryx/fonts.css">
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/production.css">
+<link rel="stylesheet" href="/references.css">
 </head>
 <body>
 
-<aside class="rail">
-  <div class="mark"><b>ПУЛЬТ</b><span>content-factory</span></div>
+<aside class="rail" id="rail" aria-label="Проекты и балансы">
+  <span class="sr-only" tabindex="0" data-focus-guard="start"></span>
+  <div class="rail-header">
+    <div class="mark">
+      <img src="/favicon.svg" width="36" height="36" alt="">
+      <span>Content Factory</span>
+    </div>
+    <button class="icon-btn rail-close" id="rail-close" type="button" aria-label="Закрыть меню">
+      <span data-icon="x" aria-hidden="true"></span>
+    </button>
+  </div>
 
   <div class="rail-scroll">
-    <div class="rail-block">
-      <div class="eyebrow">Проект</div>
+    <section class="rail-block" aria-labelledby="projects-label">
+      <h2 class="rail-heading" id="projects-label">Проекты</h2>
+      <button class="proj new" id="new-project" type="button">
+        <span data-icon="plus" aria-hidden="true"></span> Новый проект
+      </button>
       <div id="projects"></div>
-    </div>
-    <div class="rail-block" id="ladder-block">
-      <div class="eyebrow">Стадии</div>
+    </section>
+    <section class="rail-block" id="ladder-block" aria-labelledby="ladder-label" hidden>
+      <h2 class="rail-heading" id="ladder-label">Производство</h2>
       <div id="ladder"></div>
-    </div>
+    </section>
   </div>
 
-  <div class="balances">
+  <section class="balances" aria-labelledby="balances-label">
     <div class="bal-head">
-      <span class="eyebrow">Балансы</span>
-      <button class="linkish" id="refresh-balances" title="Спросить провайдеров заново">обновить</button>
+      <h2 class="rail-heading" id="balances-label">
+        <span data-icon="wallet" aria-hidden="true"></span> Балансы
+      </h2>
+      <button class="icon-btn" id="refresh-balances" type="button"
+        aria-label="Обновить балансы" title="Обновить балансы">
+        <span data-icon="refresh-cw" data-size="15" aria-hidden="true"></span>
+      </button>
     </div>
-    <div id="balances"></div>
-    <div class="budget" id="budget"></div>
-  </div>
+    <div id="balances" aria-live="polite"></div>
+    <div class="budget" id="budget" hidden></div>
+  </section>
+  <span class="sr-only" tabindex="0" data-focus-guard="end"></span>
 </aside>
+<div class="rail-shade" id="rail-shade" aria-hidden="true" hidden></div>
 
 <div class="main">
-  <nav class="top">
-    <button class="tab" data-tab="pipe" aria-selected="true">Конвейер</button>
-    <button class="tab" data-tab="models" aria-selected="false">Модели</button>
-    <button class="tab" data-tab="voices" aria-selected="false">Голоса</button>
-    <button class="tab" data-tab="mixer" aria-selected="false">Микшер</button>
-    <button class="tab" data-tab="keys" aria-selected="false">Ключи</button>
-    <span class="spacer"></span>
-    <span id="episodes" class="chip-ep"></span>
-    <button class="icon-btn" id="theme" title="Светлая или тёмная">☾</button>
-    <button class="icon-btn" id="reload" title="Перечитать состояние">⟳</button>
-  </nav>
-
-  <div class="env-warn" id="env-warn" hidden></div>
-  <main class="page on" id="tab-pipe"></main>
-  <main class="page" id="tab-models"></main>
-  <main class="page" id="tab-voices"></main>
-  <main class="page" id="tab-mixer"></main>
-  <main class="page" id="tab-keys"></main>
-</div>
-
-<div class="composer">
-  <div class="inner">
-    <div class="ctx" id="composer-ctx"></div>
-    <textarea id="prompt" rows="2"
-      placeholder="Скажи, что делать: «сделай питч», «сценарий второй серии, больше про ворону», «раскадровку ep01»"></textarea>
-    <div class="say" id="composer-say" hidden></div>
-    <div class="crow">
-      <div class="slash" id="text-stages"></div>
-      <span class="spacer"></span>
-      <button class="btn primary" id="send">Поехали</button>
+  <a class="skip-link" href="#workspace">К содержимому</a>
+  <header class="top">
+    <div class="mobile-bar">
+      <button class="icon-btn" id="rail-toggle" type="button" aria-label="Проекты и балансы"
+        aria-controls="rail" aria-expanded="false">
+        <span data-icon="menu" aria-hidden="true"></span>
+      </button>
+      <div class="mark">
+        <img src="/favicon.svg" width="32" height="32" alt="">
+        <span>Content Factory</span>
+      </div>
     </div>
-  </div>
+
+    <nav class="tabs" role="tablist" aria-label="Инструменты студии">
+      <button class="tab" id="nav-pipe" type="button" role="tab" data-tab="pipe"
+        aria-controls="tab-pipe" aria-selected="true">
+        <span data-icon="clapperboard" aria-hidden="true"></span>
+        <span data-tab-label>Конвейер</span>
+        <span class="cnt" data-tab-count hidden></span>
+      </button>
+      <button class="tab" id="nav-models" type="button" role="tab" data-tab="models"
+        aria-controls="tab-models" aria-selected="false" tabindex="-1">
+        <span data-icon="boxes" aria-hidden="true"></span><span data-tab-label>Модели</span>
+      </button>
+      <button class="tab" id="nav-voices" type="button" role="tab" data-tab="voices"
+        aria-controls="tab-voices" aria-selected="false" tabindex="-1">
+        <span data-icon="mic" aria-hidden="true"></span><span data-tab-label>Голоса</span>
+      </button>
+      <button class="tab" id="nav-mixer" type="button" role="tab" data-tab="mixer"
+        aria-controls="tab-mixer" aria-selected="false" tabindex="-1">
+        <span data-icon="sliders-horizontal" aria-hidden="true"></span><span data-tab-label>Микшер</span>
+      </button>
+      <button class="tab" id="nav-keys" type="button" role="tab" data-tab="keys"
+        aria-controls="tab-keys" aria-selected="false" tabindex="-1">
+        <span data-icon="key-round" aria-hidden="true"></span><span data-tab-label>Ключи</span>
+      </button>
+    </nav>
+
+    <div id="episodes" class="chip-ep" role="group" aria-label="Эпизоды" hidden></div>
+    <button class="icon-btn" id="theme" type="button"
+      aria-label="Включить тёмную тему" title="Включить тёмную тему">
+      <span data-icon="moon" aria-hidden="true"></span>
+    </button>
+    <button class="icon-btn" id="reload" type="button"
+      aria-label="Обновить состояние" title="Обновить состояние">
+      <span data-icon="refresh-cw" aria-hidden="true"></span>
+    </button>
+  </header>
+
+  <main class="workspace" id="workspace" tabindex="-1">
+    <div class="env-warn" id="env-warn" role="status" hidden></div>
+    <section class="page on" id="tab-pipe" role="tabpanel" aria-labelledby="nav-pipe" tabindex="0">
+      <div class="page-state muted" role="status">Загружаем проекты…</div>
+    </section>
+    <section class="page" id="tab-models" role="tabpanel" aria-labelledby="nav-models" tabindex="0" hidden></section>
+    <section class="page" id="tab-voices" role="tabpanel" aria-labelledby="nav-voices" tabindex="0" hidden></section>
+    <section class="page" id="tab-mixer" role="tabpanel" aria-labelledby="nav-mixer" tabindex="0" hidden></section>
+    <section class="page" id="tab-keys" role="tabpanel" aria-labelledby="nav-keys" tabindex="0" hidden></section>
+  </main>
+
+  <section class="composer" aria-label="Текстовые стадии" hidden>
+    <div class="inner">
+      <div class="compose-head">
+        <div class="compose-title" id="composer-title"><span data-icon="sparkles" data-size="16" aria-hidden="true"></span> Текстовый запрос</div>
+        <button class="compose-toggle" id="composer-toggle" type="button" aria-expanded="false"
+          aria-controls="composer-controls" hidden>
+          <span><span data-icon="sparkles" data-size="16" aria-hidden="true"></span> Текстовый запрос</span>
+          <span data-icon="chevron-down" data-size="16" aria-hidden="true"></span>
+        </button>
+        <div class="ctx" id="composer-ctx"></div>
+        <button class="btn sm" id="references-open" type="button" aria-haspopup="dialog" hidden>
+          <span data-icon="image" data-size="16" aria-hidden="true"></span> Референсы
+          <span id="references-count" class="references-count">0</span>
+        </button>
+        <details class="prompt-help" id="prompt-help">
+          <summary class="icon-btn" aria-label="Подсказка по текстовым запросам">
+            <span data-icon="circle-help" data-size="17" aria-hidden="true"></span>
+          </summary>
+          <p>Напишите, какой материал подготовить. Можно выбрать стадию кнопкой под полем, чтобы использовать запрос как уточнение.</p>
+        </details>
+      </div>
+      <p class="composer-limits" id="composer-limits" hidden></p>
+      <div class="composer-options" id="composer-options" hidden>
+        <p id="composer-scope"></p>
+        <button class="linkish" type="button" data-go-tab="models">Модели проекта</button>
+        <span id="composer-engine-issues"></span>
+      </div>
+      <div id="composer-controls">
+        <label class="sr-only" for="prompt">Задание для текстовой стадии</label>
+        <textarea id="prompt" rows="1" aria-describedby="composer-limits"
+          placeholder="Например, напишите сценарий"></textarea>
+        <div class="crow compose-actions">
+          <details class="stage-menu" id="composer-stages" open>
+            <summary class="btn sm">Быстрые стадии<span data-icon="chevron-down" data-size="14" aria-hidden="true"></span></summary>
+            <div class="slash" id="text-stages" role="group" aria-label="Запуск текстовой стадии"></div>
+          </details>
+          <button class="btn primary" id="send" type="button" aria-keyshortcuts="Control+Enter Meta+Enter">
+            <span data-send-label>Запустить</span><span data-icon="send" data-size="15" aria-hidden="true"></span>
+          </button>
+        </div>
+        <p class="composer-limits" id="composer-factcheck" role="status" hidden></p>
+      </div>
+      <div class="say" id="composer-say" role="status" hidden></div>
+    </div>
+  </section>
 </div>
 
 <div class="veil" id="veil" hidden><div id="veil-body"></div></div>
 
+<script src="/icons.js"></script>
 <script src="/production.js"></script>
+<script src="/references.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

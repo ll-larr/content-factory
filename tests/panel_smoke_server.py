@@ -20,22 +20,24 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 
 import serve
-from factory import estimate, production, takes, webapp
+from factory import estimate, keys, production, takes, webapp
 from factory.manifest import Manifest
 from factory.montage import build_edit_list, final_path, render_signature
 from factory.production_plan import build_plan
 from factory.providers import voicestudio, wangp
 from factory.shots import load_shots
-from factory.text import stages
+from factory.tasks import TaskRunner
+from factory.text import engine, stages
 from factory_cli_entry import _mod as cli
 
 
-EMPTY, FILLED, LEGACY = "01-Новый проект", "02-Вечерний вокзал", "03-Архив"
+EMPTY, FILLED, LEGACY, EDUCATIONAL = "01-Новый проект", "02-Вечерний вокзал", "03-Архив", "04-Источники"
 EP = "ep01"
 VOICE, REVIEW = f"{EP}/audio/v1", f"{EP}/audio/v2"
 MUSIC = f"{EP}/audio/music"
 ORIGINAL = "Поезд уже пришёл."
 CHANGED = "Поезд задерживается на десять минут."
+REFERENCE_INSTRUCTIONS = "Палитра холодного синего и тёплого янтарного. Начинайте движение камеры плавно."
 INSTALLED = [
     {"provider": "wangp", "model": "z_image_turbo", "version": "smoke-1", "name": "Тестовые кадры",
      "available": True, "roles": ["image"], "capabilities": {"supports_refs": True}},
@@ -45,6 +47,12 @@ INSTALLED = [
 ]
 PROFILES = [{"id": "narrator-smoke", "profile_id": "narrator-smoke", "name": "Тестовый диктор", "type": "profile"},
             {"id": "actor-smoke", "profile_id": "actor-smoke", "name": "Тестовый актёр", "type": "profile"}]
+BALANCE_REASONS = {
+    "WaveSpeed": "ключ не задан",
+    "Runware": "провайдер не отдаёт баланс через API",
+    "OpenRouter": "провайдер не отдаёт баланс через API",
+    "Jev": "Проверка фактов. Лимиты и расходы указаны в кабинете TypeSafe.",
+}
 
 
 def fail_outside(*_args, **_kwargs):
@@ -64,28 +72,90 @@ class PreviewPrice:
     download = fail_outside
 
 
-class NoTasks:
-    def current(self):
-        return None
+REFERENCE_PROCESS = """
+import socket
+import sys
+import time
+from pathlib import Path
 
-    def is_running(self):
-        return False
+def fail(*args, **kwargs):
+    raise RuntimeError('No network is allowed in the reference fixture')
 
-    start = fail_outside
-    cancel = fail_outside
+socket.socket.connect = socket.socket.connect_ex = socket.create_connection = fail
+script, signal, answer = sys.argv[1:4]
+sys.path.insert(0, str(Path(script).parent))
+import analyze_references
+from factory.text import codex_models, engine
+
+class FixtureModel:
+    name = 'codex'
+
+    def complete_with_images(self, system, user, images, *, model=None, effort=None):
+        assert images and all(Path(image).read_bytes().startswith(b'\\xff\\xd8') for image in images)
+        run = int(Path(signal).stem.rsplit('-', 1)[1])
+        if run == 1:
+            assert 'Цвет из первого, движение камеры из второго' in user and len(images) > 2
+            assert (model, effort) == ('smoke-codex-vision', 'xhigh')
+        elif run == 2:
+            assert 'Сохранить осторожный темп' in user
+            assert (model, effort) == ('smoke-codex-vision', 'medium')
+        else:
+            assert 'Автор не добавил пожеланий' in user and len(images) == 1
+            assert (model, effort) == (None, None)
+        deadline = time.monotonic() + 25
+        while not Path(signal).exists():
+            if time.monotonic() > deadline:
+                raise RuntimeError('Smoke test did not release its local analysis task')
+            time.sleep(0.05)
+        return answer
+
+engine.pick_engine = lambda chosen: FixtureModel()
+codex_models.codex_models = lambda: []
+analyze_references.load_env = lambda *args, **kwargs: None
+raise SystemExit(analyze_references.main(sys.argv[4:]))
+"""
 
 
-def install_safety_guards() -> None:
+class ReferenceFixtureTasks(TaskRunner):
+    def __init__(self, work: Path) -> None:
+        super().__init__()
+        self.work = work
+        self.starts = 0
+
+    def start(self, cmd, meta=None, *, finalize=None):
+        if (meta or {}).get("kind") != "references" or Path(cmd[1]).name != "analyze_references.py":
+            fail_outside()
+        self.starts += 1
+        signal = self.work / f"reference-{self.starts}.ready"
+        local = [sys.executable, "-c", REFERENCE_PROCESS, cmd[1], str(signal), REFERENCE_INSTRUCTIONS, *cmd[2:]]
+        return super().start(local, meta, finalize=finalize)
+
+    def cancel(self, *args, **kwargs):
+        if (self.current() or {}).get("kind") != "references":
+            fail_outside()
+        return super().cancel(*args, **kwargs)
+
+
+def install_safety_guards(work: Path) -> None:
     # The server accepts localhost requests. It has no outgoing transport and
     # never reads .env, a key store, active jobs or the real projects directory.
     socket.socket.connect = fail_outside
     socket.socket.connect_ex = fail_outside
     socket.create_connection = fail_outside
     socket.getfqdn = lambda *_: "localhost"
-    webapp.balances = lambda *_: []
-    webapp.keys_state = lambda *_: []
+    serve.load_env = cli.load_env = fail_outside
+    webapp.balances = lambda *_: [{"provider": name, "balance": None, "reason": reason,
+                                   "console_url": keys.PROVIDERS[name].get("console_url")}
+                                  for name, reason in BALANCE_REASONS.items()]
+    webapp.keys_state = lambda *_: [{"provider": name, **spec,
+                                    "set": False, "mask": None} for name, spec in keys.PROVIDERS.items()]
     webapp.environment_state = lambda *_: []
     webapp.text_engines = lambda: {"engines": [], "models": []}
+    engine.engine_states = lambda: []
+    real_engine = type("FixtureEngine", (), {"name": "codex"})()
+    engine.pick_engine = lambda name: real_engine if name == "codex" else fail_outside()
+    from factory.text import codex_models
+    codex_models.codex_models = lambda: []
     webapp._installed_wangp = lambda: INSTALLED
     wangp.list_models = lambda: INSTALLED
     wangp.worker_status = lambda: {"status": "idle", "version": "smoke-1"}
@@ -95,7 +165,7 @@ def install_safety_guards() -> None:
         "provider": "voicestudio", "available": True, "name": "Тестовый движок", "roles": ["tts"],
         "capabilities": {"supports_direction": True}}], "profiles": PROFILES}
     production.get_provider = estimate.get_provider = lambda *_: PreviewPrice()
-    serve.RUNNER = NoTasks()
+    serve.RUNNER = ReferenceFixtureTasks(work)
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -124,7 +194,7 @@ def tone(path: Path, frequency: int, duration: float) -> Path:
     return path
 
 
-def tables(root: Path) -> None:
+def tables(root: Path, *, approve_script: bool = True) -> None:
     story = {
         "bible/idea.md": "---\nkind: idea\n---\n\nРазговор у окна вокзала.",
         "bible/season-arc.md": "---\nkind: season-arc\n---\n\nДве короткие сцены ожидания.",
@@ -135,14 +205,14 @@ def tables(root: Path) -> None:
     stages.write_files("story", root, story)
     stages.write_files("script", root, {script: "---\nkind: script\ncharacters: []\n---\n\nДиктор сообщает о поезде.\n"
         "Второй голос отвечает из соседнего зала."}, episode=EP)
-    for path in ("bible/idea.md", "bible/season-arc.md", "bible/style-guide.md", script):
+    for path in ("bible/idea.md", "bible/season-arc.md", "bible/style-guide.md", *((script,) if approve_script else ())):
         if cli.cmd_approve(root, path) != 0:
             raise RuntimeError(f"Fixture approval failed: {path}")
 
 
 def new_project(projects: Path, name: str, theme: str) -> Path:
     webapp.create_project(projects, {"name": name, "theme": theme, "genre": "live_action",
-        "format": "wide_16x9", "language": "ru", "episodes": 1, "episode_duration_sec": 6})
+        "format": "shorts_9x16", "language": "ru", "duration_sec": 6})
     return projects / name
 
 
@@ -151,9 +221,10 @@ def prepare_filled(projects: Path, assets: Path) -> tuple[Path, dict]:
     brief = json.loads((root / "project.json").read_bytes())
     image, motion = ({key: model[key] for key in ("model", "provider", "version", "capabilities")}
                      for model in INSTALLED)
-    brief.update(fps=24, num_frames=73, resolution="320x192", budget_usd=2)
+    brief.update(fps=24, num_frames=73, resolution="180x320", budget_usd=2)
     brief["models"] = {"image": image, "video": motion, "audio": {"lipsync": motion,
-            "music": {"model": "sonilo_music", "provider": "wavespeed"}}}
+            "music": {"model": "sonilo_music", "provider": "wavespeed"}},
+            "text": {"engine": "claude-code", "model": "sonnet", "effort": "high"}}
     brief["voice_profiles"] = {
         "narrator": {"provider": "voicestudio", "engine": "tts-fixture", "profile_id": "narrator-smoke",
                      "revision": 1, "supports_direction": True},
@@ -234,19 +305,50 @@ def prepare_legacy(projects: Path, media: Path) -> Path:
     return root
 
 
+def prepare_educational(projects: Path) -> None:
+    webapp.create_project(projects, {"name": EDUCATIONAL, "theme": "Проверка источников", "genre": "educational",
+        "format": "shorts_9x16", "language": "ru", "duration_sec": 6})
+    root = projects / EDUCATIONAL
+    brief = json.loads((root / "project.json").read_bytes())
+    brief["models"]["text"] = {"engine": "openrouter", "model": "custom/openrouter", "effort": None}
+    brief["autonomy"] = "full"
+    write_json(root / "project.json", brief)
+    research = "---\nkind: research\n---\n\nПроверяем источники.\n"
+    stages.write_files("research", root, {"research.md": research})
+    if cli.cmd_approve(root, "research.md") != 0:
+        raise RuntimeError("Fixture approval failed: research.md")
+    tables(root, approve_script=False)
+
+
 def serve_fixtures(work: Path) -> None:
     if not work.is_relative_to(Path(tempfile.gettempdir()).resolve()) or not work.name.startswith("content-factory-smoke-work-"):
         raise ValueError("The smoke server only accepts a work directory allocated in the system temp folder")
     projects, media = work / "projects", work / "fixtures"
     media.mkdir()
-    platform = video(media / "platform.mp4", "color=c=0x14324d:s=320x192:r=24,drawbox=x=14:y=25:w=292:h=100:color=0x384f6a:t=fill,drawbox=x=28:y=53:w=28:h=30:color=0xd6a065:t=fill,drawbox=x=135:y=38:w=45:h=12:color=0xacbeda:t=fill,drawbox=x=0:y=142:w=320:h=4:color=0x89a1bb:t=fill")
-    video(media / "window.mp4", "color=c=0x324760:s=320x192:r=24,drawbox=x=23:y=24:w=274:h=123:color=0x876951:t=fill,drawbox=x=34:y=33:w=250:h=101:color=0xd8ad7b:t=fill,drawbox=x=156:y=33:w=9:h=101:color=0x876951:t=fill,drawbox=x=203:y=86:w=23:h=48:color=0x3e4b54:t=fill", sound=True)
+    wide = video(media / "wide.mp4", "color=c=0x14324d:s=320x180:r=24,drawbox=x=0:y=138:w=320:h=4:color=0x89a1bb:t=fill")
+    video(media / "platform.mp4", "color=c=0x14324d:s=180x320:r=24,"
+          "drawbox=x=11:y=55:w=158:h=150:color=0x384f6a:t=fill,"
+          "drawbox=x=18:y=125:w=28:h=38:color=0xd6a065:t=fill,"
+          "drawbox=x=85:y=94:w=45:h=12:color=0xacbeda:t=fill,"
+          "drawbox=x=0:y=252:w=180:h=4:color=0x89a1bb:t=fill")
+    video(media / "window.mp4", "color=c=0x324760:s=180x320:r=24,"
+          "drawbox=x=19:y=57:w=142:h=174:color=0x876951:t=fill,"
+          "drawbox=x=24:y=63:w=132:h=163:color=0xd8ad7b:t=fill,"
+          "drawbox=x=94:y=63:w=7:h=163:color=0x876951:t=fill,"
+          "drawbox=x=120:y=151:w=21:h=60:color=0x3e4b54:t=fill", sound=True)
+    ref_photo = media / "Палитра вокзала.jpg"
+    ffmpeg("-i", media / "platform.mp4", "-frames:v", 1, "-threads", 1, ref_photo)
+    ref_video = video(media / "Камера у окна.mp4", "color=c=0x20344d:s=180x320:r=24[hall];"
+        "color=c=0x96673f:s=76x128:r=24,drawbox=x=2:y=2:w=72:h=124:color=0xc49b64:t=5,"
+        "drawbox=x=33:y=4:w=4:h=120:color=0xc49b64:t=fill[window];"
+        "[hall][window]overlay=x='21+15*t':y='70+5*t',drawbox=x=0:y=255:w=180:h=3:color=0x869eae:t=fill", sound=True)
     for name, hz, duration in (("narrator", 880, 1.1), ("porter", 630, 1.2), ("porter-alt", 700, 1.2), ("music", 220, 5)):
         tone(media / f"{name}.wav", hz, duration)
-    install_safety_guards()
+    install_safety_guards(work)
     new_project(projects, EMPTY, "Новый проект без исполнителей")
     filled, expected = prepare_filled(projects, media)
-    prepare_legacy(projects, platform)
+    prepare_legacy(projects, wide)
+    prepare_educational(projects)
     serve.PROJECTS_ROOT = projects
     audit = []
     lock = Lock()
@@ -271,8 +373,9 @@ def serve_fixtures(work: Path) -> None:
             path = urlparse(self.path).path
             with lock:
                 audit.append(path)
-            if path not in {"/api/production/edit", "/api/production/decide", "/api/models"}:
-                return self._error(403, "This smoke server permits fixture edits and take decisions only")
+            if path not in {"/api/production/edit", "/api/production/decide", "/api/models",
+                            "/api/references/upload", "/api/references", "/api/cancel"}:
+                return self._error(403, "This smoke server permits fixture edits, take decisions and local references only")
             return super().do_POST()
 
         def log_message(self, _format, *_args):
@@ -280,8 +383,10 @@ def serve_fixtures(work: Path) -> None:
 
     with ThreadingHTTPServer(("127.0.0.1", 0), SmokeHandler) as server:
         print(json.dumps({"url": f"http://127.0.0.1:{server.server_port}", "empty": EMPTY, "filled": FILLED, "legacy": LEGACY,
+                          "educational": EDUCATIONAL,
                           "episode": EP, "voice": VOICE, "review": REVIEW, "music": MUSIC,
-                          "original": ORIGINAL, "changed": CHANGED, **expected}, ensure_ascii=False), flush=True)
+                          "original": ORIGINAL, "changed": CHANGED, "ref_photo": str(ref_photo), "ref_video": str(ref_video),
+                          "reference_instructions": REFERENCE_INSTRUCTIONS, **expected}, ensure_ascii=False), flush=True)
         server.serve_forever()
 
 

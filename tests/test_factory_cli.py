@@ -823,40 +823,102 @@ providers:
 
 # --- выбор модели текста берётся из брифа (2026-09-10) ---------------------
 
-def test_text_stage_reads_model_and_effort_from_the_brief(proj, monkeypatch, capsys):
-    """Выбор человека живёт в брифе, а не в аргументах каждой команды.
-
-    Иначе панель, автономный режим и терминал звали бы стадию по-разному, и
-    «чем написан сценарий» зависело бы от того, кто её запустил.
-    """
+@pytest.mark.parametrize(("brief_text", "flags", "expected"), [
+    ({"engine": "claude-code", "model": "opus", "effort": "xhigh"}, [],
+     ("claude-code", "opus", "xhigh")),
+    ({"engine": "codex"}, ["--autonomous"], ("codex", None, None)),
+    ({"engine": "claude-code", "model": "opus", "effort": "high"},
+     ["--engine", "codex"], ("codex", None, None)),
+    ({"engine": "openrouter", "model": "anthropic/claude-opus-5", "effort": "high"},
+     ["--engine", "codex", "--model", "gpt-6.2-sol"], ("codex", "gpt-6.2-sol", None)),
+    ({"engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+     ["--engine", "claude-code"], ("claude-code", None, None)),
+    ({"engine": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+     ["--engine", "openrouter", "--model", "openai/gpt"], ("openrouter", "openai/gpt", None)),
+    ({"model": "sonnet"}, [], ("claude-code", "sonnet", None)),
+    (None, [], (None, None, None)),
+])
+def test_text_stage_reads_model_and_effort_from_the_brief(
+        proj, monkeypatch, capsys, brief_text, flags, expected):
     import text_stage
-    from factory.text import engine as eng
 
-    brief = json.loads((proj / "project.json").read_text(encoding="utf-8"))
-    brief.setdefault("models", {})["text"] = {
-        "engine": "claude-code", "model": "opus", "effort": "xhigh"}
-    (proj / "project.json").write_text(json.dumps(brief, ensure_ascii=False),
-                                       encoding="utf-8")
+    if brief_text is not None:
+        path = proj / "project.json"
+        brief = json.loads(path.read_text(encoding="utf-8"))
+        brief["models"]["text"] = brief_text
+        path.write_text(json.dumps(brief, ensure_ascii=False), encoding="utf-8")
     seen = {}
 
     class FakeEngine:
-        name, label = "claude-code", "фейковый"
-
-        def available(self):
-            return True
+        label = "фейковый"
 
         def complete(self, system, user, *, model=None, effort=None):
             seen.update(model=model, effort=effort)
             return "=== FILE: bible/idea.md ===\nтело\n=== END FILE ==="
 
-    monkeypatch.setattr(text_stage, "pick_engine", lambda preferred=None: FakeEngine())
-    monkeypatch.setattr(eng, "pick_engine", lambda preferred=None: FakeEngine())
+    def pick_engine(preferred):
+        seen["engine"] = preferred
+        return FakeEngine()
 
-    code = text_stage.main(["--project", str(proj), "--stage", "story"])
+    monkeypatch.setattr(text_stage, "pick_engine", pick_engine)
+    monkeypatch.setattr(text_stage, "load_env", lambda root: [])
 
-    assert code == 0
-    assert seen == {"model": "opus", "effort": "xhigh"}
-    assert "opus" in capsys.readouterr().out, "чем писалось — видно в журнале"
+    assert text_stage.main(["--project", str(proj), "--stage", "story", *flags]) == 0
+    assert (seen["engine"], seen["model"], seen["effort"]) == expected
+    out = capsys.readouterr().out
+    if model := expected[1]:
+        assert model in out, "чем писалось — видно в журнале"
+
+
+@pytest.mark.parametrize(("saved", "flags", "expected"), [
+    ({"engine": "openrouter", "model": "custom/model", "effort": "xhigh"}, [], (None, None)),
+    ({"engine": "claude-code", "model": "opus", "effort": "high"}, ["--autonomous"], (None, None)),
+    ({"engine": "codex", "model": "configured-codex", "effort": "high"}, [], ("configured-codex", "high")),
+    ({"engine": "codex", "model": "configured-codex", "effort": "high"}, ["--codex-override"], (None, None)),
+    ({"engine": "openrouter", "model": "custom/model", "effort": "xhigh"},
+     ["--model", "custom-codex", "--effort", "medium"], ("custom-codex", "medium")),
+])
+def test_cli_factcheck_uses_codex_settings_only(proj, monkeypatch, capsys, saved, flags, expected):
+    import text_stage
+
+    path = proj / "project.json"
+    brief = json.loads(path.read_bytes())
+    brief["models"]["text"] = saved
+    path.write_text(json.dumps(brief), encoding="utf-8")
+    original = path.read_bytes()
+    picked = []
+    engine = type("FixtureEngine", (), {"name": "codex", "label": "Codex"})()
+
+    def pick_engine(preferred):
+        picked.append(preferred)
+        return engine
+
+    def factcheck(project, root, episode, **kwargs):
+        assert project == proj and episode == "ep01"
+        assert kwargs["engine"] is engine
+        assert (kwargs["model"], kwargs["effort"]) == expected
+        return {"verdict": "passed", "written": [], "claims": 1}
+
+    monkeypatch.setattr(text_stage, "load_env", lambda _: [])
+    monkeypatch.setattr(text_stage, "pick_engine", pick_engine)
+    monkeypatch.setattr(text_stage.text_factcheck, "run", factcheck)
+    monkeypatch.setattr("factory.text.codex_models.codex_models", lambda: [])
+
+    assert text_stage.main(["--project", str(proj), "--stage", "factcheck", "--episode", "ep01", *flags]) == 0
+    assert picked == ["codex"]
+    assert "Codex + Jev" in capsys.readouterr().out
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("engine", ["openrouter", "claude-code"])
+def test_cli_factcheck_rejects_an_explicit_different_engine(proj, monkeypatch, capsys, engine):
+    import text_stage
+
+    monkeypatch.setattr(text_stage, "pick_engine", lambda *_: pytest.fail("Запуск движка до отказа CLI"))
+    monkeypatch.setattr(text_stage, "load_env", lambda _: [])
+
+    assert text_stage.main(["--project", str(proj), "--stage", "factcheck", "--episode", "ep01", "--engine", engine]) == 2
+    assert "--engine codex" in capsys.readouterr().out
 
 
 def test_json_output_is_not_offered_for_approval(proj, monkeypatch, capsys):

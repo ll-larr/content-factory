@@ -6,8 +6,8 @@ import pytest
 
 from factory.artifact import Artifact, body_sha, load_artifact, save_artifact
 from factory.preprod import artifact_state, dependencies
-from factory.preprod import (episode_ids, next_stage, stage_gate,
-                             stage_problems, stale_reason)
+from factory.preprod import (episode_ids, full_run_fact_check_problem, next_stage,
+                             stage_gate, stage_problems, stale_reason)
 from factory.project import ProjectError
 
 
@@ -182,6 +182,27 @@ def make_project(tmp_path, episodes=2):
 def test_episode_ids_from_project(tmp_path):
     p = make_project(tmp_path, episodes=3)
     assert episode_ids(p) == ["ep01", "ep02", "ep03"]
+
+
+def test_full_run_only_checks_jev_for_selected_episodes_that_need_factcheck(tmp_path, monkeypatch):
+    project = make_project(tmp_path)
+    checks = []
+
+    def availability():
+        checks.append(True)
+        return False, "Задайте TYPESAFE_API_KEY."
+
+    monkeypatch.setattr("factory.text.factcheck.availability", availability)
+    monkeypatch.setattr("factory.text.factcheck.report_problem", lambda _, episode: None if episode == "ep01" else "нет отчёта")
+    assert full_run_fact_check_problem(project, ["ep01", "ep02"]) is None
+    brief_path = project / "project.json"
+    brief = json.loads(brief_path.read_bytes())
+    brief_path.write_text(json.dumps({**brief, "genre": "educational"}), encoding="utf-8")
+
+    assert full_run_fact_check_problem(project, ["ep01"]) is None
+    assert checks == []
+    assert full_run_fact_check_problem(project, ["ep01", "ep02"]) == "Задайте TYPESAFE_API_KEY."
+    assert checks == [True]
 
 
 @pytest.mark.parametrize("bad", [0, -1, "три", None])

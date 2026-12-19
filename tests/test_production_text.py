@@ -10,7 +10,7 @@ from factory import production
 from factory.manifest import Manifest, ManifestConflict
 from factory.tasks import TaskRunner
 from factory.text import factcheck, stages
-from test_factcheck import CLAIMS_ANSWER, FIX_ANSWER, SCRIPT, FakeEngine, FakeSearch
+from test_factcheck import FIX_CLAIMS_ANSWER, FIX_ANSWER, SCRIPT, FakeEngine, FakeJudge
 from test_production_integration import EP, REPO, project, write
 from test_takes import _brief
 
@@ -91,7 +91,8 @@ def test_public_task_journal_keeps_status_but_masks_machine_data(monkeypatch):
 
 
 @pytest.fixture
-def fact_project(tmp_path):
+def fact_project(tmp_path, monkeypatch):
+    monkeypatch.setattr(factcheck, "availability", lambda **_: (True, ""))
     root = tmp_path / "production"
     write(root / "project.json", _brief(schema_version=2, autonomy="full", genre="educational", type="series"))
     series = root / "episodes" / EP
@@ -107,15 +108,14 @@ def test_factcheck_detects_late_frontmatter_edits_even_when_text_is_identical(fa
     run = production.start_run(fact_project, EP, mode="full")
 
     class LateFacts(FakeEngine):
-        def complete(self, system, user, **kwargs):
-            answer = super().complete(system, user, **kwargs)
-            if len(self.calls) == 2:
-                script.write_text(manual, encoding="utf-8")
+        def complete_with_web_search(self, system, user, **kwargs):
+            answer = super().complete_with_web_search(system, user, **kwargs)
+            script.write_text(manual, encoding="utf-8")
             return answer
 
     with pytest.raises(factcheck.FactCheckError, match="изменились"):
-        factcheck.run(fact_project, REPO, EP, engine=LateFacts([CLAIMS_ANSWER, FIX_ANSWER]),
-                      search=FakeSearch(), run_id=run["run_id"])
+        factcheck.run(fact_project, REPO, EP, engine=LateFacts([FIX_CLAIMS_ANSWER], [FIX_ANSWER]),
+                      judge=FakeJudge(), run_id=run["run_id"])
     assert script.read_text(encoding="utf-8") == manual
     assert not (series / "fact-check.md").exists()
 
@@ -133,8 +133,8 @@ def test_factcheck_writes_fixed_script_and_stamped_report_atomically(fact_projec
         return stage_file(live, path, *args, **kwargs)
 
     def check():
-        return factcheck.run(fact_project, REPO, EP, engine=FakeEngine([CLAIMS_ANSWER, FIX_ANSWER]),
-                             search=FakeSearch(), run_id=run["run_id"])
+        return factcheck.run(fact_project, REPO, EP, engine=FakeEngine([FIX_CLAIMS_ANSWER], [FIX_ANSWER]),
+                             judge=FakeJudge(), run_id=run["run_id"])
 
     with monkeypatch.context() as patch:
         patch.setattr(Manifest, "stage_file", failed_report)

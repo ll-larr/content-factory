@@ -70,10 +70,12 @@ characters: [Мурзик, Барсик]
    диалоги + (если это правка черновика — `factory.py diff --project
    <проект> episodes/<ep>/script.md`) что изменилось после прошлых правок
    пользователя + открытые вопросы.
-3. У жанра с `fact_check: required` (познавательное) между записью и
-   одобрением стоит проверка фактов — её ведёт `/factory-factcheck` в пустом
-   контексте. Пока её вердикт не `passed`, `approve` откажет кодом 3, и это
-   не сбой: сценарий с непроверенным фактом стоит каналу штрафа или бана.
+3. У жанра с `fact_check: required` перед одобрением запусти проверку фактов
+   через Codex и Jev AI.
+   ```bash
+   python scripts/text_stage.py --project <проект> --stage factcheck --episode <ep>
+   ```
+   Для одобрения нужен актуальный отчёт с вердиктом `passed`.
 4. **Не проставляй `status: approved` сам.** Одобряет человек:
    ```bash
    python scripts/factory.py approve --project <проект> episodes/<ep>/script.md

@@ -21,7 +21,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from factory.manifest import Manifest, ManifestError
-from factory.preprod import PAID_STAGES, cli_stage, next_stage, versioned_project
+from factory.preprod import (PAID_STAGES, cli_stage, episode_ids, full_run_fact_check_problem,
+                             next_stage, versioned_project)
 from factory.project import ProjectError, load_project
 from factory.safety import is_safe_name
 from factory.webapp import (AWAITING_REVIEW, WebappError, approve_artifact,
@@ -128,6 +129,8 @@ def kick(runner, projects_root: Path | str, project: str, *,
             raise WebappError("Откройте смету и подтвердите параметры полного прогона")
         response = start_production(runner, project_dir, {**confirmation, "mode": "full"})
         return {**response, "started": response["task"], "lines": []}
+    if reason := full_run_fact_check_problem(project_dir, episode_ids(project_dir)):
+        raise WebappError(reason)
     seed = {"project": project, "status": "done", "kind": None, "autonomous": True,
             "stage": None, "episode": None, "lines": []}
     started = step(runner, projects_root, seed, repo_root=repo_root)

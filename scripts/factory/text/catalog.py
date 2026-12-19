@@ -157,6 +157,22 @@ def _per_million(pricing: dict, key: str) -> float | None:
         return None
 
 
+def _supports_images(item: dict) -> bool | None:
+    architecture = item.get("architecture")
+    if not isinstance(architecture, dict):
+        return None
+    modalities = architecture.get("input_modalities")
+    if isinstance(modalities, list) and all(isinstance(value, str) for value in modalities):
+        return "image" in modalities
+    modality = architecture.get("modality")
+    if isinstance(modality, str):
+        inputs, arrow, _ = modality.partition("->")
+        types = {value.strip() for value in inputs.split("+")}
+        if (arrow and inputs.strip()) or types <= {"text", "image", "audio", "video", "file"}:
+            return "image" in types
+    return None
+
+
 def _shape(raw: dict) -> list[dict]:
     models = []
     for item in raw.get("data", []):
@@ -181,32 +197,39 @@ def _shape(raw: dict) -> list[dict]:
             "label": f"{label} · {model_id.split('/')[-1]}",
             "input_per_million": _per_million(pricing, "prompt"),
             "output_per_million": _per_million(pricing, "completion"),
+            "supports_images": _supports_images(item),
         })
     return _latest(models)
 
 
-def text_models(cache_dir: Path | str = Path(".")) -> list[dict]:
-    """Модели для выбора в панели. Сеть дёргается не чаще раза в сутки."""
+def _model_catalog(cache_dir: Path | str) -> dict:
     cache = Path(cache_dir) / CACHE_NAME
     cached = None
     if cache.is_file():
         try:
             cached = json.loads(cache.read_text(encoding="utf-8"))
+            if not isinstance(cached, dict) or not isinstance(cached.get("raw"), dict):
+                cached = None
         except (OSError, ValueError):
             cached = None
 
-    fresh = (cached is not None
-             and time.time() - float(cached.get("fetched_at", 0)) < CACHE_TTL_SECONDS)
+    try:
+        fetched_at = float(cached.get("fetched_at", 0)) if cached is not None else 0
+    except (TypeError, ValueError, OverflowError):
+        fetched_at = 0
+    fresh = cached is not None and time.time() - fetched_at < CACHE_TTL_SECONDS
     if fresh:
-        return _shape(cached["raw"])
+        return cached["raw"]
 
     try:
         raw = _fetch()
+        if not isinstance(raw, dict) or not isinstance(raw.get("data"), list):
+            raise CatalogError("каталог моделей вернул некорректные данные")
     except CatalogError:
         # Устаревший кэш лучше пустого списка: выбирать всё равно есть из чего,
         # а цены за сутки не меняются в разы.
         if cached is not None:
-            return _shape(cached["raw"])
+            return cached["raw"]
         raise
 
     try:
@@ -215,4 +238,23 @@ def text_models(cache_dir: Path | str = Path(".")) -> list[dict]:
                          encoding="utf-8")
     except OSError:
         pass          # кэш — удобство, а не условие работы
-    return _shape(raw)
+    return raw
+
+
+def text_models(cache_dir: Path | str = Path(".")) -> list[dict]:
+    """Модели для выбора в панели. Сеть дёргается не чаще раза в сутки."""
+    return _shape(_model_catalog(cache_dir))
+
+
+def model_supports_images(model_id: str, cache_dir: Path | str = Path(".")) -> bool | None:
+    """Свойство выбранной модели, включая ранее выбранные версии."""
+    if (model_id.startswith("~") or model_id.endswith((":batch", ":online"))
+            or model_id == "openrouter/auto"):
+        return None
+    models = _model_catalog(cache_dir).get("data")
+    if not isinstance(models, list):
+        raise CatalogError("каталог моделей вернул некорректные данные")
+    for item in models:
+        if isinstance(item, dict) and item.get("id") == model_id:
+            return _supports_images(item)
+    return None

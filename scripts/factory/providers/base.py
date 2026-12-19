@@ -1,13 +1,7 @@
-"""Базовый слой провайдеров: общий HTTP-плмбинг + протоколы поверхностей.
+"""Общий HTTP-слой, смета, ожидание и скачивание результатов видеопровайдеров.
 
-Точные эндпоинты/пейлоады/model-id каждого провайдера живут ТОЛЬКО в его адаптере
-и его knowledge-доке (правило CLAUDE.md). Здесь — только провайдеро-НЕзависимое:
-протоколы поверхностей, базовое исключение, urllib-обёртки, цикл ожидания (wait) и
-атомарное скачивание (download). Смета считается из карточки (estimate_media_cost).
-
-Поверхностей две и они не пересекаются: ``VideoProvider`` производит медиа за
-деньги по карточке модели, ``SearchProvider`` ищет в вебе для проверки фактов.
-Общее у них — только ключ и один POST (``KeyedHTTPClient``).
+Эндпоинты, параметры запросов и идентификаторы моделей определяются в адаптерах
+и документации провайдеров. Смета видеогенерации считается по карточке модели.
 """
 from __future__ import annotations
 
@@ -26,7 +20,7 @@ from factory.models import all_cards, estimate_media_cost, find_card
 
 
 class ProviderError(RuntimeError):
-    """Ошибка работы с провайдером генерации (сеть, контракт, конфиг)."""
+    """Ошибка конфигурации, HTTP-запроса или ответа провайдера."""
 
 
 class ProviderJobFailed(ProviderError):
@@ -48,13 +42,7 @@ class VideoProvider(Protocol):
 
 
 class KeyedHTTPClient:
-    """Ключ из окружения и единственный сетевой шов — общее для всех провайдеров.
-
-    Выделено из ``BaseHTTPProvider``, когда появился провайдер поиска: у него нет
-    ни карточек моделей, ни сабмита с опросом, ни скачивания — только ключ и один
-    POST. Наследовать ради этого всю видеоповерхность значило бы объявить у
-    поиска методы ``submit``/``wait``/``download``, которых у него нет.
-    """
+    """Ключ из окружения и общий HTTP-вызов для видеопровайдеров."""
     name: str = ""
     api_key_env: str = ""
 
@@ -292,39 +280,3 @@ class BaseHTTPProvider(KeyedHTTPClient):
         if not dest.exists():
             raise ProviderError(f"{self.name}: файл после скачивания missing: {dest}")
         return dest
-
-
-@runtime_checkable
-class SearchProvider(Protocol):
-    """Поверхность поиска в вебе. Нужна ПРОВЕРКЕ ФАКТОВ, а не генерации.
-
-    Отдельный протокол, а не метод у ``VideoProvider``: поиск не производит
-    медиа, не стоит денег провайдера генерации и не проходит через карточку
-    модели. Смешать их значило бы обещать `search` каждому адаптеру видео.
-    """
-    name: str
-    supports_search: bool
-
-    def available(self) -> bool: ...
-    def unavailable_reason(self) -> str: ...
-    def search(self, query: str, *, max_results: int = ...) -> list[dict]: ...
-
-
-class BaseSearchProvider(KeyedHTTPClient):
-    """Общее для поисковых провайдеров: ключ, доступность, форма результата.
-
-    Наружу каждый результат приводится к четырём полям — `title`, `url`,
-    `snippet`, `score`. Промпт проверяющего собирается из них, и провайдеро-
-    специфичные поля туда не уезжают: иначе смена поисковика молча поменяла бы
-    то, что читает проверяющий.
-    """
-    supports_search: bool = True
-
-    def available(self) -> bool:
-        return not self._missing_key()
-
-    def unavailable_reason(self) -> str:
-        return self._no_key_message()
-
-    def search(self, query: str, *, max_results: int = 8) -> list[dict]:
-        raise NotImplementedError

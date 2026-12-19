@@ -461,22 +461,32 @@ def fact_check_problem(project_dir: Path, episode: str) -> str | None:
     return report_problem(project_dir, episode)
 
 
+def full_run_fact_check_problem(project_dir: Path, episodes: list[str]) -> str | None:
+    """Причина отказа полного прогона, которому ещё понадобится проверка."""
+    from factory.text.factcheck import availability, genre_requires_check, report_problem
+
+    if genre_requires_check(project_dir) and any(report_problem(project_dir, ep) for ep in episodes):
+        ok, reason = availability()
+        if not ok:
+            return reason
+    return None
+
+
 def fact_check_input_problems(project_dir: Path,
                               episode: str | None) -> list[str]:
     """Чего не хватает, чтобы проверке было о чём выносить вердикт.
 
     Отделено от гейта этапа, потому что спрашивают об этом ДВОЕ и с разных
-    сторон: гейт этапа складывает это с доступностью поиска и с работой самого
+    сторон: гейт этапа складывает это с доступностью Codex и Jev и с работой самого
     этапа, а `factcheck.run` — единственный вход обоих путей запуска — берёт
-    отсюда только вопрос «есть ли что проверять». Движок и поиск на том пути
-    уже выбраны, спрашивать о них второй раз нечего.
+    отсюда вопрос «есть ли что проверять».
 
     Разделение не заводит второго мнения: список тут один, и `stage_problems`
     начинается ровно с него.
     """
     from factory.text.factcheck import genre_requires_check
 
-    if episode is None:
+    if not episode:
         return [f"этап {FACT_CHECK_STAGE} требует --episode"]
     if not genre_requires_check(project_dir):
         return [f"этап {FACT_CHECK_STAGE!r} не существует у этого жанра: "
@@ -497,7 +507,7 @@ def _fact_check_stage_problems(project_dir: Path,
     """Гейт самой проверки: (блокеры, работа этапа).
 
     Блокер здесь — то, чего проверка сделать не может: нет серии, нет сценария,
-    жанр её не требует, искать нечем. Собственная работа — единственная строка
+    жанр её не требует, Codex или Jev недоступны. Собственная работа — единственная строка
     от `fact_check_problem`: провести проверку и есть предмет этапа.
     """
     from factory.text.factcheck import availability
@@ -814,10 +824,8 @@ def next_stage(project_dir: Path, *, episodes: list[str] | None = None,
     if not story_done:
         return ("story", None)
 
-    # Серии, застрявшие на ожидании ЧЕЛОВЕКА, откладываются, а не замораживают
-    # сезон: референс на ревью машина не сдвинет, а текстовая работа следующих
-    # серий бесплатна и от предыдущей не зависит (D-7 первого живого прогона —
-    # один упавший платный шаг останавливал всю бесплатную работу по сезону).
+    # Серии на ручной приёмке откладываются, пока конвейер выполняет
+    # независимые текстовые стадии следующих серий.
     ready = []
     versioned = versioned_project(project_dir)
     for ep in episode_ids(project_dir) if episodes is None else episodes:
@@ -853,11 +861,8 @@ def next_stage(project_dir: Path, *, episodes: list[str] | None = None,
             if versioned and (project_dir / "episodes" / ep / "shots.json").exists():
                 return ("production_blocked", ep)
             return ("storyboard", ep)
-        # План звука — тоже текстовая работа, и идёт в этом же бесплатном
-        # проходе. Пока его не звали, серия ехала в съёмку молчаливой, а в
-        # режиме кадров ещё и бессмысленной: длительность кадра там задаёт
-        # реплика. Пустой план — законный ответ («серия без звука»), поэтому
-        # спрашиваем существование файла, а не его содержимое.
+        # План звука готовится до съёмки. В режиме кадров реплики задают
+        # длительность кадров. Для серии без звука достаточно пустого плана.
         if not (project_dir / "episodes" / ep / "audio.json").exists():
             return ("audio_plan", ep)
         ready.append(ep)
@@ -941,10 +946,8 @@ def _pending(manifest, item_id: str) -> bool:
 def _shots_usable(project_dir: Path, episode: str) -> bool:
     """Читается ли план съёмки серии.
 
-    Один ответ на этот вопрос для обеих половин резолвера: бесплатная не должна
-    идти писать звук к непригодному плану, платная — тратить по нему деньги.
-    Пустой `{}` тоже непригоден: раньше резолвер смотрел на существование файла
-    и считал такую раскадровку сделанной.
+    План звука и генерация медиа требуют пригодного плана съёмки.
+    Файл с пустым объектом `{}` тоже требует доработки.
     """
     from factory.shots import ShotsError, load_shots
 

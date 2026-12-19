@@ -22,8 +22,8 @@ from factory.manifest import Manifest, ManifestConflict, ManifestError
 from factory.models import (ModelError, duration_problem, validate_audio_model,
                             validate_image_model, validate_video_model)
 from factory.artifact import has_canonical
-from factory.preprod import (PAID_STAGES, artifact_state, episode_cast, fact_check_problem, genre_stage_problem,
-                             project_artifacts, unit_stage)
+from factory.preprod import (PAID_STAGES, artifact_state, episode_cast, fact_check_problem,
+                             full_run_fact_check_problem, genre_stage_problem, project_artifacts, unit_stage)
 from factory.production_plan import build_plan
 from factory.project import load_project
 from factory.providers import get_provider
@@ -124,8 +124,12 @@ def _redact(text: str) -> str:
                 text = re.sub(rf"(?<!\w){re.escape(secret)}(?!\w)", "[настройка машины]", text)
             else:
                 text = text.replace(secret, "[настройка машины]")
-    text = re.sub(r"(?i)(?:[a-z]:[\\/]|\\\\)[^\s'\";,]+", "[локальный путь]", text)
-    return re.sub(r"(?<![\w:/])/(?:[^/\s'\";,]+/)+[^/\s'\";,]*", "[локальный путь]", text)
+    text = re.sub(r"(?i)(?:\bfile://|(?<!\w)[a-z]:[\\/]|\\\\)[^\s'\";,]+", "[локальный путь]", text)
+    # Сохраняем путь веб-ссылки, чтобы источник оставался открываемым. Маскировка
+    # ключей действует и в ссылках, шаблон локальных путей проверяет параметры URL.
+    return re.sub(r"(?i)(?P<web>\b(?:https?://|www\.)[^\s'\";,<>()?#]+)"
+                  r"|(?<![\w:/])/(?:[^/\s'\";,]+/)+[^/\s'\";,]*",
+                  lambda match: match["web"] or "[локальный путь]", text)
 
 
 def _safe(value) -> str:
@@ -548,6 +552,8 @@ def start_run(project_dir: Path, episodes, *, grants=(), limit_usd=None,
                                                       if (reshoot := takes.reshoot_requested(live, unit["item_id"]))},
                                          "quotes": {item["item_id"]: item for item in (overview or {}).get("items", [])
                                                     if item["execution"] == "external" and item["required"]}}
+        if mode == "full" and (reason := full_run_fact_check_problem(root, episodes)):
+            raise ProductionError(reason)
         live.data.setdefault("runs", {})[run_id] = run
     return _run_view(manifest, run)
 

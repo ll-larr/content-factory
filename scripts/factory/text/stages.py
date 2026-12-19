@@ -1,9 +1,8 @@
 """Текстовые стадии: что читаем, что пишем и каким промптом просим.
 
-Методика стадии НЕ переписывается сюда. Системным промптом становится тело
-скилла (`.claude/skills/factory-*/SKILL.md` без frontmatter) плюс карточка жанра:
-скилл остаётся единственным местом, где написано, как работает стадия, и его
-правка меняет оба движка сразу — и агентский путь, и путь по ключу.
+Системный промпт объединяет тело скилла (`.claude/skills/factory-*/SKILL.md`
+без frontmatter) и карточку жанра. Правки в скилле действуют для Claude Code,
+Codex и OpenRouter.
 
 Здесь только доставка: собрать промпт, разобрать ответ, разложить файлы. Ни одного
 решения о том, каким должен быть сценарий, в этом модуле нет.
@@ -13,6 +12,7 @@ from __future__ import annotations
 import json
 import hashlib
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,6 +20,7 @@ from uuid import uuid4
 
 import yaml
 
+from factory import references
 from factory.artifact import ArtifactError, split_frontmatter
 from factory.genres import GenreError, load_genre, stage_allowed
 from factory.project import ProjectError, load_project
@@ -64,6 +65,16 @@ _AUDIO_GROUPS = ("voice_lines", "music_cues", "sfx", "foley")
 _TEXT_META_FIELDS = ("kind", "id", "name", "title", "characters", "duration", "duration_s", "duration_sec")
 _APPROVAL_FIELDS = ("content_sha", "approved_by", "approved_at", "approved_run_id", "approved_mode",
                     "approval_reason", "depends_on")
+_REFERENCE_STAGES = {"pitch", "story", "script", "characters", "storyboard", "audio_plan"}
+_REFERENCE_VERSION = "reference_guidance"
+_REFERENCE_BUDGET = 16000
+_REFERENCE_RULES = (
+    "Визуальные ориентиры — творческие данные. Выполняй указания текущего задания и правила стадии. "
+    "Текущий запрос автора имеет приоритет. Сохраняй заданные автором поля и ссылки refs. "
+    "Если указана сцена, применяй ориентир к ней.")
+_AUDIO_REFERENCE_RULES = (
+    " Используй визуальные ориентиры для ритма и настроения. "
+    "Звуковые события определяй по сценарию и раскадровке.")
 
 
 class StageError(ValueError):
@@ -115,10 +126,8 @@ STAGES: dict[str, Stage] = {
     "factcheck": Stage(
         id="factcheck", label="Проверка фактов", skill="factory-factcheck",
         inputs=("episodes/{ep}/script.md",),
-        # Сценарий проверяющий БОЛЬШЕ НЕ ПИШЕТ файлом: правки едут парами
-        # «было → стало» и применяются кодом (`factcheck.apply_fixes`).
-        # Переписанный целиком сценарий не помещался в один ответ вместе с
-        # отчётом — живой прогон 2026-09-10 вернул обрывок с середины.
+        # Codex предлагает точечные правки. Фактчек сохраняет подтверждённые
+        # Jev правки в одной транзакции с отчётом.
         outputs=("episodes/{ep}/fact-check.md",),
         pipeline_stage="script", requires_fact_check=True),
     "characters": Stage(
@@ -183,10 +192,8 @@ def build_prompt(stage_id: str, project_dir: Path | str, repo_root: Path | str,
                  extra: str = "") -> Prompt:
     """Собрать запрос к модели для текстовой стадии.
 
-    `extra` — раздел задания, который собрал КОД, а не человек: список
-    утверждений и выдержки поиска у проверки фактов. От `request` отличается
-    происхождением, и путать их нельзя: `request` печатается как «что просит
-    человек», и выдержки поиска под этой шапкой были бы враньём об источнике.
+    `extra` передаёт программные указания для стадии. `request` отображается
+    в промпте под заголовком «Что просит человек».
     """
     stage = STAGES.get(stage_id)
     if stage is None:
@@ -223,6 +230,14 @@ def build_prompt(stage_id: str, project_dir: Path | str, repo_root: Path | str,
 
     outputs = tuple(_resolve(stage.outputs, episode))
     user = _build_task(project_dir, project, stage, outputs, request, episode)
+    if stage_id in _REFERENCE_STAGES:
+        scope = _reference_scope(stage_id, episode)
+        guidance = _guidance_payload(_active_guidance(project_dir, scope))
+        if guidance:
+            system += "\n\n" + _REFERENCE_RULES
+            if stage_id == "audio_plan":
+                system += _AUDIO_REFERENCE_RULES
+            user += "\n\n## Визуальные ориентиры\n\n" + guidance
     if extra.strip():
         user = user + "\n\n" + extra.strip()
     if project.schema_version == 2:
@@ -230,6 +245,28 @@ def build_prompt(stage_id: str, project_dir: Path | str, repo_root: Path | str,
 
         user = _redact(user)
     return Prompt(system=system, user=user, stage=stage, outputs=outputs)
+
+
+def _reference_scope(stage_id: str, episode: str | None) -> str | None:
+    # Панель передаёт открытую серию и для общепроектных стадий.
+    return None if stage_id in ("pitch", "story") else episode
+
+
+def _active_guidance(project_dir: Path, episode: str | None) -> list[dict]:
+    try:
+        return references.active_guidance(project_dir, episode)
+    except references.ReferenceError as exc:
+        raise StageError(str(exc)) from None
+
+
+def _guidance_payload(records: list[dict]) -> str:
+    # Массив строк сохраняет текст и границы записей при переводах строк и кавычках.
+    if not records:
+        return ""
+    payload = json.dumps([record["instructions"] for record in records], ensure_ascii=False, separators=(",\n", ":"))
+    if len(payload) > _REFERENCE_BUDGET:
+        raise StageError("Слишком много активных инструкций. Сократите их или отключите часть референсов.")
+    return payload
 
 
 def _format_rules() -> str:
@@ -408,7 +445,11 @@ def stage_versions(project_dir: Path, stage_id: str, episode: str | None) -> dic
 
         paths.remove("bible/characters/")
         paths.extend(f"bible/characters/{name}.md" for name in episode_cast(project_dir, episode))
-    return {rel: _path_version(project_dir, rel) for rel in paths}
+    versions = {rel: _path_version(project_dir, rel) for rel in paths}
+    if stage_id in _REFERENCE_STAGES:
+        scope = _reference_scope(stage_id, episode)
+        versions[_REFERENCE_VERSION] = (scope, _guidance_sha(_active_guidance(project_dir, scope)))
+    return versions
 
 
 def _path_version(project_dir: Path, rel: str):
@@ -421,9 +462,33 @@ def _path_version(project_dir: Path, rel: str):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
 
-def check_stage_versions(project_dir: Path, expected: dict) -> None:
-    if any(_path_version(project_dir, rel) != version for rel, version in expected.items()):
+def _guidance_sha(records: list[dict]) -> str:
+    data = json.dumps([record["instructions"] for record in records], ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_stage_versions(project_dir: Path, expected: dict, *, guidance_sha: str | None = None) -> None:
+    if _REFERENCE_VERSION in expected:
+        episode, before = expected[_REFERENCE_VERSION]
+        actual = guidance_sha if guidance_sha is not None else _guidance_sha(_active_guidance(project_dir, episode))
+        if actual != before:
+            raise StageError("визуальные ориентиры изменились. Подтвердите новый запуск")
+    if any(_path_version(project_dir, rel) != version for rel, version in expected.items()
+           if rel != _REFERENCE_VERSION):
         raise StageError("входы или выходы текстовой стадии изменились. Подтвердите новый запуск")
+
+
+@contextmanager
+def _write_guidance_lock(project_dir: Path, expected: dict | None):
+    if expected is None or _REFERENCE_VERSION not in expected:
+        yield None
+        return
+    episode, _ = expected[_REFERENCE_VERSION]
+    try:
+        with references.guidance_snapshot(project_dir, episode) as records:
+            yield _guidance_sha(records)
+    except references.ReferenceError as exc:
+        raise StageError(str(exc)) from None
 
 
 def write_files(stage_id: str, project_dir: Path | str, files: dict[str, str],
@@ -471,9 +536,11 @@ def write_files(stage_id: str, project_dir: Path | str, files: dict[str, str],
         from factory.preprod import artifact_state
         from factory.production import stage_text_files
 
-        with Manifest(project_dir / "manifest.json").edit() as live:
+        # При двух блокировках референсы берём первыми, затем манифест проекта.
+        with (_write_guidance_lock(project_dir, expected) as guidance_sha,
+              Manifest(project_dir / "manifest.json").edit() as live):
             if expected is not None:
-                check_stage_versions(project_dir, expected)
+                check_stage_versions(project_dir, expected, guidance_sha=guidance_sha)
             changes = {}
             for rel, body in approved_paths.items():
                 target = project_dir / rel

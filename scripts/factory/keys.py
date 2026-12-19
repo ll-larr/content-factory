@@ -28,8 +28,8 @@ PROVIDERS: dict[str, dict] = {
                 "roles": "кадры · отрезки"},
     "OpenRouter": {"env": "OPENROUTER_API_KEY",
                    "roles": "кадры · отрезки · текстовые стадии"},
-    "Tavily": {"env": "TAVILY_API_KEY",
-               "roles": "поиск для проверки фактов"},
+    "Jev": {"env": "TYPESAFE_API_KEY", "roles": "проверка фактов",
+            "console_url": "https://console.typesafe.ai"},
 }
 
 VISIBLE_TAIL = 4
@@ -53,8 +53,7 @@ def read_state(root: Path | str = Path(".")) -> list[dict]:
         value = os.environ.get(spec["env"], "")
         rows.append({
             "provider": provider,
-            "env": spec["env"],
-            "roles": spec["roles"],
+            **spec,
             "set": bool(value),
             "mask": mask(value) if value else None,
         })
@@ -76,7 +75,8 @@ def write_key(root: Path | str, provider: str, value: str) -> dict:
     if "\n" in value or "\r" in value:
         raise ValueError("в значении ключа не может быть перевода строки")
 
-    name = PROVIDERS[provider]["env"]
+    spec = PROVIDERS[provider]
+    name = spec["env"]
     path = Path(root) / FILENAME
 
     lines = []
@@ -112,8 +112,7 @@ def write_key(root: Path | str, provider: str, value: str) -> dict:
 
     return {
         "provider": provider,
-        "env": name,
-        "roles": PROVIDERS[provider]["roles"],
+        **spec,
         "set": True,
         "mask": mask(value),
     }

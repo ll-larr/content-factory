@@ -130,9 +130,8 @@ def test_engine_states_are_reported_for_panel(monkeypatch):
 
 # --- отказ аутентификации объясняет себя ------------------------------------
 
-def test_auth_failure_names_both_remedies(monkeypatch):
-    """Сырое «API Error: 403 Request not allowed» не говорит ни про
-    `claude auth login`, ни про второй движок."""
+def test_auth_failure_suggests_login_and_other_engines(monkeypatch):
+    """Ошибка Claude объясняет, как восстановить вход или выбрать другой движок."""
     import subprocess
 
     from factory.text.engine import ClaudeCodeEngine, TextEngineError
@@ -148,6 +147,7 @@ def test_auth_failure_names_both_remedies(monkeypatch):
 
     said = str(e.value)
     assert "claude auth login" in said
+    assert "codex login" in said
     assert "OPENROUTER_API_KEY" in said
     # Исходный текст CLI не теряется: по нему человек ищет причину.
     assert "403" in said

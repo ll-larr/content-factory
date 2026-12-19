@@ -30,7 +30,7 @@ shots.json` для ВСЕХ эпизодов по порядку (спека §7
    | `research` | `/factory-research` — только там, где жанр его требует |
    | `story` | `/factory-story` (если `bible/idea.md` ещё нет — сперва `/factory-pitch`) |
    | `script` | `/factory-script` (episode = `<ep>` из вывода `next`) |
-   | `factcheck` | `/factory-factcheck` (episode = `<ep>`) — только у жанра с `fact_check: required` |
+   | `factcheck` | Codex + Jev AI, `python scripts/text_stage.py --project <проект> --stage factcheck --episode <ep>` |
    | `characters` | `/factory-characters`, только текстовые карточки этой серии |
    | `characters_generate` | `generate_batch.py --stage characters`, платные референсы этой серии |
    | `storyboard` | `/factory-storyboard` (episode = `<ep>`) |
@@ -70,12 +70,10 @@ shots.json` для ВСЕХ эпизодов по порядку (спека §7
    для недостающих референсов. Приёмка общего героя действует во всех
    сериях с этим персонажем. Раскадровка открывается после приёмки.
 
-   У познавательного жанра точек одобрения сценария тоже две, и порядок
-   обратный привычному: сперва `factcheck`, потом `approve`. `next_stage`
-   возвращает `factcheck`, когда сценарий НАПИСАН, но не проверен, — это не
-   просьба переписать его заново. `factory.py approve` откажет кодом 3, пока
-   не получен `passed` с пятью подтверждениями по каждому утверждению
-   и актуальными хешами сценария и отчёта.
+   У познавательного жанра запусти `factcheck` перед `approve`. Codex
+   собирает источники, а Jev AI оценивает отрывки для каждого утверждения.
+   `factory.py approve` принимает актуальный отчёт с вердиктом `passed`
+   и минимум пятью независимыми подтверждениями на утверждение.
 
 4. Вернись к шагу 1. После `shots.json` подготовь `audio.json`, включая
    пустой план для серии без звука. Дальнейший порядок определяет `next_stage`.

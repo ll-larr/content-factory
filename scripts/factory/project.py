@@ -116,11 +116,12 @@ REQUIRED_BY_TYPE = {
 # же. До 2026-09-10 выбора не было вовсе: для Claude Code модель не
 # передавалась, работало то, что настроено в CLI на машине, и узнать это из
 # панели было нельзя.
-TEXT_ENGINES = ("claude-code", "openrouter")
+TEXT_ENGINES = ("claude-code", "codex", "openrouter")
 
 # Уровни усилия, которые принимает Claude Code (`claude --effort`). Список снят
 # с `--help` живого CLI, а не выдуман.
 TEXT_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CODEX_BASE_EFFORTS = ("none", "minimal", *TEXT_EFFORTS)
 
 # Псевдонимы моделей, которые принимает `claude --model`. Полное имя
 # (`claude-fable-5`) тоже принимается — поэтому поле остаётся свободной
@@ -130,6 +131,66 @@ TEXT_MODEL_ALIASES = ("opus", "sonnet", "fable", "haiku")
 
 class ProjectError(ValueError):
     pass
+
+
+def _text_option(value, label: str) -> str | None:
+    if value is None:
+        return None
+    if (not isinstance(value, str) or len(value) > 256
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        raise ProjectError(f"{label} должно быть строкой до 256 символов")
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        raise ProjectError(f"{label} содержит недопустимые символы") from None
+    return value.strip() or None
+
+
+def checked_text_choice(engine: str | None, model: str | None, effort: str | None, *,
+                        project: Project | None = None, codex_override: bool = False,
+                        images: bool = False) -> tuple[str | None, str | None, str | None]:
+    """Проверить настройки и, если указан проект, применить значения из брифа."""
+    if type(codex_override) is not bool:
+        raise ProjectError("Для codex_override укажите true или false")
+    if codex_override and engine != "codex":
+        raise ProjectError("Переопределение настроек Codex требует engine=codex")
+
+    labels = ("имя движка", "имя модели", "усилие")
+    engine, model, effort = map(_text_option, (engine, model, effort), labels)
+    if project is not None and not codex_override:
+        resolved = project.resolve_text_choice(engine=engine, model=model, effort=effort)
+        engine, model, effort = map(_text_option, resolved, labels)
+    if engine is not None and engine not in TEXT_ENGINES:
+        raise ProjectError(f"неизвестный движок {engine!r}; известны {list(TEXT_ENGINES)}")
+    if engine == "codex":
+        if effort is not None or model and images:
+            from factory.text.codex_models import codex_models
+
+            rows = codex_models()
+            known = next((row for row in rows if row["id"] == model), None)
+            if known is not None:
+                if effort is not None and effort not in known["efforts"]:
+                    levels = ", ".join(known["efforts"]) or "по умолчанию"
+                    raise ProjectError(f"Выбранная модель Codex не принимает это усилие. Допустимо: {levels}")
+                if images and known["supports_images"] is False:
+                    raise ProjectError("Выбранная модель Codex не принимает изображения")
+            elif (effort is not None and effort not in CODEX_BASE_EFFORTS
+                  and not any(effort in row["efforts"] for row in rows)):
+                raise ProjectError("Усилие Codex неизвестно. Выберите значение из каталога или оставьте по умолчанию")
+    elif effort is not None and effort not in TEXT_EFFORTS:
+        raise ProjectError(f"неизвестное усилие {effort!r}; известны {list(TEXT_EFFORTS)}")
+    return engine, model, effort
+
+
+def checked_fact_check_choice(engine: str | None, model: str | None, effort: str | None, *,
+                              project: Project | None = None,
+                              codex_override: bool = False) -> tuple[str | None, str | None, str | None]:
+    """Выбрать параметры Codex для проверки фактов."""
+    if engine is not None:
+        engine, _, _ = checked_text_choice(engine, None, None, codex_override=codex_override)
+    if engine is not None and engine != "codex":
+        model = effort = None
+    return checked_text_choice("codex", model, effort, project=project, codex_override=codex_override)
 
 
 def unconfigured_models() -> dict:
@@ -174,17 +235,34 @@ class Project:
 
     @property
     def text_choice(self) -> dict:
-        """Чем писать тексты: движок, модель и усилие. Пустое — как есть у CLI.
+        """Настройки текста из брифа с Claude Code как движком по умолчанию.
 
-        Незаполненные поля НЕ подставляются: «модель не выбрана» и «выбрана
-        такая-то» — разные состояния, и подставить тут значило бы показать
-        человеку выбор, которого он не делал.
+        Пустые модель и усилие оставляют выбор за CLI. OpenRouter требует
+        указать модель перед запуском.
         """
-        entry = (self.raw.get("models") or {}).get("text") or {}
+        entry = self.models.get("text") or {}
+        if not isinstance(entry, dict):
+            raise ProjectError("Настройки текстового движка в брифе должны быть объектом")
         engine = entry.get("engine") or TEXT_ENGINES[0]
         return {"engine": engine,
                 "model": entry.get("model") or None,
                 "effort": entry.get("effort") or None}
+
+    @property
+    def text_engine_explicit(self) -> bool:
+        return bool((self.models.get("text") or {}).get("engine"))
+
+    def resolve_text_choice(self, *, engine: str | None = None, model: str | None = None,
+                            effort: str | None = None) -> tuple[str | None, str | None, str | None]:
+        """Настройки запуска. Если движок не выбран, его определит доступность."""
+        saved = self.text_choice
+        if engine and engine != saved["engine"]:
+            return engine, model, effort
+        if self.text_engine_explicit or saved["model"] or saved["effort"]:
+            engine = engine or saved["engine"]
+        if model is not None and model != saved["model"]:
+            return engine, model, effort
+        return engine, model or saved["model"], effort or saved["effort"]
 
     def genre_card(self, knowledge_dir="knowledge") -> dict:
         """Карточка жанра: стадии, запреты, язык раскадровки.

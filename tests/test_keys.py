@@ -18,6 +18,7 @@ MACHINE_SETTINGS = {
     "CONTENT_FACTORY_LORA_DIR",
     "CONTENT_FACTORY_VOICESTUDIO_URL",
     "CONTENT_FACTORY_VOICESTUDIO_KEY",
+    "JEV_MODEL",
 }
 
 
@@ -50,6 +51,20 @@ def test_unknown_provider_rejected(tmp_path):
     """Имя провайдера приходит из браузера и в файл без проверки не попадает."""
     with pytest.raises(KeyError):
         keys.write_key(tmp_path, "НеПровайдер", "x")
+
+
+def test_jev_panel_key_sets_typesafe_environment(tmp_path, monkeypatch):
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    assert not next(row for row in keys_state(tmp_path) if row["provider"] == "Jev")["set"]
+
+    value = "fixture-typesafe-key-0000"
+    saved = keys.write_key(tmp_path, "Jev", value)
+
+    assert saved == {"provider": "Jev", "env": "TYPESAFE_API_KEY", "roles": "проверка фактов",
+                     "console_url": "https://console.typesafe.ai", "set": True, "mask": keys.mask(value)}
+    assert value not in repr(keys_state(tmp_path))
+    assert (tmp_path / ".env").read_text("utf-8") == f"TYPESAFE_API_KEY={value}\n"
+    assert os.environ["TYPESAFE_API_KEY"] == value
 
 
 def test_writes_new_line_and_environment(tmp_path, monkeypatch):

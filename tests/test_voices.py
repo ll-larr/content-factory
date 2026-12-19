@@ -222,18 +222,23 @@ def test_generation_refuses_an_unknown_language():
 
 # --- балансы ---------------------------------------------------------------
 
-def test_search_provider_shows_a_reason_not_a_traceback(monkeypatch, capsys):
-    """Tavily не генерирует медиа: `get_provider` на нём падает, и показывать
-    человеку «unknown provider» вместо причины прочерка — врать о причине."""
+def test_jev_balance_links_to_typesafe_console_without_media_dispatch(monkeypatch, capsys):
     for spec in keys.PROVIDERS.values():
         monkeypatch.delenv(spec["env"], raising=False)
-    test_key = "fixture-tavily-key-for-balance-test"
-    monkeypatch.setenv(keys.PROVIDERS["Tavily"]["env"], test_key)
+    test_key = "fixture-typesafe-key-for-balance-test"
+    monkeypatch.setenv("TYPESAFE_API_KEY", test_key)
+    get_provider = webapp.get_provider
+
+    def media_provider(name, *args):
+        assert name != "jev"
+        return get_provider(name, *args)
+
+    monkeypatch.setattr(webapp, "get_provider", media_provider)
     rows = {row["provider"]: row for row in webapp.balances(KNOWLEDGE)}
     output = capsys.readouterr()
 
     exposed = any(test_key in value for value in (repr(rows), output.out, output.err))
-    assert not exposed, "Ключ поискового провайдера попал в ответ или журнал"
-    assert rows["Tavily"]["balance"] is None
-    assert "unknown provider" not in rows["Tavily"]["reason"]
-    assert "кредит" in rows["Tavily"]["reason"]
+    assert not exposed
+    assert rows["Jev"]["balance"] is None
+    assert "Проверка фактов" in rows["Jev"]["reason"]
+    assert rows["Jev"]["console_url"] == "https://console.typesafe.ai"
