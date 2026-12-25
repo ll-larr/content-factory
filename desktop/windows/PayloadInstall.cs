@@ -182,7 +182,7 @@ internal static class PayloadInstall
 
     private static readonly string[] RequiredFiles =
     {
-        "runtime/python/python.exe", "runtime/node/node.exe", "scripts/desktop_runtime.py", "web/index.html"
+        "runtime/python/python.exe", "runtime/node/node.exe", "scripts/desktop_runtime.py", "web/index.html", "desktop-build-sha.txt"
     };
 
     internal static InstallResult Run(string package, string app, IProgress<int> progress, CancellationToken cancel)

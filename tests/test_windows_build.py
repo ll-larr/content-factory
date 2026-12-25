@@ -12,6 +12,7 @@ from desktop.windows.guide import render_guide
 
 
 GUIDE = "# Первый ролик\n\n## Запуск\n\nРаспакуйте архив и откройте **Content Factory.exe**.\n"
+REVISION = "a" * 40
 
 
 def test_download_is_published_only_after_a_matching_hash(tmp_path, monkeypatch):
@@ -106,6 +107,8 @@ def test_release_requires_guide_but_explicit_test_package_can_use_an_offline_stu
     ("binding", "launcher is not bound"),
     ("source", "Payload differs from repository source"),
     ("extra", "differs from its allowlist"),
+    ("launcher_revision", "launcher does not identify the expected commit"),
+    ("payload_revision", "payload does not identify the expected commit"),
 ])
 def test_audit_checks_archive_members_contents_and_binding(tmp_path, monkeypatch, failure, diagnostic):
     monkeypatch.setattr(build, "REPO", tmp_path)
@@ -124,17 +127,19 @@ def test_audit_checks_archive_members_contents_and_binding(tmp_path, monkeypatch
         documents = {"licenses/Python.txt": build.Asset(vendor, "NOTICE.txt")}
         sources = {source_name: entry}
         payload = tmp_path / "payload.zip"
-        build.build_payload(payload, sources, vendors)
+        build.build_payload(payload, sources, vendors, "b" * 40 if failure == "payload_revision" else REVISION)
         if failure == "source":
             entry.write_bytes(b"# source changed after packaging")
         if failure == "extra":
             with ZipFile(payload, "a") as archive:
                 archive.writestr("knowledge/local-file.md", b"unapproved local file")
         payload_hash = sha256(payload.read_bytes()).hexdigest() if failure != "binding" else "0" * 64
-        executable = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0\x64\x86"
+        revision = "b" * 40 if failure == "launcher_revision" else REVISION
+        executable = (b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0\x64\x86" +
+                      payload_hash.encode("utf-16-le") + revision.encode("utf-16-le"))
         bundle = tmp_path / "release.zip"
         with ZipFile(bundle, "w") as archive:
-            archive.writestr(f"{build.FOLDER}/{build.EXE}", executable + payload_hash.encode("utf-16-le"))
+            archive.writestr(f"{build.FOLDER}/{build.EXE}", executable)
             archive.writestr(f"{build.FOLDER}/payload.zip", payload.read_bytes())
             archive.writestr(f"{build.FOLDER}/LICENSE", license_path.read_bytes())
             archive.writestr(f"{build.FOLDER}/START.html", build.guide_contents(test=False))
@@ -142,9 +147,9 @@ def test_audit_checks_archive_members_contents_and_binding(tmp_path, monkeypatch
 
         if diagnostic:
             with pytest.raises(ValueError, match=diagnostic):
-                build.audit(bundle, sources, vendors, documents, False)
+                build.audit(bundle, sources, vendors, documents, False, REVISION)
         else:
-            build.audit(bundle, sources, vendors, documents, False)
+            build.audit(bundle, sources, vendors, documents, False, REVISION)
 
 
 def test_guide_preserves_structure_and_escapes_html_and_unsafe_links():

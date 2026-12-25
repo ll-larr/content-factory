@@ -25,6 +25,7 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
 from factory import environment  # noqa: E402
+from factory.desktop_updates import data_directory  # noqa: E402
 from factory.providers.local_state import LockBusy, lock_file  # noqa: E402
 
 HOST = "127.0.0.1"
@@ -242,17 +243,23 @@ def _extract_ffmpeg(archive: Path, output: Path) -> None:
                 shutil.copyfileobj(entry, handle)
 
 
-def _ensure_ffmpeg(root: Path, cache: Path, env: dict, status) -> Path | None:
+def _verified_ffmpeg(root: Path, env: dict) -> Path | None:
     local = _owned(root, root / "runtime/ffmpeg")
-    media_tools = ("ffmpeg", "ffprobe")
     local_files = [_owned(root, local / name) for name in FFMPEG_FILES]
-    stamp = _owned(root, local / "checksums.json")
-    installed = _stored_hashes(stamp)
+    installed = _stored_hashes(_owned(root, local / "checksums.json"))
     if all(path.is_file() and installed.get(name) == _digest(path)
            for path, name in zip(local_files, FFMPEG_FILES)) and all(
-               _ffmpeg_version(tool, local / "bin" / f"{tool}.exe", root, env) for tool in media_tools):
+               _ffmpeg_version(tool, local / "bin" / f"{tool}.exe", root, env) for tool in ("ffmpeg", "ffprobe")):
         return local / "bin"
+    return None
 
+
+def _ensure_ffmpeg(root: Path, cache: Path, env: dict, status) -> Path | None:
+    if existing := _verified_ffmpeg(root, env):
+        return existing
+
+    local = _owned(root, root / "runtime/ffmpeg")
+    media_tools = ("ffmpeg", "ffprobe")
     # A broken local copy must not shadow a working version found on PATH.
     existing_path = os.pathsep.join(item for item in os.environ.get("PATH", "").split(os.pathsep)
                                     if Path(item) != local / "bin")
@@ -261,19 +268,20 @@ def _ensure_ffmpeg(root: Path, cache: Path, env: dict, status) -> Path | None:
         return None
 
     status("Устанавливаем FFmpeg и FFprobe.")
-    archive = _fetch_ffmpeg(root, cache, status)
+    archive = _fetch_ffmpeg(cache, cache, status)
     with tempfile.TemporaryDirectory(prefix="ffmpeg-", dir=cache) as temporary:
-        staging = _owned(root, Path(temporary))
+        staging = _owned(cache, Path(temporary))
         _extract_ffmpeg(archive, staging)
         if not all(_ffmpeg_version(tool, staging / "bin" / f"{tool}.exe", staging, env) for tool in media_tools):
             raise SetupError("Не удалось запустить установленный FFmpeg или FFprobe.")
         checksums = {name: _digest(staging / name) for name in FFMPEG_FILES}
-        for path, name in zip(local_files, FFMPEG_FILES):
+        for name in FFMPEG_FILES:
+            path = local / name
             _owned(root, path.parent).mkdir(parents=True, exist_ok=True)
-            _owned(root, staging / name).replace(_owned(root, path))
+            _owned(cache, staging / name).replace(_owned(root, path))
         info = staging / "checksums.json"
         info.write_text(json.dumps(checksums), encoding="utf-8")
-        info.replace(stamp)
+        info.replace(_owned(root, local / "checksums.json"))
     return local / "bin"
 
 
@@ -283,7 +291,7 @@ def _montage_works(node: Path, montage: Path, env: dict) -> bool:
             and _works([str(node), str(cli), "--help"], montage, env, 25))
 
 
-def _ensure_montage(root: Path, cache: Path, env: dict, status) -> None:
+def _ensure_montage(root: Path, cache: Path, env: dict, status, *, npm_cache: Path | None = None) -> None:
     montage = _owned(root, root / "montage")
     node = root / environment.DESKTOP_NODE
     npm = root / NPM_CLI
@@ -295,7 +303,8 @@ def _ensure_montage(root: Path, cache: Path, env: dict, status) -> None:
         return
 
     status("Устанавливаем зависимости монтажа.")
-    npm_cache = _owned(root, cache / "npm")
+    if npm_cache is None:
+        npm_cache = _owned(root, cache / "npm")
     with tempfile.TemporaryDirectory(prefix="montage-", dir=cache) as temporary:
         staging = _owned(root, Path(temporary))
         for name, path in inputs.items():
@@ -378,16 +387,25 @@ def _prepare(root: Path, status) -> None:
 
     cache = _owned(root, root / "runtime/cache")
     cache.mkdir(exist_ok=True)
+    profile_app = data_directory(root)
+    shared_cache = _owned(profile_app, profile_app / "runtime/cache")
+    shared_cache.mkdir(exist_ok=True)
     env = _tool_env(root, cache)
     if not _works([str(node), "-e", CHECK_NODE], root, env):
         raise SetupError("Не удалось запустить встроенный Node.js для Windows x64.")
     env_path = [str(root / environment.DESKTOP_NODE.parent)]
-    with lock_file(_owned(root, cache / "setup.lock"), timeout=15):
-        media_bin = _ensure_ffmpeg(root, cache, env, status)
+    with lock_file(_owned(shared_cache, shared_cache / "setup.lock"), timeout=15):
+        media_bin = None
+        if profile_app != root:
+            archive = _owned(shared_cache, shared_cache / FFMPEG_ARCHIVE)
+            if archive.is_file() and _digest(archive) == FFMPEG_SHA256:
+                media_bin = _verified_ffmpeg(profile_app, env)
+        if media_bin is None:
+            media_bin = _ensure_ffmpeg(root, shared_cache, env, status)
         if media_bin:
             env_path.insert(0, str(media_bin))
         try:
-            _ensure_montage(root, cache, env, status)
+            _ensure_montage(root, cache, env, status, npm_cache=_owned(shared_cache, shared_cache / "npm"))
         except (OSError, subprocess.SubprocessError) as exc:
             raise SetupError("Не удалось установить зависимости монтажа.") from exc
         try:
@@ -423,32 +441,48 @@ def _stop_on_input(server: ThreadingHTTPServer, commands) -> None:
     server.shutdown()
 
 
-def _serve(root: Path, ready, commands=None) -> None:
+def _serve(root: Path, ready, commands=None, port: int = 0) -> str | None:
     import serve
     from factory.env import load_env
 
-    projects = _owned(root, root / "projects")
+    data = data_directory(root)
+    projects = _owned(data, data / "projects")
     projects.mkdir(exist_ok=True)
-    profile = _owned(root, root / ".env")
+    profile = _owned(data, data / ".env")
     if not profile.exists():
         profile.touch(exist_ok=True)
-    load_env(root)
+    load_env(data)
+    if data != root:
+        for setting in ("CONTENT_FACTORY_WANGP_ROOT", "CONTENT_FACTORY_LORA_DIR"):
+            value = os.environ.get(setting)
+            if value and not Path(value).is_absolute():
+                os.environ[setting] = str(data / value)
     serve.PROJECTS_ROOT = projects
+    serve.ENV_ROOT = data
 
     while True:
-        with ThreadingHTTPServer((HOST, 0), serve.Handler) as server:
+        try:
+            server = ThreadingHTTPServer((HOST, port), serve.Handler)
+        except OSError:
+            if not port:
+                raise
+            port = 0  # The preferred port is only for retaining the WebView origin on restart.
+            continue
+        with server:
             if server.server_port == 8765:
                 continue  # Порт обычной панели не участвует в протоколе лаунчера.
+            serve.configure_updates(server, root=root)
             ready(f"http://{HOST}:{server.server_port}/")
             source = sys.stdin if commands is None else commands
             threading.Thread(target=_stop_on_input, args=(server, source), daemon=True).start()
             server.serve_forever(poll_interval=0.15)
-            return
+        return serve.finish_update(server)
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--desktop-port", type=int, default=0)
     protocol = sys.stdout
 
     def emit(prefix, message):
@@ -456,7 +490,7 @@ def main(argv=None) -> int:
 
     try:
         args, unknown = parser.parse_known_args(argv)
-        if unknown:
+        if unknown or args.desktop_port == 8765 or not 0 <= args.desktop_port <= 65535:
             raise SetupError("Неизвестный параметр запуска приложения.")
         root = SCRIPTS.parent
         with redirect_stdout(sys.stderr):
@@ -467,7 +501,9 @@ def main(argv=None) -> int:
                 emit("CF_STATUS", "Компоненты приложения готовы.")
             else:
                 os.chdir(root)
-                _serve(root, lambda url: emit("CF_READY", url), commands)
+                update = _serve(root, lambda url: emit("CF_READY", url), commands, args.desktop_port)
+                if update is not None:
+                    emit("CF_UPDATE", update)
     except SetupError as exc:
         emit("CF_ERROR", str(exc))
         return 1

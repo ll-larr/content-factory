@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -15,12 +16,16 @@ internal sealed class PanelProcess : IDisposable
     private readonly TaskCompletionSource<Uri> ready = new TaskCompletionSource<Uri>(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource<bool> exited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Task output;
+    private DesktopRelease requestedUpdate;
+    private bool sawUpdate;
 
-    internal PanelProcess(string app, string smokeRoot, Action<string> status)
+    internal PanelProcess(string app, string profile, bool smoke, int preferredPort, Action<string> status)
     {
         var python = Path.Combine(app, "runtime", "python", "python.exe");
         var script = Path.Combine(app, "scripts", "desktop_runtime.py");
-        var start = new ProcessStartInfo(python, "-I -B -X utf8 -u \"" + script + "\"")
+        var arguments = "-I -B -X utf8 -u \"" + script + "\"";
+        if (preferredPort != 0) arguments += " --desktop-port " + preferredPort.ToString(CultureInfo.InvariantCulture);
+        var start = new ProcessStartInfo(python, arguments)
         {
             WorkingDirectory = app,
             UseShellExecute = false,
@@ -31,7 +36,12 @@ internal sealed class PanelProcess : IDisposable
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
-        if (smokeRoot != null) IsolateEnvironment(start, app, smokeRoot);
+        if (smoke) IsolateEnvironment(start, app, profile);
+        else
+        {
+            start.EnvironmentVariables["CF_DESKTOP_UPDATE_PROFILE"] = profile;
+            start.EnvironmentVariables["CF_DESKTOP_BUILD_SHA"] = PayloadIdentity.BuildSha;
+        }
 
         job = CreateJobObject(IntPtr.Zero, null);
         process = new Process {StartInfo = start, EnableRaisingEvents = true};
@@ -96,11 +106,24 @@ internal sealed class PanelProcess : IDisposable
                     var message = ProtocolText(line.Substring(9));
                     ready.TrySetException(message == null ? StartFailure() : new LaunchFailure("runtime_error", message));
                 }
+                else if (ready.Task.Status == TaskStatus.RanToCompletion && line.StartsWith("CF_UPDATE ", StringComparison.Ordinal))
+                {
+                    requestedUpdate = sawUpdate ? null : DesktopRelease.Parse(line.Substring(10));
+                    sawUpdate = true;
+                }
             }
         }
         catch (IOException) { }
         catch (ObjectDisposedException) { }
         finally { ready.TrySetException(StartFailure()); }
+    }
+
+    internal async Task<DesktopRelease> UpdateAfterExit()
+    {
+        await exited.Task;
+        if (await Task.WhenAny(output, Task.Delay(3000)) != output) return null;
+        try { return process.ExitCode == 0 ? requestedUpdate : null; }
+        catch (InvalidOperationException) { return null; }
     }
 
     private static string ProtocolText(string message)

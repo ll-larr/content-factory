@@ -29,6 +29,7 @@ NODE = "node-v24.14.0-win-x64"
 SDK = "microsoft.web.webview2.1.0.4402.50.nupkg"
 YAML = "pyyaml-6.0.3-cp312-cp312-win_amd64.whl"
 PSL = "publicsuffixlist-1.1.2.20261218-py3-none-any.whl"
+BUILD_MARKER = "desktop-build-sha.txt"
 
 # Python's publisher Sigstore bundle supplies the message digest, Node publishes
 # SHASUMS256.txt, and PyPI provides the two hashes in its release metadata.
@@ -62,7 +63,7 @@ APP_SCRIPTS = """
 WEB_FILES = """
     app.css app.js cover-short.svg cover-wide.svg favicon.svg icons.js index.html
     production.css production.js projects.css references.css references.js
-    theme.js timeline.css timeline.js workflow.js vendor/astryx/LICENSE
+    theme.js timeline.css timeline.js updates.css updates.js workflow.js vendor/astryx/LICENSE
     vendor/astryx/fonts.css vendor/astryx/theme.css vendor/lucide/LICENSE
 """.split()
 MONTAGE_FILES = """
@@ -248,7 +249,14 @@ def write_member(archive: ZipFile, name: str, contents: bytes, *, compression: i
     archive.writestr(member, contents, compress_type=compression, compresslevel=6)
 
 
-def build_payload(path: Path, sources: dict[str, Path], vendors: dict[str, Asset]) -> None:
+def build_revision() -> str:
+    revision = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=REPO, text=True).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("A full Git commit SHA is required to identify the Windows build")
+    return revision
+
+
+def build_payload(path: Path, sources: dict[str, Path], vendors: dict[str, Asset], revision: str) -> None:
     with ZipFile(path, "w") as archive:
         for name, source in sources.items():
             contents = read_source(name, source)
@@ -259,9 +267,10 @@ def build_payload(path: Path, sources: dict[str, Path], vendors: dict[str, Asset
             check_name(name)
             write_member(archive, name, asset.read())
         write_member(archive, PYTHON_PATH, PYTHON_PATH_CONTENT)
+        write_member(archive, BUILD_MARKER, (revision + "\n").encode("ascii"))
 
 
-def compile_launcher(stage: Path, documents: dict[str, Asset], payload_hash: str) -> Path:
+def compile_launcher(stage: Path, documents: dict[str, Asset], payload_hash: str, revision: str) -> Path:
     framework = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319"
     compiler = framework / "csc.exe"
     if not compiler.is_file():
@@ -271,7 +280,8 @@ def compile_launcher(stage: Path, documents: dict[str, Asset], payload_hash: str
         raise ValueError("Launcher.cs is required")
     identity = stage / "PayloadIdentity.cs"
     identity.write_text(
-        f'internal static class PayloadIdentity {{ internal const string Sha256 = "{payload_hash}"; }}\n',
+        f'internal static class PayloadIdentity {{ internal const string Sha256 = "{payload_hash}"; '
+        f'internal const string BuildSha = "{revision}"; }}\n',
         encoding="utf-8",
     )
     exe = stage / EXE
@@ -308,7 +318,8 @@ def audit_names(archive: ZipFile, expected: set[str]) -> None:
         raise ValueError(f"Archive differs from its allowlist ({len(expected - names)} missing, {len(names - expected)} unexpected)")
 
 
-def audit(bundle: Path, sources: dict[str, Path], vendors: dict[str, Asset], documents: dict[str, Asset], test: bool) -> None:
+def audit(bundle: Path, sources: dict[str, Path], vendors: dict[str, Asset], documents: dict[str, Asset],
+          test: bool, revision: str) -> None:
     expected = {f"{FOLDER}/{leaf}" for leaf in (EXE, "payload.zip", "START.html", "LICENSE", *documents)}
     with ZipFile(bundle) as archive:
         audit_names(archive, expected)
@@ -320,6 +331,8 @@ def audit(bundle: Path, sources: dict[str, Path], vendors: dict[str, Asset], doc
             raise ValueError("The launcher must be a Windows x64 executable")
         if payload_hash.encode("utf-16-le") not in exe:
             raise ValueError("The launcher is not bound to this payload ZIP")
+        if revision.encode("utf-16-le") not in exe:
+            raise ValueError("The launcher does not identify the expected commit")
         start = archive.read(f"{FOLDER}/START.html")
         check_text("START.html", start)
         if start != guide_contents(test):
@@ -330,7 +343,7 @@ def audit(bundle: Path, sources: dict[str, Path], vendors: dict[str, Asset], doc
             if archive.read(f"{FOLDER}/{name}") != asset.read():
                 raise ValueError(f"SDK file or license differs from verified source: {name}")
 
-    payload_names = {*sources, *vendors, PYTHON_PATH}
+    payload_names = {*sources, *vendors, PYTHON_PATH, BUILD_MARKER}
     with ZipFile(BytesIO(payload)) as archive:
         audit_names(archive, payload_names)
         for name, source in sources.items():
@@ -344,6 +357,8 @@ def audit(bundle: Path, sources: dict[str, Path], vendors: dict[str, Asset], doc
                 raise ValueError(f"Runtime differs from verified archive: {name}")
         if archive.read(PYTHON_PATH) != PYTHON_PATH_CONTENT:
             raise ValueError("Unexpected embedded Python module search path")
+        if archive.read(BUILD_MARKER) != (revision + "\n").encode("ascii"):
+            raise ValueError("The payload does not identify the expected commit")
     print(f"Audited {len(payload_names)} payload files and {len(expected)} release files")
     print(f"Payload SHA-256 {payload_hash}")
     print(f"Bundle SHA-256 {digest(bundle)}")
@@ -363,7 +378,8 @@ def guide_contents(test: bool) -> bytes:
     raise ValueError("ONBOARDING.md is required to generate the release's START.html")
 
 
-def build(work: Path, sources: dict[str, Path], vendors: dict[str, Asset], documents: dict[str, Asset], test: bool) -> None:
+def build(work: Path, sources: dict[str, Path], vendors: dict[str, Asset], documents: dict[str, Asset],
+          test: bool, revision: str) -> None:
     help_text = guide_contents(test)
     check_text("START.html", help_text)
     if os.name != "nt":
@@ -372,8 +388,8 @@ def build(work: Path, sources: dict[str, Path], vendors: dict[str, Asset], docum
     with TemporaryDirectory(prefix="windows-build-", dir=work) as directory:
         stage = Path(directory)
         payload = stage / "payload.zip"
-        build_payload(payload, sources, vendors)
-        exe = compile_launcher(stage, documents, digest(payload))
+        build_payload(payload, sources, vendors, revision)
+        exe = compile_launcher(stage, documents, digest(payload), revision)
         temporary = stage / output.name
         with ZipFile(temporary, "w") as archive:
             write_member(archive, f"{FOLDER}/{EXE}", exe.read_bytes())
@@ -382,7 +398,7 @@ def build(work: Path, sources: dict[str, Path], vendors: dict[str, Asset], docum
             write_member(archive, f"{FOLDER}/START.html", help_text)
             for name, asset in sorted(documents.items()):
                 write_member(archive, f"{FOLDER}/{name}", asset.read())
-        audit(temporary, sources, vendors, documents, test)
+        audit(temporary, sources, vendors, documents, test, revision)
         temporary.replace(output)
     print(f"Bundle {output}")
 
@@ -399,14 +415,15 @@ def main() -> None:
     files = prepare(work / "cache")
     if arguments.prepare:
         return
+    revision = build_revision()
     sources = repository_files()
     with ExitStack() as stack:
         archives = {name: stack.enter_context(ZipFile(path)) for name, path in files.items()}
         vendors, documents = vendor_assets(archives)
         if arguments.audit:
-            audit(arguments.audit, sources, vendors, documents, arguments.audit.name == f"{BUNDLE}-test.zip")
+            audit(arguments.audit, sources, vendors, documents, arguments.audit.name == f"{BUNDLE}-test.zip", revision)
         else:
-            build(work, sources, vendors, documents, arguments.test_package)
+            build(work, sources, vendors, documents, arguments.test_package, revision)
 
 
 if __name__ == "__main__":

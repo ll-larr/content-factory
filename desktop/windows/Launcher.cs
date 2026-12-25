@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -22,8 +23,19 @@ internal static class Launcher
     private static int Main(string[] args)
     {
         var smoke = args.Length > 0 && args[0] == "--smoke-test";
+        var updating = args.Length > 0 && args[0] == DesktopUpdates.ActivationArgument;
         var session = Guid.NewGuid();
-        if (args.Length != 0 && (!smoke || (args.Length != 1 &&
+        var port = 0;
+        DesktopRelease activation = null;
+        if (updating)
+        {
+            if (args.Length != 4 || !Guid.TryParseExact(args[1], "D", out session) ||
+                !Int32.TryParse(args[2], NumberStyles.None, CultureInfo.InvariantCulture, out port) ||
+                port == 8765 || port < 0 || port > 65535) return 2;
+            activation = DesktopRelease.Parse(PayloadIdentity.BuildSha + " " + args[3]);
+            if (activation == null) return 2;
+        }
+        else if (args.Length != 0 && (!smoke || (args.Length != 1 &&
             (args.Length != 3 || args[1] != "--smoke-session" || !Guid.TryParseExact(args[2], "D", out session)))))
             return 2;
 
@@ -40,36 +52,72 @@ internal static class Launcher
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (!smoke && String.IsNullOrEmpty(local)) throw InstallFiles.UnsafePath();
             var profile = smoke ? Path.Combine(smokeFolder, "profile") : Path.GetFullPath(Path.Combine(local, "ContentFactory"));
+            if (activation != null && !DesktopUpdates.IsCurrentDistribution(profile, activation)) return 2;
+            using (var ready = activation == null ? null : DesktopUpdates.OpenActivation(session))
             using (var instance = new Mutex(false, MutexName(profile)))
             {
-                var acquired = false;
+                var acquired = DesktopUpdates.Acquire(instance, updating ? 30000 : 0);
                 try
                 {
-                    try { acquired = instance.WaitOne(0); }
-                    catch (AbandonedMutexException) { acquired = true; }
                     if (!acquired)
                     {
-                        if (!smoke) MessageBox.Show("Content Factory уже запущена.", ProductName,
+                        if (!smoke && !updating) MessageBox.Show("Content Factory уже запущена.", ProductName,
                             MessageBoxButtons.OK, MessageBoxIcon.Information);
                         return 3;
                     }
 
                     var report = smoke ? new SmokeReport(smokeFolder) : null;
                     if (report != null) report.Write();
-                    using (var window = new LauncherWindow(profile, report))
+                    var confirmed = false;
+                    Action activate = null;
+                    if (ready != null)
                     {
-                        Application.Run(window);
-                        if (report == null) return 0;
-                        report.Write();
-                        return report.Success ? 0 : 1;
+                        activate = () =>
+                        {
+                            DesktopUpdates.Activate(profile, activation);
+                            ready.Set();
+                            confirmed = true;
+                        };
                     }
+
+                    var recovering = false;
+                    if (!smoke && !updating)
+                    {
+                        var active = DesktopUpdates.Active(profile);
+                        if (active != null && !DesktopUpdates.IsCurrentDistribution(profile, active))
+                        {
+                            if (DesktopUpdates.TrySwitch(profile, active, 0, instance, ref acquired)) return 0;
+                            recovering = true;
+                        }
+                    }
+
+                    while (acquired)
+                    {
+                        DesktopRelease next;
+                        using (var window = new LauncherWindow(profile, report, port, confirmed ? null : activate, recovering))
+                        {
+                            Application.Run(window);
+                            if (report != null)
+                            {
+                                report.Write();
+                                return report.Success ? 0 : 1;
+                            }
+                            if (updating && !confirmed) return 1;
+                            next = window.PendingUpdate;
+                            port = window.RestartPort;
+                        }
+                        if (next == null) return 0;
+                        if (DesktopUpdates.TrySwitch(profile, next, port, instance, ref acquired)) return 0;
+                        recovering = true;
+                    }
+                    return 3;
                 }
                 finally { if (acquired) instance.ReleaseMutex(); }
             }
         }
         catch (Exception error)
         {
-            if (!smoke)
+            if (!smoke && !updating)
             {
                 var failure = error as LaunchFailure;
                 MessageBox.Show(failure == null ? "Не удалось открыть Content Factory. Распакуйте полный дистрибутив и повторите запуск." : failure.Message,
@@ -136,6 +184,9 @@ internal sealed class LauncherWindow : Form
     private readonly string app;
     private readonly string distribution = AppDomain.CurrentDomain.BaseDirectory;
     private readonly SmokeReport smoke;
+    private readonly int preferredPort;
+    private readonly Action activate;
+    private readonly bool recovering;
     private readonly TableLayoutPanel cover;
     private readonly Label heading;
     private readonly Label message;
@@ -154,17 +205,22 @@ internal sealed class LauncherWindow : Form
     private FormBorderStyle windowedBorder;
     private Rectangle windowedBounds;
     private string stage;
+    internal DesktopRelease PendingUpdate { get; private set; }
+    internal int RestartPort { get; private set; }
 
     private static readonly Color Background = Color.FromArgb(18, 22, 31);
     private static readonly Color TextColor = Color.FromArgb(244, 246, 250);
     private static readonly Color Subtle = Color.FromArgb(181, 194, 214);
     private static readonly Color Accent = Color.FromArgb(187, 170, 255);
 
-    internal LauncherWindow(string profile, SmokeReport smoke)
+    internal LauncherWindow(string profile, SmokeReport smoke, int preferredPort, Action activate, bool recovering)
     {
         this.profile = profile;
         this.smoke = smoke;
-        app = Path.GetFullPath(Path.Combine(profile, "app"));
+        this.preferredPort = preferredPort;
+        this.activate = activate;
+        this.recovering = recovering;
+        app = smoke == null ? DesktopUpdates.ApplicationDirectory(profile) : Path.Combine(profile, "app");
         Text = Launcher.ProductName;
         try { appIcon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
         catch (ArgumentException) { }
@@ -262,7 +318,7 @@ internal sealed class LauncherWindow : Form
         retry.Visible = false;
         progressBar.Show();
         progressBar.Style = ProgressBarStyle.Marquee;
-        heading.Text = "Подготовка к запуску";
+        heading.Text = recovering ? "Запускаем предыдущую версию" : "Подготовка к запуску";
         SetStage("payload", "Проверяем архив приложения…");
         var progress = new Progress<int>(value =>
         {
@@ -287,7 +343,8 @@ internal sealed class LauncherWindow : Form
             cancel.ThrowIfCancellationRequested();
 
             SetStage("runtime", "Запускаем локальную панель…");
-            var current = new PanelProcess(app, smoke == null ? null : profile, text => UpdateProgressMessage("runtime", text));
+            var current = new PanelProcess(app, profile, smoke != null, preferredPort,
+                text => UpdateProgressMessage("runtime", text));
             panel = current;
             origin = await current.WaitForUrl(cancel);
             cancel.ThrowIfCancellationRequested();
@@ -307,6 +364,7 @@ internal sealed class LauncherWindow : Form
             cover.Hide();
             web.BringToFront();
             web.Focus();
+            if (activate != null) activate();
             ObserveExit(current);
             return;
         }
@@ -321,6 +379,7 @@ internal sealed class LauncherWindow : Form
             smoke.Error = failure.Code;
             BeginInvoke(new Action(Close));
         }
+        else if (activate != null) BeginInvoke(new Action(Close));
         else DisplayFailure(failure);
     }
 
@@ -475,8 +534,21 @@ internal sealed class LauncherWindow : Form
     {
         await current.Exited;
         if (closing || panel != current) return;
+        var next = await current.UpdateAfterExit();
+        if (closing || panel != current) return;
+        var port = origin.Port;
         await StopPanel();
-        if (!closing) DisplayFailure(new LaunchFailure("runtime_exit", "Локальная панель завершила работу. Повторите запуск."));
+        if (closing) return;
+        if (next == null || next.Version == PayloadIdentity.BuildSha)
+        {
+            DisplayFailure(new LaunchFailure("runtime_exit", "Локальная панель завершила работу. Повторите запуск."));
+            return;
+        }
+        PendingUpdate = next;
+        RestartPort = port;
+        if (cancellation != null) cancellation.Dispose();
+        allowClose = true;
+        Close();
     }
 
     private async void CloseRequested(object sender, FormClosingEventArgs args)

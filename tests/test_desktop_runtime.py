@@ -305,6 +305,7 @@ def test_server_uses_loopback_profile_and_stops_on_command(tmp_path, monkeypatch
 
     monkeypatch.setattr(sys, "stdin", Input())
     monkeypatch.setattr(serve, "PROJECTS_ROOT", tmp_path / "initial")
+    monkeypatch.setattr(serve, "ENV_ROOT", tmp_path / "initial")
     worker = threading.Thread(target=desktop._serve, args=(tmp_path, ready.put), daemon=True)
     worker.start()
     try:

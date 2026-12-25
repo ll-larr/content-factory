@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import os
 import re
 import sys
 import threading
@@ -28,7 +29,16 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from factory import autopilot, environment, references, timeline, webapp   # noqa: E402
+ROOT = Path(__file__).resolve().parent.parent
+
+if (__name__ == "__main__" and (ROOT / ".git").exists()
+        and not os.environ.get("CF_DESKTOP_UPDATE_PROFILE")):
+    from panel_supervisor import CHILD_FLAG, supervise
+
+    if CHILD_FLAG not in sys.argv[1:]:
+        sys.exit(supervise(ROOT, sys.argv[1:]))
+
+from factory import autopilot, environment, references, timeline, updates, webapp  # noqa: E402
 from factory.env import load_env                              # noqa: E402
 from factory.manifest import ManifestConflict, ManifestError  # noqa: E402
 from factory.tasks import TaskBusyError, TaskRunner           # noqa: E402
@@ -36,10 +46,12 @@ from factory.webapp import WebappError                        # noqa: E402
 
 HOST = "127.0.0.1"
 PROJECTS_ROOT = Path("projects")
-ROOT = Path(__file__).resolve().parent.parent
+ENV_ROOT = ROOT
 WEB_DIR = ROOT / "web"
 POST_MAX_BYTES = 1024 * 1024
 IMPORT_MAX_BYTES = 64 * 1024 * 1024
+_UPDATE_POSTS = {"/api/updates/defer", "/api/updates/install"}
+_NO_UPDATES = updates.UpdateController(None)
 
 # URL указывает на конкретный ресурс панели. Каталоги и другие файлы web
 # (например, исходные лицензии) сервер не публикует.
@@ -57,6 +69,8 @@ PANEL_ASSETS = {
     "/references.css": "references.css",
     "/references.js": "references.js",
     "/projects.css": "projects.css",
+    "/updates.css": "updates.css",
+    "/updates.js": "updates.js",
     "/icons.js": "icons.js",
     "/favicon.svg": "favicon.svg",
     "/favicon.ico": "favicon.svg",
@@ -98,6 +112,33 @@ RUNNER.on_finished = lambda task: autopilot.step(
     RUNNER, PROJECTS_ROOT, task, repo_root=ROOT)
 
 
+def _ensure_update_idle() -> None:
+    from factory.project_edit import _generation_is_active
+    from factory.safety import is_safe_name
+
+    if RUNNER.is_running():
+        raise updates.UpdateBlocked(updates.BUSY_MESSAGE)
+    root = PROJECTS_ROOT.resolve()
+    if root.is_dir() and any(
+            is_safe_name(path.name) and path.is_dir() and path.resolve().parent == root
+            and (path / "project.json").is_file() and _generation_is_active(path)
+            for path in root.iterdir()):
+        raise updates.UpdateBlocked("Дождитесь завершения активной генерации в проектах.")
+
+
+def configure_updates(server, *, root=ROOT, restart_git=False) -> None:
+    server.updates = updates.UpdateController(
+        updates.backend_for(root, restart_git=restart_git, ensure_idle=_ensure_update_idle),
+        busy=lambda: RUNNER.is_running(),
+        ensure_idle=_ensure_update_idle,
+        request_shutdown=server.shutdown,
+    )
+
+
+def finish_update(server) -> str | None:
+    return server.updates.finish()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "content-factory-panel"
 
@@ -110,7 +151,10 @@ class Handler(BaseHTTPRequestHandler):
         # должно исполняться как чужой скрипт и вставляться в чужую страницу.
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
-                         "default-src 'self'; media-src 'self'; img-src 'self' data:")
+                         "default-src 'self'; media-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+        if (ctype.partition(";")[0] in {"text/html", "text/javascript", "text/css"}
+                or self.path.startswith("/api/updates")):
+            self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -123,6 +167,64 @@ class Handler(BaseHTTPRequestHandler):
 
         self._json({"error": _redact(message)}, code)
 
+    def _updates(self) -> updates.UpdateController:
+        return getattr(getattr(self, "server", None), "updates", _NO_UPDATES)
+
+    def _update_origin(self, *, post: bool) -> None:
+        port = self.server.server_port
+        suffix = "" if port == 80 else f":{port}"
+        allowed = {HOST + suffix, "localhost" + suffix}
+        if port == 80:
+            allowed.update({f"{HOST}:80", "localhost:80"})
+        hosts = self.headers.get_all("Host", [])
+        origins = self.headers.get_all("Origin", [])
+        host = hosts[0].lower() if len(hosts) == 1 else ""
+        if host not in allowed or ((post or origins) and origins != [f"http://{host}"]):
+            raise updates.UpdateRequestError(400, "Действие доступно из открытой локальной панели.")
+
+    def _update_get(self, query: str) -> None:
+        controller = self._updates()
+        try:
+            self._update_origin(post=False)
+            if query not in {"", "refresh=1"}:
+                raise updates.UpdateRequestError(400, "Некорректный запрос проверки обновлений.")
+            return self._json(controller.status(refresh=query == "refresh=1"))
+        except updates.UpdateRequestError as error:
+            return self._json(controller.response_error(str(error)), error.code)
+
+    def _update_post(self, path: str, query: str) -> None:
+        controller = self._updates()
+        try:
+            self._update_origin(post=True)
+            if (query or self.headers.get_all("Transfer-Encoding")
+                    or len(self.headers.get_all("Content-Type", [])) != 1
+                    or self.headers.get_content_type() != "application/json"):
+                raise updates.UpdateRequestError(400, "Ожидается запрос с телом application/json.")
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or re.fullmatch(r"[0-9]{1,3}", lengths[0]) is None:
+                raise updates.UpdateRequestError(400, "Некорректная длина запроса.")
+            size = int(lengths[0])
+            # Поля тела короткие. Ограничение ожидания защищает поток HTTP,
+            # если соединение оборвалось до получения всего тела.
+            self.connection.settimeout(5)
+            body = self.rfile.read(size)
+            fields = json.loads(body.decode("utf-8"), object_pairs_hook=tuple)
+            if (len(body) != size or not isinstance(fields, tuple) or len(fields) != 1
+                    or fields[0][0] != "version" or not updates.valid_version(fields[0][1])):
+                raise updates.UpdateRequestError(400, "Укажите полный идентификатор версии обновления.")
+            version = fields[0][1]
+            if path == "/api/updates/defer":
+                return self._json(controller.defer(version))
+            result, accept = controller.begin_install(version)
+            try:
+                return self._json(result)
+            finally:
+                accept()
+        except updates.UpdateRequestError as error:
+            return self._json(controller.response_error(str(error)), error.code)
+        except (ValueError, TimeoutError, RecursionError):
+            return self._json(controller.response_error("Некорректное тело запроса."), 400)
+
     # --- маршруты ---
     def do_GET(self) -> None:                       # noqa: N802 (имя из stdlib)
         url = urlparse(self.path)
@@ -132,6 +234,8 @@ class Handler(BaseHTTPRequestHandler):
             if asset:
                 file = WEB_DIR / asset
                 return self._file(file, PANEL_MIME_TYPES[file.suffix])
+            if path == "/api/updates":
+                return self._update_get(url.query)
             if path == "/api/projects":
                 return self._json(webapp.project_index(PROJECTS_ROOT))
             if path.startswith("/api/project/"):
@@ -154,7 +258,7 @@ class Handler(BaseHTTPRequestHandler):
                                        webapp.latest_production_run(project)})
                 return self._production_extension(action, query)
             if path == "/api/keys":
-                return self._json({"keys": webapp.keys_state(ROOT)})
+                return self._json({"keys": webapp.keys_state(ENV_ROOT)})
             if path == "/api/text":
                 q = parse_qs(url.query)
                 name = (q.get("project") or [""])[0]
@@ -244,6 +348,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:                      # noqa: N802
         url = urlparse(self.path)
+        if url.path in _UPDATE_POSTS:
+            return self._update_post(url.path, url.query)
         origin = self.headers.get("Origin")
         if origin is not None:
             try:
@@ -280,21 +386,24 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b""
         if len(raw) != length:
             return self._error(400, "Тело запроса неполное")
-        if reference_upload:
-            return self._upload_reference(url.query, raw)
-        if timeline_upload:
-            return self._upload_timeline(url.query, raw)
         try:
-            payload = json.loads(raw.decode("utf-8") or "{}")
-        except (ValueError, UnicodeDecodeError):
-            return self._error(400, "тело запроса не разбирается как JSON")
-        if not isinstance(payload, dict):
-            return self._error(400, "тело запроса должно быть объектом JSON")
-        try:
-            with self._manual_request(url.path, payload):
-                return self._post_json(url.path, payload)
+            with self._updates().operation():
+                if reference_upload:
+                    return self._upload_reference(url.query, raw)
+                if timeline_upload:
+                    return self._upload_timeline(url.query, raw)
+                try:
+                    payload = json.loads(raw.decode("utf-8") or "{}")
+                except (ValueError, UnicodeDecodeError):
+                    return self._error(400, "тело запроса не разбирается как JSON")
+                if not isinstance(payload, dict):
+                    return self._error(400, "тело запроса должно быть объектом JSON")
+                with self._manual_request(url.path, payload):
+                    return self._post_json(url.path, payload)
         except WebappError as e:
             return self._error(400, str(e))
+        except updates.UpdateRequestError as error:
+            return self._error(error.code, str(error))
         except (ManifestConflict, references.ReferenceConflict, TaskBusyError) as e:
             return self._error(409, str(e))
         except (ManifestError, ValueError) as e:
@@ -461,7 +570,7 @@ class Handler(BaseHTTPRequestHandler):
                 {k: v for k, v in payload.items() if k != "project"}))
         if path == "/api/keys":
             return self._json({"key": webapp.set_key(
-                ROOT, payload.get("provider", ""), payload.get("value", ""))})
+                ENV_ROOT, payload.get("provider", ""), payload.get("value", ""))})
         return self._error(404, f"нет маршрута {path}")
 
     @staticmethod
@@ -614,10 +723,12 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true",
                     help="не открывать браузер автоматически")
+    ap.add_argument("--panel-server-process", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--panel-port-file", type=Path, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     # Ключи из .env рядом с корнем: на чужой машине это единственный способ
     # задать их, не воюя с системными переменными окружения.
-    load_env(Path(__file__).resolve().parent.parent)
+    load_env(ENV_ROOT)
 
     if not WEB_DIR.exists():
         print(f"нет каталога {WEB_DIR} — панель не собрана")
@@ -635,8 +746,11 @@ def main(argv=None) -> int:
         print()
 
     server = ThreadingHTTPServer((HOST, args.port), Handler)
-    url = f"http://{HOST}:{args.port}/"
-    print(f"Панель: {url}   (Ctrl+C — остановить)")
+    configure_updates(server, restart_git=args.panel_server_process)
+    if args.panel_port_file:
+        args.panel_port_file.write_text(str(server.server_port), encoding="ascii")
+    url = f"http://{HOST}:{server.server_port}/"
+    print(f"Панель: {url}   (Ctrl+C — остановить)", flush=True)
     if not args.no_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
@@ -645,6 +759,11 @@ def main(argv=None) -> int:
         print("\nОстановлено.")
     finally:
         server.server_close()
+    if server.updates.restarting():
+        from panel_supervisor import RESTART_EXIT_CODE
+
+        finish_update(server)
+        return RESTART_EXIT_CODE
     return 0
 
 

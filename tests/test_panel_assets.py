@@ -36,7 +36,8 @@ def _asset(get, path, expected_type):
     assert status == 200, path
     assert headers.get_content_type() == expected_type, path
     assert headers["X-Content-Type-Options"] == "nosniff"
-    assert headers["Content-Security-Policy"] == "default-src 'self'; media-src 'self'; img-src 'self' data:"
+    assert headers["Content-Security-Policy"] == (
+        "default-src 'self'; media-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
     return body
 
 
@@ -54,6 +55,13 @@ def test_astryx_theme_fonts_and_icons(get):
 
     assert b"window.cfIcon" in _asset(get, "/icons.js", "text/javascript")
     assert b"FactoryWorkflow" in _asset(get, "/workflow.js", "text/javascript")
+
+
+def test_update_assets_bypass_browser_cache(get):
+    for path, mime in (("/", "text/html"), ("/updates.css", "text/css"),
+                       ("/updates.js", "text/javascript")):
+        assert _asset(get, path, mime)
+        assert get(path)[1]["Cache-Control"] == "no-store"
 
 
 @pytest.mark.parametrize(("name", "aspect"), [("wide", (16, 9)), ("short", (9, 16))])
