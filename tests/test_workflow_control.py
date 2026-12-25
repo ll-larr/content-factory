@@ -150,6 +150,23 @@ def test_checkpoint_records_derived_stage_for_item_then_clears_on_cancel(project
     assert state["status"] == "cancelled" and state["current_stage"] is None and state["current_episode"] is None
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_autopilot_route_starts_selected_episode(project, panel, monkeypatch, nested):
+    webapp.set_project_settings(project, {"autonomy": "full", "bypass_permission": True})
+    request, runner = panel
+    monkeypatch.setattr(runner, "start", lambda _cmd, meta: meta)
+    code, result = request("/api/autopilot", {})
+    assert code == 400 and "серии" in result["error"]
+    assert webapp.latest_production_run(project) is None
+
+    scope = {"episodes": ["ep02"]}
+    code, result = request("/api/autopilot", {"confirmation": scope} if nested else scope)
+    assert code == 200, result
+    assert result["run"]["episodes"] == ["ep02"]
+    assert result["run"]["bypass_permission"] is True
+    assert result["task"]["run_id"] == result["run"]["run_id"]
+
+
 def test_stored_cancelling_run_blocks_mutations_until_the_run_is_closed(project, panel, monkeypatch):
     from factory import production_web
 
@@ -162,7 +179,7 @@ def test_stored_cancelling_run_blocks_mutations_until_the_run_is_closed(project,
     blocked = ["/api/approve", "/api/review", "/api/review-all", "/api/production/decide", "/api/production/edit",
                "/api/production/reshoot", "/api/production/restore", "/api/production/import", "/api/production/migrate",
                "/api/settings", "/api/mixer", "/api/models", "/api/run", "/api/text", "/api/autopilot",
-               "/api/production/run", "/api/project-edit", "/api/delete", "/api/timeline", "/api/references"]
+               "/api/production/run", "/api/project-edit", "/api/timeline", "/api/references"]
     for endpoint in blocked:
         code, result = request(endpoint, {})
         assert code == 409 and "незавершённый прогон" in result["error"], endpoint
@@ -178,6 +195,44 @@ def test_stored_cancelling_run_blocks_mutations_until_the_run_is_closed(project,
     assert code == 200 and closed["cancelled"]
     assert request(f"/api/project-status?project={project.name}") == (200, {"busy": False, "reason": None})
     assert request("/api/settings", {"budget_usd": 5})[0] == 200
+
+
+def test_deletion_route_ignores_orphan_sfx_and_rechecks_new_generation(project, panel, tmp_path, monkeypatch):
+    from factory.providers import wangp
+    from factory.providers.local_state import write_record
+
+    request, runner = panel
+    attempt = "a" * 32
+    with Manifest(project / "manifest.json").edit() as live:
+        live.data["runs"] = {"stopped-run": {"status": "stopped"}}
+        live.data["units"] = {"ep01/audio/sfx-022-1": {"attempts": {attempt: {
+            "attempt_id": attempt, "run_id": "stopped-run", "provider": "wangp",
+            "status": "running", "dispatch": "sending", "external_id": None,
+        }}}}
+    state = tmp_path / "wangp"
+    (state / "jobs").mkdir(parents=True)
+    monkeypatch.setattr(wangp, "state_directory", lambda _name: state)
+    record = state / "jobs" / f"{attempt}.json"
+    write_record(record, {"status": "completed"})
+    journal = record.read_bytes()
+    endpoint = f"/api/delete?project={project.name}"
+
+    _, edit_status = request(f"/api/project-status?project={project.name}")
+    assert edit_status["busy"] and "незавершённые попытки" in edit_status["reason"]
+    code, details = request(endpoint)
+    assert code == 200 and details["busy"] is False and details["reason"] is None
+    form = {"confirm": details["name"], "revision": details["revision"]}
+
+    runner._task = {"project": project.name, "kind": "text", "status": "running", "lines": deque()}
+    code, blocked = request(endpoint)
+    assert code == 200 and blocked["busy"] and "идёт генерация" in blocked["reason"]
+    assert request("/api/delete", form)[0] == 409
+    assert project.is_dir()
+
+    runner._task["project"] = "different-project"
+    assert request(endpoint)[1]["busy"] is False
+    assert request("/api/delete", form) == (200, {"deleted": project.name, "name": project.name})
+    assert not project.exists() and record.read_bytes() == journal
 
 
 def test_two_tabs_cannot_start_work_during_manual_approval(panel, monkeypatch):

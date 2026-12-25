@@ -17,6 +17,7 @@ from factory.ffmpeg_tools import FfmpegError, run_ffmpeg
 from factory.manifest import Manifest, ManifestConflict
 from factory.preprod import episode_ids
 from factory.production import _safe
+from factory.project import resolution_presets
 from factory.providers.base import ProviderError
 from factory.providers.local_state import (LockBusy, StateError, digest, file_digest, lock_file,
                                            read_record, write_atomic, write_record)
@@ -110,7 +111,7 @@ def private_media(root: Path, relative: str) -> bool:
 def _format(project) -> dict:
     aspect = project.aspect
     x, y = map(int, aspect.split(":"))
-    if project.resolution in {"720p", "1080p"}:
+    if project.resolution in resolution_presets(2):
         length = int(project.resolution.removesuffix("p"))
         factor = length // min(x, y)
     else:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from email.message import Message
+import hashlib
 from io import BytesIO
 import json
 import os
@@ -15,6 +16,8 @@ from factory import preprod, project_edit, webapp
 from factory.artifact import Artifact, save_artifact
 from factory.manifest import Manifest, ManifestConflict
 from factory.project import load_project
+from factory.providers.local_state import lock_file, write_record
+from factory.providers.wavespeed import WaveSpeedProvider
 from factory.tasks import TaskBusyError, TaskRunner
 
 KNOWLEDGE = Path(__file__).resolve().parents[1] / "knowledge"
@@ -254,15 +257,15 @@ def test_old_form_cannot_overwrite_saved_settings(tmp_path):
 
 
 @pytest.mark.parametrize("run_state", ["active", "cancelling", "cancel_requested"])
-def test_an_old_unfinished_run_blocks_edit_and_delete(tmp_path, run_state):
+def test_an_old_unfinished_run_blocks_edit_but_allows_deletion(tmp_path, run_state):
     project = create(tmp_path)
     with Manifest(project / "manifest.json").edit() as live:
         live.data["runs"] = {"older": {"status": run_state}, "newer": {"status": "finished"}}
     with pytest.raises(ManifestConflict, match="незавершённый прогон"):
         edit(project, {"name": "Новое название"})
-    with pytest.raises(ManifestConflict, match="незавершённый прогон"):
-        webapp.delete_project(tmp_path, project.name, confirm=project.name)
-    assert project.is_dir()
+    assert webapp.project_deletion_info(tmp_path, project.name)["busy"] is False
+    webapp.delete_project(tmp_path, project.name, confirm=project.name)
+    assert not project.exists()
 
 
 def test_task_guard_blocks_only_its_project(tmp_path):
@@ -275,8 +278,95 @@ def test_task_guard_blocks_only_its_project(tmp_path):
         edit(project, {"retention_mode": "off"}, runner=runner)
     with pytest.raises(TaskBusyError):
         webapp.delete_project(tmp_path, project.name, confirm=project.name, runner=runner)
+    assert webapp.project_deletion_info(tmp_path, project.name, runner=runner)["busy"] is True
+    assert webapp.project_deletion_info(tmp_path, second.name, runner=runner)["busy"] is False
     edit(second, {"name": "Независимый проект"}, runner=runner)
-    assert project.is_dir() and second.is_dir()
+    webapp.delete_project(tmp_path, second.name, confirm="Независимый проект", runner=runner)
+    assert project.is_dir() and not second.exists()
+
+
+def _generation_attempt(project, *, provider="wangp", external_id=None):
+    attempt_id = "a" * 32
+    item_id = "ep01/audio/sfx-022-1"
+    with Manifest(project / "manifest.json").edit() as live:
+        live.data["runs"] = {"older": {"status": "stopped"}}
+        live.data["units"] = {item_id: {"attempts": {attempt_id: {
+            "attempt_id": attempt_id, "run_id": "older", "provider": provider,
+            "status": "running", "dispatch": "sending", "external_id": external_id,
+        }}}}
+    return attempt_id
+
+
+@pytest.mark.parametrize("lock_kind", ["driver", "batch", "dispatch"])
+def test_deletion_rechecks_live_generation_lock_without_runner(tmp_path, lock_kind):
+    project = create(tmp_path)
+    attempt = _generation_attempt(project)
+    driver = hashlib.sha256(b"older").hexdigest()
+    lock = project / {"driver": f".production-runs/{driver}.lock",
+                      "batch": f".production-runs/{attempt}.batch.lock",
+                      "dispatch": f"attempt_media/{attempt}/dispatch.lock"}[lock_kind]
+    lock.parent.mkdir(parents=True)
+    details = webapp.project_deletion_info(tmp_path, project.name)
+    assert details["busy"] is False and not lock.exists()
+
+    with lock_file(lock):
+        assert webapp.project_deletion_info(tmp_path, project.name)["busy"] is True
+        with pytest.raises(ManifestConflict, match="идёт генерация"):
+            webapp.delete_project(tmp_path, project.name, confirm=details["name"], revision=details["revision"])
+        assert project.is_dir() and not list(tmp_path.glob(".project-delete-*"))
+
+    if os.name == "nt":
+        lock.chmod(stat.S_IREAD)
+    assert webapp.project_deletion_info(tmp_path, project.name)["busy"] is False
+    webapp.delete_project(tmp_path, project.name, confirm=details["name"], revision=details["revision"])
+    assert not project.exists()
+
+
+@pytest.mark.parametrize("provider", ["wangp", "voicestudio"])
+def test_deletion_checks_live_local_jobs_without_changing_provider_records(tmp_path, monkeypatch, provider):
+    from factory.providers import voicestudio, wangp
+
+    project = create(tmp_path)
+    attempt = _generation_attempt(project, provider=provider)
+    state = tmp_path / "provider"
+    jobs = state / "jobs"
+    jobs.mkdir(parents=True)
+    module = wangp if provider == "wangp" else voicestudio
+    monkeypatch.setattr(module, "state_directory", lambda _name: state)
+    journal = jobs / f"{attempt}.json"
+    write_record(journal, {"status": "running", "attempt_id": attempt})
+    before = journal.read_bytes()
+    lock = state / "worker.lock" if provider == "wangp" else jobs / f"{attempt}.lock"
+
+    with lock_file(lock):
+        details = webapp.project_deletion_info(tmp_path, project.name)
+        assert details["busy"] is True
+        with pytest.raises(ManifestConflict, match="идёт генерация"):
+            webapp.delete_project(tmp_path, project.name, confirm=details["name"], revision=details["revision"])
+
+    assert webapp.project_deletion_info(tmp_path, project.name)["busy"] is False
+    webapp.delete_project(tmp_path, project.name, confirm=details["name"], revision=details["revision"])
+    assert not project.exists() and journal.read_bytes() == before
+
+
+def test_deletion_uses_provider_response_for_known_cloud_job(tmp_path, monkeypatch):
+    project = create(tmp_path)
+    _generation_attempt(project, provider="wavespeed", external_id="paid-job")
+    status = "processing"
+
+    def poll(self, job_id):
+        assert job_id == "paid-job" and 0 < self.request_timeout <= 1
+        return {"data": {"id": job_id, "status": status}}
+
+    monkeypatch.setattr(WaveSpeedProvider, "poll", poll)
+    details = webapp.project_deletion_info(tmp_path, project.name)
+    assert details["busy"] is True
+    with pytest.raises(ManifestConflict, match="идёт генерация"):
+        webapp.delete_project(tmp_path, project.name, confirm=details["name"], revision=details["revision"])
+    status = "completed"
+    assert webapp.project_deletion_info(tmp_path, project.name)["busy"] is False
+    webapp.delete_project(tmp_path, project.name, confirm=details["name"], revision=details["revision"])
+    assert not project.exists()
 
 
 def test_deletion_uses_current_full_display_name(tmp_path):

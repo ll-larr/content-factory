@@ -106,10 +106,10 @@ class LockBusy(StateError):
 
 
 @contextmanager
-def lock_file(path: Path, timeout: float = 10):
+def lock_file(path: Path, timeout: float = 10, *, create: bool = True):
     """ОС освобождает блокировку при выходе процесса, в том числе аварийном."""
     deadline = time.monotonic() + timeout
-    with path.open("a+b") as lock:
+    with path.open("a+b" if create else "rb") as lock:
         if os.name == "nt":
             import msvcrt
 
@@ -130,6 +130,16 @@ def lock_file(path: Path, timeout: float = 10):
                     raise LockBusy("Локальный исполнитель занят другой операцией") from None
                 time.sleep(0.025)
         yield  # Закрытие дескриптора снимает блокировку на обеих системах.
+
+
+def lock_is_held(path: Path) -> bool:
+    try:
+        with lock_file(path, timeout=0, create=False):
+            return False
+    except LockBusy:
+        return True
+    except FileNotFoundError:
+        return False
 
 
 def attempt_key(value) -> str:

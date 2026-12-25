@@ -51,6 +51,8 @@ class ManifestConflict(ManifestError):
 
 
 _UNCHECKED = object()
+_WINDOWS_REPLACE_BUSY = {5, 32, 33}
+_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.32)
 
 
 def _read(path: Path) -> bytes | None:
@@ -58,6 +60,19 @@ def _read(path: Path) -> bytes | None:
         return path.read_bytes()
     except FileNotFoundError:
         return None
+
+
+def _replace(source: Path, destination: Path) -> None:
+    # Открытый дескриптор Windows может временно запретить атомарную замену.
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in _WINDOWS_REPLACE_BUSY:
+                raise
+            time.sleep(delay)
+    os.replace(source, destination)
 
 
 def _write(path: Path, contents: bytes | Path, *, expected_sha: str | None = None) -> None:
@@ -84,7 +99,7 @@ def _write(path: Path, contents: bytes | Path, *, expected_sha: str | None = Non
                 with tmp.open("rb") as checked:
                     if hashlib.file_digest(checked, "sha256").hexdigest() != expected_sha:
                         raise OSError(f"контрольная сумма копии {path.name} не совпадает")
-            os.replace(tmp, path)
+            _replace(tmp, path)
         finally:
             fh.close()
             tmp.unlink(missing_ok=True)
@@ -144,7 +159,7 @@ class Manifest:
         # Отделить завершённый журнал одним переименованием, чтобы прерывание
         # удаления не оставило частичный журнал для следующего процесса.
         with tempfile.TemporaryDirectory(dir=self.path.parent) as tmp:
-            self._journal.replace(Path(tmp) / "closed")
+            _replace(self._journal, Path(tmp) / "closed")
 
     def _target(self, name: str) -> Path:
         root = self.path.parent.resolve()
@@ -200,7 +215,7 @@ class Manifest:
             journal = {"paths": list(paths),
                        "commit_sha": hashlib.sha256(payload).hexdigest()}
             _write(staged / "journal.json", json.dumps(journal).encode("utf-8"))
-            staged.replace(self._journal)
+            _replace(staged, self._journal)
         try:
             for index, (name, (data, _, _)) in enumerate(paths.items()):
                 path = self._target(name)
@@ -208,7 +223,7 @@ class Manifest:
                     path.unlink(missing_ok=True)
                 else:
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(self._journal / f"{index}.after", path)
+                    _replace(self._journal / f"{index}.after", path)
             _write(self.path, payload)
         finally:
             self._recover()

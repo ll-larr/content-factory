@@ -56,8 +56,7 @@ function panel({withReferences = false, withProduction = false, response} = {}) 
     projectInput: field => events.get("document:input")({target: {closest: selector => selector === "[data-np]" ? field : null}}),
     referenceInput: (event, target) => events.get(`#references-body:${event}`)({target}),
     referenceAction: action => events.get("#references-body:click")({target: {closest: () => ({dataset: {refAction: action}})}}),
-    next: () => click("#run-pipeline"),
-    confirm: () => events.get("#confirm-run:click")()};
+    next: () => click("#run-pipeline")};
 }
 
 const briefOptions = {
@@ -146,25 +145,25 @@ test("v2 меняет режимы только настройкой проек�
   ]);
 });
 
-test("смета и запуск следующего шага относятся к серии из ответа сервера", async () => {
+test("следующий платный шаг запускает серию из ответа сервера сразу", async () => {
   const p = panel();
   await p.next();
-  assert.equal(p.requests[0][0], "/api/estimate?project=pilot&episode=ep01");
-  await p.confirm();
-  assert.deepEqual(p.requests[1], ["/api/run",
-    {project: "pilot", episode: "ep01", stage: "storyboard"}]);
+  assert.deepEqual(p.requests, [["/api/run",
+    {project: "pilot", episode: "ep01", stage: "storyboard"}]]);
+  assert.doesNotMatch(p.element("#veil-body").innerHTML || "", /confirm-run|Смета/);
 });
 
 test("автономный запуск доступен, пока в другой серии ждут приёмки референса", () => {
   const p = panel();
   Object.assign(p.state.data, {autonomy: "full", next: null, artifacts: [], models: {},
-    genre: {has_characters: true}, budget: {spent: 0, limit: null}, visual_modes: [], languages: [],
+    genre: {has_characters: true}, budget: {spent: 0.5, limit: 2}, visual_modes: [], languages: [],
     segment_options: [], episodes: [{id: "ep01", awaiting: 1, items: [], duration: {}, final: []},
       {id: "ep02", awaiting: 0, items: [], duration: {}, final: []}]});
   p.eval("renderPipe()");
   const html = p.element("#tab-pipe").innerHTML;
   assert.match(html, /data-stage="characters"/);
-  assert.ok(html.includes('id="run-pipeline"'));
+  assert.match(html, /id="run-pipeline"[^>]*>Запустить конвейер с платными стадиями/);
+  assert.match(html, /Лимит бюджета \$2\.00 · потрачено \$0\.50/);
 });
 
 test("панель сохраняет доли цента в смете", () => {
@@ -173,13 +172,22 @@ test("панель сохраняет доли цента в смете", () => 
   assert.equal(p.eval("money(0.29)"), "$0.29");
 });
 
-test("обычная кнопка стадии сохраняет серию и проект показанной сметы", async () => {
+test("обычная платная стадия в старом проекте запускается для выбранной серии одним нажатием", async () => {
   const p = panel();
   await p.eval('runStage("audio")');
-  p.state.episode = "ep03";
-  p.state.project = "other";
-  await p.confirm();
-  assert.deepEqual(p.requests[1][1], {project: "pilot", episode: "ep02", stage: "audio"});
+  assert.deepEqual(p.requests, [["/api/run", {project: "pilot", episode: "ep02", stage: "audio"}]]);
+});
+
+test("старый автономный проект отправляет запуск без чтения или подтверждения сметы", async () => {
+  const p = panel({response(url) {
+    if (url === "/api/autopilot") return {lines: [], started: null};
+    if (url === "/api/project/pilot") return undefined;
+    throw new Error(`Unexpected request ${url}`);
+  }});
+  p.state.data.autonomy = "full";
+  await p.next();
+  assert.deepEqual(p.requests, [["/api/autopilot", {project: "pilot"}], ["/api/project/pilot", undefined]]);
+  assert.doesNotMatch(p.element("#veil-body").innerHTML || "", /auto-confirm|Смета/);
 });
 
 test("монтаж следующей серии использует её номер и не требует сметы", async () => {
@@ -203,14 +211,15 @@ test("единственная модель звука доступна для �
 
 test("остаток бюджета учитывает прогноз и расходы по плану", async () => {
   const p = panel();
-  p.eval(`
+  p.state.data.autonomy = "full";
+  await p.eval(`
     api = async () => ({episodes: [], total: 3, problems: [],
       budget: {left: 10, limit: 10, spent: 0}, forecast: {
         total: 2, rows: [], assumptions: [], episodes_without_plan: ["ep02"]}});
-    confirmAutonomous("pilot");
+    showEstimate();
   `);
-  await new Promise(resolve => setImmediate(resolve));
   assert.match(p.element("#veil-body").innerHTML, /останется\s+\$5\.00/);
+  assert.doesNotMatch(p.element("#veil-body").innerHTML, /Запустить|type="submit"/);
 });
 
 test("текстовая стадия не отправляется без доступного движка", async () => {

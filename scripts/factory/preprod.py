@@ -800,7 +800,8 @@ def research_required(project_dir: Path) -> bool:
 
 def next_stage(project_dir: Path, *, episodes: list[str] | None = None,
                excluded_units: set[str] = frozenset(),
-               snapshots: dict[str, tuple[dict, bool]] | None = None) -> tuple[str, str | None] | None:
+               snapshots: dict[str, tuple[dict, bool]] | None = None,
+               ignore_selected_review: bool = False) -> tuple[str, str | None] | None:
     """Первый незакрытый шаг. Порядок: research (там, где жанр его требует),
     story, затем эпизоды ПО ПОРЯДКУ, в каждом script → factcheck → characters →
     storyboard (спека §7: автономный режим идёт по всем)."""
@@ -875,7 +876,8 @@ def next_stage(project_dir: Path, *, episodes: list[str] | None = None,
     # Общие референсы появляются раньше, поскольку они нужны для раскадровки.
     waiting = None
     for ep in ready:
-        paid = (_production_stage(project_dir, ep, excluded_units, snapshots.get(ep))
+        paid = (_production_stage(project_dir, ep, excluded_units, snapshots.get(ep),
+                                  ignore_selected_review=ignore_selected_review)
                 if versioned else _paid_stage(project_dir, ep))
         if paid in ("production_review", "production_blocked"):
             waiting = waiting or (paid, ep)
@@ -919,7 +921,7 @@ def production_render_current(project_dir: Path, episode: str, plan: dict, manif
 
 
 def _production_stage(project_dir: Path, episode: str, excluded: set[str],
-                      snapshot: tuple[dict, bool] | None = None) -> str | None:
+                      snapshot: tuple[dict, bool] | None = None, *, ignore_selected_review: bool = False) -> str | None:
     from factory.production_plan import build_plan
 
     plan = snapshot[0] if snapshot else build_plan(project_dir, episode)
@@ -932,7 +934,8 @@ def _production_stage(project_dir: Path, episode: str, excluded: set[str],
         current = snapshot[1] if snapshot else production_render_current(
             project_dir, episode, plan, Manifest(project_dir / "manifest.json"))
         return None if current else "render"
-    if any(unit["required"] and unit["status"] == "review" for unit in plan["units"]):
+    if any(unit["required"] and unit["status"] == "review" and (not ignore_selected_review or not unit["current"])
+           for unit in plan["units"]):
         return "production_review"
     return "production_blocked"
 

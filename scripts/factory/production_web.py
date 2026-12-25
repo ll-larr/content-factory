@@ -18,7 +18,8 @@ from factory.characters import Characters
 from factory.manifest import Manifest, ManifestConflict, ManifestError
 from factory.montage import _caption_policy, captions_on, format_for
 from factory.preprod import episode_ids, episode_ref_ids
-from factory.production_plan import VOICE_PROFILE_FIELDS, build_plan, original_captions, resolve_segment_sync
+from factory.production_plan import (VOICE_PROFILE_FIELDS, build_plan, original_captions, resolve_segment_sync,
+                                     wangp_voice_problem)
 from factory.project import load_project
 from factory.providers.base import ProviderError
 from factory.safety import inside
@@ -331,11 +332,12 @@ def _validate_loras(root: Path, episode: str, entries, before: list) -> list[dic
     return result
 
 
-def _profile(value) -> dict:
+def _profile(value, models) -> dict:
     profile = _object(value, "профиль голоса")
     _only(profile, _PROFILE_FIELDS, "профиль голоса")
-    if profile.get("provider", "voicestudio") != "voicestudio":
-        raise AuthorError("выберите сохранённый локальный профиль VoiceStudio")
+    provider = profile.get("provider", "voicestudio")
+    if provider not in ("voicestudio", "wangp"):
+        raise AuthorError("выберите локальный профиль VoiceStudio или пресет WanGP")
     for name in ("engine", "profile_id"):
         _text(profile.get(name), name)
     version = profile.get("revision")
@@ -352,6 +354,8 @@ def _profile(value) -> dict:
         raise AuthorError("укажите SHA-256 сохранённого профиля")
     if "sample_text" in profile:
         _text(profile["sample_text"], "текст пробы")
+    if provider == "wangp" and (issue := wangp_voice_problem(profile, models)):
+        raise AuthorError(issue)
     return profile
 
 
@@ -532,14 +536,15 @@ def _edit_project(root: Path, episode: str, live: Manifest, raw: dict, scope: st
         if changes == {"profile": None}:
             profiles.pop(key, None)
         else:
-            profiles[key] = _profile(changes)
+            profiles[key] = _profile(changes, effective.get("models"))
     elif scope == "voice_queue":
         _only(changes, {"profiles"}, "очередь голосов")
         value = changes.get("profiles")
         if not isinstance(value, list):
             raise AuthorError("очередь голосов: нужен список профилей")
-        queue = [_profile(row) for row in value]
-        if len({(row["engine"], row["profile_id"]) for row in queue}) != len(queue):
+        queue = [_profile(row, effective.get("models")) for row in value]
+        identities = {(row.get("provider", "voicestudio"), row["engine"], row["profile_id"]) for row in queue}
+        if len(identities) != len(queue):
             raise AuthorError("один профиль повторяется в очереди голосов")
         raw[setting] = queue
     else:

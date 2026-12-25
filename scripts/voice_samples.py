@@ -2,7 +2,7 @@
 
 Запускать из корня репозитория:
   python scripts/voice_samples.py --model gemini_2_5_pro_tts --language ru
-  python scripts/voice_samples.py --voice Erinome --yes
+  python scripts/voice_samples.py --voice Erinome
 
 Зачем: имена пресетов о тембре не говорят ничего, а описание сужает выбор, но не
 решает его — `Vindemiatrix` подходил Устинье по всем словам и на слух по-русски
@@ -17,8 +17,8 @@
 голосов Gemini живёт только внутри Google AI Studio (проверено 2026-09-07).
 Поэтому пробы генерируются, и это стоит денег — смета показывается ДО траты.
 
-Коды выхода: 0 успех; 1 ошибка данных или генерации; 2 гейт (нет ключа, карточка
-запрещает трату); 3 человек отказался от траты.
+Код выхода 0 означает успех, 1 — ошибку данных или генерации, 2 — отказ
+предварительной проверки (например, нет ключа или карточка запрещает трату).
 """
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ def main(argv=None) -> int:
                     help="снять пробу только этих пресетов (можно несколько раз)")
     ap.add_argument("--limit", type=int,
                     help="снять не больше стольких проб за запуск")
-    ap.add_argument("--yes", action="store_true", help="не спрашивать про трату")
+    ap.add_argument("--yes", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
     load_env(ROOT)
@@ -139,18 +139,6 @@ def main(argv=None) -> int:
                      else " -- НЕ ХВАТИТ, генерация оборвётся на середине"))
         except ProviderError as e:
             print(f"баланс неизвестен: {e}")
-
-    if not args.yes:
-        try:
-            answer = input("Тратить? [y/N] ").strip().lower()
-        except EOFError:
-            # Запуск без терминала (панель, скрипт, CI). Молчание — не согласие
-            # тратить: подтверждение обязано быть явным, и для этого есть --yes.
-            print("подтвердить трату некому: запусти с --yes или из терминала")
-            return 3
-        if answer not in ("y", "yes", "д", "да"):
-            print("отменено")
-            return 3
 
     dest_dir = voices.samples_dir(KNOWLEDGE_DIR, args.model, args.language)
     voices.write_phrase(KNOWLEDGE_DIR, args.model, args.language)

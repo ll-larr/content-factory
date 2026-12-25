@@ -5,23 +5,26 @@ from fractions import Fraction
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
 import sys
 from types import ModuleType
+import wave
 
 
 try:
     from .local_state import attempt_key, digest, file_digest
-except ImportError:  # Скрипт в Python-окружении WanGP загружает только этот модуль и local_state.
+    from .media_input import IMAGE_FORMATS, local_input_options
+except ImportError:  # Отдельный процесс WanGP импортирует модули из каталога providers.
     from local_state import attempt_key, digest, file_digest
+    from media_input import IMAGE_FORMATS, local_input_options
 
 
-_IMAGE_FORMATS = {".png": "png_pipe", ".jpg": "jpeg_pipe", ".jpeg": "jpeg_pipe", ".webp": "webp_pipe"}
-_FORMATS = {**_IMAGE_FORMATS, ".mp4": "mov,mp4,m4a,3gp,3g2,mj2", ".wav": "wav"}
-_PRESETS = {"720p": (1280, 720), "1080p": (1920, 1080)}
+_FORMATS = {**IMAGE_FORMATS, ".mp4": "mov,mp4,m4a,3gp,3g2,mj2", ".wav": "wav"}
+TEXT_AUDIO_ROLES = frozenset({"tts", "music", "sfx"})
+_PRESETS = {"480p": (832, 480), "720p": (1280, 720), "1080p": (1920, 1080)}
 _SAFE_DEFAULTS = {"settings_version", "seed", "negative_prompt", "num_inference_steps", "sample_solver",
                   "guidance_scale", "guidance2_scale", "guidance3_scale", "guidance_phases", "flow_shift",
                   "audio_guidance_scale", "embedded_guidance_scale", "sliding_window_size",
@@ -31,11 +34,15 @@ _SAFE_DEFAULTS = {"settings_version", "seed", "negative_prompt", "num_inference_
 def result_source(state: Path, source: Path, attempt_id: str, extension: str) -> Path:
     """Принять единственный файл, именованный WanGP для этой попытки."""
     attempt_key(attempt_id)
-    root = (state / "media").resolve()
-    path = source.resolve()
-    formats = _IMAGE_FORMATS if extension == ".png" else {".mp4"} if extension == ".mp4" else set()
+    try:
+        root = state.resolve() / "media"
+        path = source.resolve()
+    except (OSError, RuntimeError):
+        raise RequestError("Не удалось проверить путь выходного файла WanGP") from None
+    formats = IMAGE_FORMATS if extension == ".png" else {extension} & {".mp4", ".wav"}
     stem = rf"cf-{re.escape(attempt_id)}(?:\((?:[2-9]|[1-9]\d+)\))?"
-    if path.parent != root or path.suffix.lower() not in formats or not re.fullmatch(stem, path.stem):
+    if (source.is_symlink() or path.parent != root or path.suffix.lower() not in formats
+            or not re.fullmatch(stem, path.stem)):
         raise RequestError("Выходной файл WanGP не относится к этой попытке или имеет неожиданный тип")
     return path
 
@@ -50,13 +57,20 @@ def recover_record(state: Path, record_path: Path, record: dict) -> dict:
         relative = Path(receipt["source"])
         if relative.anchor or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha):
             raise ValueError
-        preference = record["prepared"]["media_constraints"]["extension"]
+        constraints = record["prepared"]["media_constraints"]
+        preference = constraints["extension"]
         source = result_source(state, state / relative, record["attempt_id"], preference)
         staged = record_path.with_suffix(source.suffix.lower())
         for path in (staged, source):
-            if not path.is_symlink() and path.is_file() and file_digest(path) == sha:
-                return {**record, "status": "completed", "phase": "ready", "sha256": sha,
-                        "output": path.relative_to(state).as_posix()}
+            try:
+                if path.is_symlink() or not path.is_file() or file_digest(path) != sha:
+                    continue
+                if preference == ".wav":
+                    _check_wav(path, constraints)
+            except (OSError, RequestError):
+                continue
+            return {**record, "status": "completed", "phase": "ready", "sha256": sha,
+                    "output": path.relative_to(state).as_posix()}
     except (OSError, KeyError, TypeError, ValueError):
         pass
     return {**record, "status": "unknown", "error": "Процесс WanGP прервался без подтверждения результата"}
@@ -64,6 +78,35 @@ def recover_record(state: Path, record_path: Path, record: dict) -> dict:
 
 class RequestError(ValueError):
     pass
+
+
+def _check_wav(path: Path, constraints: dict) -> None:
+    # WanGP 13.141 пишет PCM WAV. Читаем семплы целиком, чтобы обнаружить короткий блок данных.
+    try:
+        with wave.open(str(path), "rb") as sample:
+            rate, frames = sample.getframerate(), sample.getnframes()
+            channels, width = sample.getnchannels(), sample.getsampwidth()
+            if min(rate, frames, channels, width) <= 0:
+                raise ValueError
+            remaining = frames
+            while remaining:
+                count = min(remaining, 65536)
+                if len(sample.readframes(count)) != count * width * channels:
+                    raise ValueError
+                remaining -= count
+    except (OSError, ValueError, wave.Error, EOFError):
+        raise RequestError("WanGP вернул пустой или повреждённый WAV") from None
+    duration = frames / rate
+    if not constraints.get("min_duration_s", 0) <= duration <= constraints.get("max_duration_s", math.inf):
+        raise RequestError(f"Длительность WAV ({duration:.3f} с) отличается от согласованной")
+
+
+def check_result(path: Path, constraints: dict) -> None:
+    extension = constraints["extension"]
+    if extension == ".wav":
+        _check_wav(path, constraints)
+    else:
+        _facts(path, "image" if extension == ".png" else "video")
 
 
 def _dict(value) -> dict:
@@ -94,6 +137,23 @@ def _single_audio_mode(definition: dict) -> str:
     return next((mode for mode in ("A", "AL") if mode in available), "")
 
 
+def _fps(meta: dict, definition: dict):
+    value = meta.get("fps")
+    return value if _number(value) and value > 0 else definition.get("fps")
+
+
+def _text_audio_role(meta: dict, definition: dict) -> str | None:
+    if definition.get("audio_only") is not True:
+        return None
+    base = meta.get("base_model_type")
+    if (base == "qwen3_tts_customvoice" and not definition.get("any_audio_prompt")
+            and _choices(definition.get("model_modes"))):
+        return "tts"
+    if base == "stable_audio3_small" and "" in _choices(definition.get("audio_prompt_type_sources")):
+        return {"small-music": "music", "small-sfx": "sfx"}.get(definition.get("stable_audio3_model_id"))
+    return None
+
+
 def capabilities(meta: dict, definition: dict | None = None) -> dict:
     definition = definition or {}
     media = _dict(meta.get("media_inputs"))
@@ -110,32 +170,117 @@ def capabilities(meta: dict, definition: dict | None = None) -> dict:
               "max_loras": definition.get("max_loras", 1)}
     if infinite and result["supports_refs"] and "KI" in _choices(definition.get("guide_custom_choices")):
         result["supports_start_frame"] = True  # Wan Handler направляет старт в image_refs для gen_video_with_speech.
-    if _number(meta.get("fps")):
-        result["fps"] = meta["fps"]
+    audio_role = _text_audio_role(meta, definition)
+    if audio_role:
+        result["supports_lora"] = result["supports_lora"] and definition.get("enabled_audio_lora") is True
+        if audio_role == "tts":
+            result.update(voices=_choices(definition.get("model_modes")), supports_direction=True)
+    fps = _fps(meta, definition)
+    if _number(fps) and fps > 0:
+        result["fps"] = fps
+    outputs = meta.get("main_output")
+    if isinstance(outputs, (str, list, tuple)) and "video" in outputs:
+        for key in ("frames_minimum", "frames_steps", "frames_offset", "frames_selection_maximum"):
+            value = definition.get(key, 1 if key == "frames_offset" else meta.get(key))
+            if type(value) is int:
+                result[key] = value
     return result
 
 
-def roles(meta: dict, caps: dict) -> list[str]:
+def roles(meta: dict, caps: dict, definition: dict) -> list[str]:
     outputs = meta.get("main_output") or []
     if isinstance(outputs, str):
         outputs = [outputs]
     if not isinstance(outputs, (list, tuple)):
         return []
-    result = [role for role in ("image", "video") if role in outputs]
-    if ("video" in result and meta.get("base_model_type") == "infinitetalk"
-            and caps["supports_video_input"] and caps["supports_audio_input"]):
+    result = ["image"] if "image" in outputs else []
+    if "video" in outputs and caps["supports_start_frame"]:
+        result.append("video")
+    if ("video" in outputs and meta.get("base_model_type") == "infinitetalk"
+            and caps["supports_video_input"] and caps["supports_audio_input"]
+            and "GUV" in _choices(definition.get("guide_custom_choices"))):
         result.append("lipsync")
+    if "audio" in outputs and (audio_role := _text_audio_role(meta, definition)):
+        result.append(audio_role)
     return result
 
 
+def _loaded_wgp(root: Path) -> ModuleType | None:
+    module = sys.modules.get("wgp")
+    if isinstance(module, ModuleType):
+        origin = Path(vars(module).get("__file__") or "")
+        if origin.is_absolute() and origin.resolve() == root.resolve() / "wgp.py":
+            return module
+    return None
+
+
+def _partial_reason(missing) -> str:
+    reason = "Неполный комплект файлов модели WanGP"
+    if not isinstance(missing, (list, tuple)) or not missing:
+        return reason
+    names = [PureWindowsPath(path).name for path in missing if isinstance(path, str)]
+    safe_names = dict.fromkeys(name for name in names if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,95}", name))
+    examples = ", ".join(list(safe_names)[:3])
+    detail = f" ({examples})" if examples else ""
+    return f"{reason}. Отсутствует {len(missing)} из проверенных файлов{detail}"
+
+
+def _runtime_availability(root: Path, meta: dict, definition: dict) -> tuple[str, str | None]:
+    runtime = _loaded_wgp(root)
+    audio = _text_audio_role(meta, definition) is not None
+    config = _dict(getattr(runtime, "server_config", None))
+    if audio and config.get("audio_stand_alone_output_codec", "wav") != "wav":
+        return "unavailable", "В настройках вывода аудио WanGP требуется формат WAV"
+    get_handler = getattr(runtime, "get_model_handler", None)
+    if not callable(get_handler):
+        return "available", None
+    checking_assets = audio
+    unconfirmed = "unknown", "Наличие всех локальных компонентов модели WanGP не подтверждено"
+    try:
+        handler = get_handler(meta["model_type"])
+        checking_assets = audio or getattr(handler, "__module__", None) == "models.wan.wan_handler"
+        query_files = getattr(handler, "query_model_files", None)
+        if not checking_assets or not callable(query_files):
+            return unconfirmed if audio else ("available", None)
+        # В 13.141 индикатор модели не сканирует эти вспомогательные файлы.
+        try:
+            from shared.utils.download import download_def_missing_files
+        except ImportError:
+            return unconfirmed if audio else ("available", None)  # Совместимость со старым WanGP.
+        assets = query_files(lambda name: [os.path.basename(name)] if name else [],
+                             meta["base_model_type"], definition)
+        if audio and not assets:
+            return unconfirmed
+        if missing := download_def_missing_files(assets):
+            return "partial", _partial_reason(missing)
+    except Exception:
+        if checking_assets:
+            return unconfirmed
+    return "available", None
+
+
+def model_availability(value, root: Path, meta: dict, definition: dict) -> dict:
+    info = _dict(value)
+    state = info.get("status")
+    if state == "available" and info.get("available") is True and not info.get("missing_files"):
+        state, reason = _runtime_availability(root, meta, definition)
+    elif state == "missing":
+        reason = "Файлы модели WanGP отсутствуют"
+    elif state == "partial" or info.get("missing_files"):
+        state, reason = "partial", _partial_reason(info.get("missing_files"))
+    else:
+        state, reason = "unknown", "Наличие обязательных файлов модели WanGP не подтверждено"
+    return {"available": state == "available", "availability_status": state, "reason": reason}
+
+
 def _facts(file: Path, expected: str) -> dict:
-    formats = _IMAGE_FORMATS if expected == "image" else {".mp4": _FORMATS[".mp4"]} if expected == "video" else {".wav": "wav"}
+    formats = IMAGE_FORMATS if expected == "image" else {".mp4": _FORMATS[".mp4"]} if expected == "video" else {".wav": "wav"}
     suffix = file.suffix.lower()
     if suffix not in formats or not file.is_absolute() or not file.is_file():
         raise RequestError(f"Требуется читаемый локальный файл роли {expected}")
     try:
-        done = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file",
-                               "-format_whitelist", formats[suffix], "-show_streams",
+        constraints = local_input_options(file, formats[suffix])
+        done = subprocess.run(["ffprobe", "-v", "error", *constraints, "-show_streams",
                                "-show_format", "-of", "json", str(file)],
                               capture_output=True, check=True, timeout=15)
         data = json.loads(done.stdout)
@@ -202,7 +347,7 @@ def _timing(params: dict, meta: dict, definition: dict, clip: dict | None) -> tu
         source_fps = float(Fraction(clip["avg_frame_rate"])) if clip else None
     except (ValueError, KeyError, TypeError, ZeroDivisionError):
         raise RequestError("Не удалось измерить FPS исходного MP4") from None
-    fps = params.get("fps", source_fps if clip else meta.get("fps"))
+    fps = params.get("fps", source_fps if clip else _fps(meta, definition))
     count = params.get("num_frames")
     if clip and count is None:
         count = int(clip.get("nb_frames") or round(clip["duration_s"] * source_fps))
@@ -238,13 +383,7 @@ def lora_collection(session, model: str, root: Path) -> Path:
         get_dir = getattr(session, "get_lora_dir", None)
         if get_dir is None:
             # В этой версии list_loras использует уже загруженный wgp.py.
-            module = sys.modules.get("wgp")
-            if not isinstance(module, ModuleType):
-                raise ValueError
-            origin = Path(vars(module).get("__file__", ""))
-            if not origin.is_absolute() or origin.resolve() != root.resolve() / "wgp.py":
-                raise ValueError
-            get_dir = vars(module).get("get_lora_dir")
+            get_dir = getattr(_loaded_wgp(root), "get_lora_dir", None)
         if not callable(get_dir):
             raise ValueError
         directory = os.fspath(get_dir(model))
@@ -293,6 +432,58 @@ def _loras(session, model: str, root: Path, library: Path | None, entries, limit
     return names, " ".join(weights), hashes
 
 
+def _prepare_audio(plan: dict, pending: dict, role: str, caps: dict, defaults: dict,
+                   definition: dict, settings: dict) -> dict:
+    if any(plan.get(field) or pending.get(field) for field in ("start_frame", "end_frame", "video", "audio", "refs")):
+        raise RequestError("Для выбранного аудиорежима передайте только текстовые входы")
+    if plan.get("response_format", "wav") != "wav":
+        raise RequestError("Аудиозадание WanGP требует формат WAV")
+    is_speech = role == "tts"
+    prompt = plan.get("input" if is_speech else "prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise RequestError("Введите текст реплики" if is_speech else "Укажите подсказку для звуковой дорожки")
+    settings.update(prompt=prompt, multi_prompts_gen_type="FG", video_length=0)
+    if is_speech:
+        voice = plan.get("voice")
+        if voice not in caps["voices"]:
+            raise RequestError("Выберите точный пресет голоса Qwen3 Custom Voice")
+        instructions = plan.get("instructions", "")
+        if not isinstance(instructions, str):
+            raise RequestError("Введите ремарку к реплике отдельным текстом")
+        settings.update(model_mode=voice, alt_prompt=instructions)
+        for key in ("temperature", "top_k"):
+            if key in defaults:
+                settings[key] = defaults[key]
+    else:
+        if "negative_prompt" in plan:
+            if not isinstance(plan["negative_prompt"], str):
+                raise RequestError("Отрицательная подсказка должна быть текстом")
+            settings["negative_prompt"] = plan["negative_prompt"]
+        # SageAttention искажает короткие окна декодера SAME-S у Stable Audio 3 Small.
+        settings.update(alt_prompt="", override_attention="sdpa")
+    limits = _dict(definition.get("duration_slider"))
+    minimum, maximum = limits.get("min"), limits.get("max")
+    if not _number(minimum) or not _number(maximum) or not 0 < minimum <= maximum:
+        raise RequestError("WanGP не подтвердил ограничения длительности аудио")
+    duration = plan.get("duration", defaults.get("duration_seconds") if is_speech else None)
+    if not _number(duration) or not minimum <= duration <= maximum:
+        raise RequestError(f"Укажите длительность от {minimum:g} до {maximum:g} с для выбранной аудиомодели")
+    settings["duration_seconds"] = duration
+    if "seed" in plan:
+        seed = plan["seed"]
+        if type(seed) is not int or seed < -1:
+            raise RequestError("Укажите целое начальное число WanGP или -1 для случайного")
+        settings["seed"] = seed
+    constraints = {"extension": ".wav"}
+    if not is_speech:
+        # Stable Audio обрезает до заданного числа семплов.
+        constraints.update(min_duration_s=duration - 0.01, max_duration_s=duration + 0.01)
+    elif "duration" in plan:
+        # У Qwen3 это предел по токенам речи. Допускаем округление одного шага кодека.
+        constraints["max_duration_s"] = duration + 0.1
+    return constraints
+
+
 def prepare_request(session, root: Path, library: Path | None, state: Path,
                     version: str, unit: dict, attempt_id: str, *, validate_resolution=None) -> dict:
     model, role = unit.get("model"), unit.get("role")
@@ -303,37 +494,52 @@ def prepare_request(session, root: Path, library: Path | None, state: Path,
     meta = _dict(schema.get("metadata"))
     if meta.get("model_type") != model:
         raise RequestError("Модель отсутствует в каталоге установленного WanGP")
-    available = _dict(session.get_model_availability(model))
-    if available.get("status") != "available" or available.get("available") is not True:
-        if available.get("status") == "partial":
-            missing = available.get("missing_files", [])
-            names = [name for name in missing if isinstance(name, str) and
-                     re.fullmatch(r"[A-Za-z0-9._ -]{1,120}", name)] if isinstance(missing, list) else []
-            detail = f" Отсутствуют: {', '.join(names)}." if names else ""
-            raise RequestError(f"WanGP/{model} ({role}): неполный комплект файлов модели.{detail} "
-                               "Откройте модель в WanGP и проверьте установку её весов и компонентов")
-        raise RequestError("Наличие обязательных файлов модели WanGP не подтверждено")
-    defaults = _dict(session.get_default_settings(model))
     definition = _dict(session.get_model_def(model))
     caps = capabilities(meta, definition)
-    if role not in roles(meta, caps):
+    if role not in roles(meta, caps, definition):
         raise RequestError(f"Модель WanGP не подтверждает роль {role}. Выберите совместимую пару")
+    availability = model_availability(session.get_model_availability(model), root, meta, definition)
+    if not availability["available"]:
+        reason = availability["reason"]
+        if availability["availability_status"] == "partial":
+            detail = reason[0].lower() + reason[1:]
+            raise RequestError(f"WanGP/{model} ({role}): {detail}. "
+                               "Откройте модель в WanGP и проверьте установку её весов и компонентов")
+        raise RequestError(reason)
+    defaults = _dict(session.get_default_settings(model))
     plan = _dict(unit.get("params"))
     declared_version = definition.get("version") or version
     if unit.get("version") not in (None, declared_version):
         raise RequestError("Версия выбранной модели изменилась. Обновите выбор в проекте")
-    prompt = plan.get("prompt", "")
-    if not isinstance(prompt, str) or (role != "lipsync" and not prompt.strip()):
-        raise RequestError("Укажите итоговую подсказку для WanGP")
     settings = {key: defaults[key] for key in _SAFE_DEFAULTS if key in defaults}
-    settings.update(model_type=model, prompt=prompt, image_mode=1 if role == "image" else 0,
+    settings.update(model_type=model, image_mode=1 if role == "image" else 0,
                     image_prompt_type="", video_prompt_type="", audio_prompt_type="",
                     prompt_enhancer="", repeat_generation=1, batch_size=1,
                     output_filename=f"cf-{attempt_id}")
-    media = {}
     input_hashes = {}
     checking_future = attempt_id == "preflight" and "pending_media" in unit
     pending = _dict(unit.get("pending_media")) if checking_future else {}
+
+    def finalize(constraints):
+        if plan.get("lora") and not caps["supports_lora"]:
+            raise RequestError("Модель не поддерживает выбранные LoRA")
+        adapters, weights, lora_hashes = _loras(session, model, root, library, plan.get("lora"), caps["max_loras"])
+        settings.update(activated_loras=adapters, loras_multipliers=weights)
+        if shutil.disk_usage(state).free <= 0:
+            raise RequestError("Недостаточно места в рабочем каталоге WanGP для вывода")
+        identity = digest({"runtime": version, "model_version": declared_version, "request": settings,
+                           "files": input_hashes, "loras": lora_hashes, "constraints": constraints})
+        return {"settings": settings, "request_sha": identity, "media_constraints": constraints,
+                "version": declared_version}
+
+    if role in TEXT_AUDIO_ROLES:
+        return finalize(_prepare_audio(plan, pending, role, caps, defaults, definition, settings))
+
+    prompt = plan.get("prompt", "")
+    if not isinstance(prompt, str) or (role != "lipsync" and not prompt.strip()):
+        raise RequestError("Укажите итоговую подсказку для WanGP")
+    settings["prompt"] = prompt
+    media = {}
     sentinels = set()
 
     def planned(field, number=0):
@@ -434,14 +640,4 @@ def prepare_request(session, root: Path, library: Path | None, state: Path,
             if length > duration + 1e-6:
                 raise RequestError(f"Запись с паузой {length:.3f} с не помещается в {duration:.3f} с видео")
 
-    if plan.get("lora") and not caps["supports_lora"]:
-        raise RequestError("Модель не поддерживает выбранные LoRA")
-    adapters, weights, lora_hashes = _loras(session, model, root, library, plan.get("lora"), caps["max_loras"])
-    settings.update(activated_loras=adapters, loras_multipliers=weights)
-    free = shutil.disk_usage(state).free
-    if free <= 0:
-        raise RequestError("Недостаточно места в рабочем каталоге WanGP для вывода и временных кадров")
-    identity = digest({"runtime": version, "model_version": declared_version, "request": settings,
-                       "files": input_hashes, "loras": lora_hashes, "constraints": constraints})
-    return {"settings": settings, "request_sha": identity, "media_constraints": constraints,
-            "version": declared_version}
+    return finalize(constraints)

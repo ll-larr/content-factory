@@ -12,21 +12,18 @@ poll/result — общий: GET api/v3/predictions/<id>/result → data.status +
 from __future__ import annotations
 
 import json
-import re
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
 from urllib.parse import quote
 
+from factory.models import estimate_media_cost
 from factory.providers.base import BaseHTTPProvider, ProviderError
+from factory.providers.wavespeed_contract import WaveSpeedError, resolve_contract, valid_path
 
 _API = "https://api.wavespeed.ai/api/v3"
 _API_V1 = "https://api.wavespeed.ai/api/v1"
-
-
-class WaveSpeedError(ProviderError):
-    """Ошибка WaveSpeed."""
 
 
 class WaveSpeedProvider(BaseHTTPProvider):
@@ -44,6 +41,11 @@ class WaveSpeedProvider(BaseHTTPProvider):
     def submit(self, model: str, params: dict) -> str:
         card = self._card(model)
         pv = self._pv(card)
+        if pv.get("contract"):
+            request = resolve_contract(card, params, require_media=True)
+            resp = self._request("POST", f"{_API}/{request.path}", json_body=request.payload(self._media))
+            return self._accepted_id(resp)
+
         path = self._concrete_id(card, params.get("tier"))
         problems = self._contract_problems(card, pv, path, params)
         if problems:
@@ -68,6 +70,14 @@ class WaveSpeedProvider(BaseHTTPProvider):
         self._apply_resolution_style(pv, body)
         resp = self._request("POST", f"{_API}/{path}", json_body=body)
         return self._accepted_id(resp)
+
+    def estimate(self, model: str, params: dict) -> float:
+        card = self._card(model)
+        pv = (card.get("providers") or {}).get(self.name) or {}
+        if pv.get("contract"):
+            return float(resolve_contract(card, params).estimate())
+        return estimate_media_cost(card, self.name, params.get("resolution", "720p"),
+                                   params.get("duration", 0), params.get("tier"))
 
     def poll(self, job_id: str) -> dict:
         result = self._request("GET", f"{_API}/predictions/{quote(job_id, safe='')}/result")
@@ -170,8 +180,13 @@ class WaveSpeedProvider(BaseHTTPProvider):
             return [str(exc)]
 
     def _contract_problems(self, card: dict, pv: dict, path: str, params: dict) -> list[str]:
-        if not re.fullmatch(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+", path) or any(
-                piece in {".", ".."} for piece in path.split("/")):
+        if pv.get("contract"):
+            try:
+                resolve_contract(card, params)
+            except WaveSpeedError as exc:
+                return [str(exc)]
+            return []
+        if not valid_path(path):
             return ["WaveSpeed: в карточке требуется точный путь модели"]
         api = pv.get("api", "v3_json")
         if api not in {"v3_json", "v1_multipart"}:

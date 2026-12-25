@@ -249,6 +249,33 @@ def test_batch_review_revalidates_inputs_after_each_tentative_choice(tmp_path, m
     assert takes.list_candidates(fresh, FRAME)[0]["take_id"] == frame["take_id"]
 
 
+@pytest.mark.parametrize(("suffix", "codec"), [(".jpg", "mjpeg"), (".png", "png"), (".webp", "webp")])
+def test_inspect_media_decodes_stills_with_supported_suffixes(tmp_path, make_still, suffix, codec):
+    path = make_still(tmp_path / ("media" + suffix))
+    frame = takes.inspect_media(path, "frame")
+    assert (frame["width"], frame["height"], frame["video_codec"]) == (512, 288, codec)
+    assert frame["nb_frames"] == 1
+
+
+def test_inspect_media_rejects_a_mismatched_image_suffix(tmp_path, make_still):
+    jpeg = make_still(tmp_path / "media.jpg")
+    renamed = jpeg.rename(jpeg.with_suffix(".png"))
+    with pytest.raises(takes.TakeError):
+        takes.inspect_media(renamed, "frame")
+
+
+def test_image_admission_rejects_animated_png(tmp_path):
+    from factory.providers.wangp_request import RequestError, check_result
+
+    path = tmp_path / "animation.png"
+    run_ffmpeg(["-f", "lavfi", "-i", "testsrc2=size=64x36", "-frames:v", "2", "-threads", "1",
+                "-f", "apng", str(path)])
+    with pytest.raises(RequestError):
+        check_result(path, {"extension": ".png"})
+    with pytest.raises(takes.TakeError):
+        takes.inspect_media(path, "frame")
+
+
 def test_decode_rejects_two_video_streams(tmp_path, make_clip):
     source = make_clip(tmp_path / "source.mp4", 1)
     multi = tmp_path / "multiple.mp4"

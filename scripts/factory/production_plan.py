@@ -17,9 +17,11 @@ from factory.characters import CharacterError, Characters, file_sha, select_lora
 from factory.manifest import Manifest, ManifestError
 from factory.models import MODEL_DIRS, all_cards
 from factory.preprod import episode_cast
-from factory.project import ProjectError
+from factory.project import ProjectError, WAVESPEED_AUTO_MODELS
 from factory.prompts import PLACEHOLDER_ANY, PromptError
+from factory.providers.wavespeed import WaveSpeedProvider
 from factory.safety import inside
+from factory.scene_models import choose_scene_model, with_pending_media
 from factory.shots import ShotsError, entry_id, is_plan_id, load_shots, stills_mode
 from factory.takes import (active_attempt, episode_asset_path, inspect_media, is_versioned, list_candidates,
                            load_episode_project, reshoot_requested, selected_item)
@@ -73,6 +75,42 @@ def _revision(value) -> bool:
 
 def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def _frame_links(segment: dict) -> dict:
+    return {field: segment.get(f"{field}_id", segment.get(field))
+            for field in ("start_frame", "end_frame") if field in segment or f"{field}_id" in segment}
+
+
+def _spoken_line(line: dict) -> bool:
+    speaker = line.get("speaker_id", line.get("speaker"))
+    return line.get("lipsync") is True or (
+        _text(speaker) and speaker.casefold().strip() not in
+        {"narrator", "voiceover", "voice-over", "narration", "диктор", "рассказчик", "закадровый голос"}
+    )
+
+
+def wangp_voice_problem(profile: dict, models: dict) -> str | None:
+    selected = _object(_object(_object(models).get("audio")).get("tts"))
+    if selected.get("provider") != "wangp" or not _text(selected.get("model")):
+        return "Выберите модель озвучки WanGP в разделе «Модели»"
+    if profile.get("engine") != selected["model"]:
+        return "Движок пресета WanGP отличается от выбранной модели озвучки"
+    version = selected.get("version")
+    if not _revision(version) or any(type(profile.get(field)) is not type(version) or profile[field] != version
+                                     for field in ("engine_version", "revision")):
+        return "Выберите пресет заново для текущей версии модели WanGP"
+    capabilities = _object(selected.get("capabilities"))
+    voices = capabilities.get("voices")
+    if (not isinstance(voices, list) or not _text(profile.get("profile_id"))
+            or profile["profile_id"] not in voices):
+        return "Укажите точный ID из списка пресетов выбранной модели WanGP"
+    direction = capabilities.get("supports_direction")
+    if type(direction) is not bool or profile.get("supports_direction") is not direction:
+        return "Поддержка ремарки должна совпадать с возможностями модели WanGP"
+    if profile.get("profile_sha") is not None:
+        return "Ревизию пресета WanGP подтверждает версия выбранной модели"
+    return None
 
 
 def _overshoot(offset: float, length: float | None, duration: float | None) -> str | None:
@@ -149,6 +187,8 @@ class _Model:
     card: dict | None = None
     capabilities: dict | None = None
     problem: str | None = None
+    auto: str | None = None
+    reason: str | None = None
 
 
 class _Planner:
@@ -171,6 +211,7 @@ class _Planner:
         self.voices_used: dict[str, dict | None] = {}
         self.legacy_speakers: set[str] = set()
         self.knowledge = Path(__file__).resolve().parents[2] / "knowledge"
+        self.wavespeed = WaveSpeedProvider(self.knowledge)
         self.cast = Characters(root, project.raw.get("character_profiles", {}), asset_path=self.archivable_path)
         self.style_path = root / "bible" / "style-guide.md"
         self.style_digest: str | None = None
@@ -195,6 +236,14 @@ class _Planner:
         if not _text(name) or not _text(provider):
             return _Model(provider=provider if _text(provider) else None,
                           problem=f"Выберите исполнителя и модель для {key}")
+        if name in WAVESPEED_AUTO_MODELS.values():
+            if self.v2 and provider == "wavespeed" and name == WAVESPEED_AUTO_MODELS.get(role):
+                return _Model(provider=provider, auto=name, problem="Для автоподбора WaveSpeed нужны данные сцены")
+            return _Model(problem=f"{key}: автоподбор WaveSpeed недоступен для этой роли или версии проекта")
+        return self._card_model(role, provider, name, choices)
+
+    def _card_model(self, role: str, provider: str, name: str, choices: dict,
+                    *, auto: str | None = None, reason: str | None = None) -> _Model:
         card = self._card(provider, name)
         variants = _object(card.get("providers"))
         variant = _object(variants.get(provider))
@@ -213,7 +262,19 @@ class _Planner:
         version = choices.get("version", variant.get("version", card.get("version")))
         return _Model(provider, name, version if type(version) in (int, str) else None,
                       choices.get("tier") if _text(choices.get("tier")) else None,
-                      card, capabilities, problem)
+                      card, capabilities, problem, auto, reason)
+
+    def scene_model(self, role: str, params: dict, media_dependencies: dict | None = None, **context) -> _Model:
+        model = self.model(role)
+        if model.auto is None:
+            return model
+        future = {field: [key for key in dependencies if not self.source(key)]
+                  for field, dependencies in (media_dependencies or {}).items()}
+        request = with_pending_media(self.images(model, params), future)
+        choice = choose_scene_model(self.wavespeed, self._card, role, self.project, request, **context)
+        if choice.card is None:
+            return _Model(provider="wavespeed", auto=model.auto, problem=choice.problem)
+        return self._card_model(role, "wavespeed", choice.card["id"], {}, auto=model.auto, reason=choice.reason)
 
     def _card(self, provider: str, name: str) -> dict:
         if provider in {"wangp", "voicestudio"}:
@@ -321,6 +382,11 @@ class _Planner:
                 "problems": issues, "warnings": warnings, "params": params, "bindings": bindings or {},
                 "generation_problems": generation, "media_dependencies": media_dependencies or {},
                 "required": False, **metadata}
+        if model.auto:
+            unit["model_auto"] = model.auto
+            if model.name:
+                unit["model_label"] = (model.card or {}).get("display_name") or model.name
+                unit["model_reason"] = model.reason
         if current:
             unit["reuse_reason"] = ("Использован подтверждённый прежний материал" if selected.get("legacy") and
                                     selected.get("input_sha") != input_sha else "Совпадают входы принятого дубля")
@@ -354,8 +420,7 @@ class _Planner:
         seconds = self.metadata(item_id).get("duration_s")
         return float(seconds) if _number(seconds) else None
 
-    def images(self, role: str, params: dict) -> dict:
-        model = self.model(role)
+    def images(self, model: _Model, params: dict) -> dict:
         return {**params, "aspect_ratio": self.project.aspect,
                 "resolution": self.project.resolution, "tier": model.tier}
 
@@ -424,10 +489,9 @@ class _Planner:
         return omitted, warnings, scope_sha
 
     def portraits(self, character_ids: list[str]) -> None:
-        model = self.model("image")
         for character_id in character_ids:
             problems, unavailable, refs, bindings = [], [], [], {}
-            prompt = ""
+            prompt = appearance = ""
             try:
                 card = self.cast.card(character_id)
                 appearance = self.cast.appearance(character_id)
@@ -441,7 +505,10 @@ class _Planner:
                     bindings["appearance_revision"] = card["appearance_revision"]
             except (ArtifactError, CharacterError, OSError, ValueError) as exc:
                 problems.append(str(exc))
-            params = self.images("image", {"prompt": prompt, "refs": refs})
+            request = {"prompt": prompt, "refs": refs}
+            model = self.scene_model("image", request, entries=({"description": appearance},), cast_size=1,
+                                     portrait=True)
+            params = self.images(model, request)
             if refs and (model.capabilities or {}).get("supports_refs") is False:
                 unavailable.append("Модель портрета не поддерживает исходное изображение")
             omitted, warnings = self.loras([character_id], "portrait", None, model, params, problems)
@@ -465,8 +532,8 @@ class _Planner:
                 problems.append(str(exc))
         return refs, deps
 
-    def frames(self, frames: list[dict], cast: dict, cast_problems: dict) -> dict:
-        model = self.model("image")
+    def frames(self, frames: list[dict], cast: dict, cast_problems: dict,
+               related: dict, dialogue: set[int]) -> dict:
         prefix = f"{self.episode}/storyboard"
         lookup = {}
         for frame in frames:
@@ -487,12 +554,18 @@ class _Planner:
                 source = self.source(ref_id)
                 if source:
                     refs.append(source)
+            media_dependencies = {"refs": list(dict.fromkeys(deps))}
+            request = {"prompt": prompt, "refs": list(dict.fromkeys(refs))}
+            linked = related.get(frame_id, ())
+            spoken = any(segment["n"] in dialogue for segment in linked) if related else frame["n"] in dialogue
+            model = self.scene_model("image", request, media_dependencies, entries=(frame, *linked),
+                                     cast_size=len(ids), dialogue=spoken)
             unavailable = (["Выбранная модель кадра не поддерживает требуемые референсы"]
                            if (refs or deps) and (model.capabilities or {}).get("supports_refs") is False else [])
-            params = self.images("image", {"prompt": prompt, "refs": list(dict.fromkeys(refs))})
+            params = self.images(model, request)
             omitted, warnings, scope_sha = self.scene_loras(frame, ids, "image", model, params, problems)
-            self.add(item_id, "frame", "image", params, deps=deps, problems=problems, warnings=warnings,
-                     generation_problems=unavailable, media_dependencies={"refs": list(dict.fromkeys(deps))},
+            self.add(item_id, "frame", "image", params, model=model, deps=deps, problems=problems, warnings=warnings,
+                     generation_problems=unavailable, media_dependencies=media_dependencies,
                      id=frame_id, n=frame["n"], characters=ids, lora_omitted=omitted, lora_scope_sha=scope_sha)
         return lookup
 
@@ -556,6 +629,8 @@ class _Planner:
         for flag in ("supports_direction", "available", "engine_available", "is_alias"):
             if flag in profile and type(profile[flag]) is not bool:
                 problems.append(f"{speaker}: {flag} должен быть true или false")
+        if self.v2 and provider == "wangp" and (issue := wangp_voice_problem(profile, self.project.models)):
+            unavailable.append(f"{speaker}: {issue}")
         params = {"model": model.name, "voice": profile_id if _text(profile_id) else None,
                   "input": line["text"], "response_format": "wav"}
         direction = (line.get("direction") or "").strip()
@@ -579,9 +654,15 @@ class _Planner:
 
     def _legacy_voice(self, line: dict) -> tuple[dict, _Model]:
         model = self.model("tts")
-        if not _text(line.get("voice")) or model.provider == "voicestudio":
+        if (not _text(line.get("voice")) or model.provider == "voicestudio"
+                or self.v2 and model.provider == "wangp"):
             return {}, _Model(problem="Выберите сохранённый голос для говорящего")
         direction = (line.get("direction") or "").strip()
+        if model.provider == "wangp":
+            params = {"input": line["text"], "voice": line["voice"], "response_format": "wav"}
+            if direction:
+                params["instructions"] = direction
+            return params, model
         text = f"{direction} — {line['text']}" if direction else line["text"]
         params = {"text": text, "voice": line["voice"], "tier": model.tier}
         language = _object((model.card or {}).get("language_map")).get(self.project.language)
@@ -619,18 +700,14 @@ class _Planner:
                 problems.append(detail)
         return problems
 
-    def video(self, segment: dict, frame_keys: dict, lines: list[dict]) -> dict:
+    def video(self, segment: dict, frame_keys: dict, frame_entries: dict, lines: list[dict]) -> dict:
         identifier, n = entry_id(segment), segment["n"]
         item_id = f"{self.episode}/segments/{identifier}"
-        model = self.model("video")
-        caps = model.capabilities or {}
         mode, line, sync_problems = resolve_segment_sync(segment, lines)
         problems = [] if mode == "lipsync" else list(sync_problems)
-        frames = {name: frame_keys[segment.get(f"{name}_id", segment.get(name))]
-                  for name in ("start_frame", "end_frame") if name in segment or f"{name}_id" in segment}
+        frame_links = _frame_links(segment)
+        frames = {name: frame_keys[key] for name, key in frame_links.items()}
         media_dependencies = {field: [item] for field, item in frames.items()}
-        duration, fps, frame_count, timing_problems, unavailable = _video_length(segment, self.project, caps)
-        problems.extend(timing_problems)
         camera, prompt, cast = None, segment["prompt"], []
         try:
             camera = normalize_camera(segment.get("camera"))
@@ -644,18 +721,32 @@ class _Planner:
                 problems.append("Утвердите общий стартовый кадр со всеми персонажами этой сцены")
         except (CameraError, PromptError, ArtifactError, CharacterError, OSError, ValueError) as exc:
             problems.append(str(exc))
-        params = self.images("video", {"prompt": prompt, "duration": duration})
-        if self.v2 or any(key in segment for key in ("fps", "num_frames", "frame_count")):
-            params.update(fps=fps, num_frames=frame_count)
-        params.update({name: self.source(frame) for name, frame in frames.items()})
+        request = {"prompt": prompt, **{name: self.source(frame) for name, frame in frames.items()}}
         refs = segment.get("refs", [])
         if refs:
-            if caps.get("supports_refs") is not True:
-                unavailable.append("Выбранная видеомодель не поддерживает дополнительные референсы")
             if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
                 problems.append("refs: укажите список дополнительных референсов")
             else:
-                params["refs"], media_dependencies["refs"] = self.references(refs, problems)
+                paths, ref_deps = self.references(refs, problems)
+                request["refs"] = list(dict.fromkeys(paths))
+                media_dependencies["refs"] = list(dict.fromkeys(ref_deps))
+        model = self.model("video")
+        if model.auto:
+            planned_duration, _, _, _, _ = _video_length(segment, self.project, {})
+            future = dict(media_dependencies)
+            if mode == "audio_driven":
+                future["audio"] = [line["item_id"] if line else None]
+            entries = (segment, *(frame_entries[key] for key in frame_links.values()))
+            model = self.scene_model("video", {**request, "duration": planned_duration}, future,
+                                     entries=entries, cast_size=len(cast), dialogue=any(map(_spoken_line, lines)))
+        caps = model.capabilities or {}
+        duration, fps, frame_count, timing_problems, unavailable = _video_length(segment, self.project, caps)
+        problems.extend(timing_problems)
+        params = self.images(model, {**request, "duration": duration})
+        if self.v2 or any(key in segment for key in ("fps", "num_frames", "frame_count")):
+            params.update(fps=fps, num_frames=frame_count)
+        if refs and caps.get("supports_refs") is not True:
+            unavailable.append("Выбранная видеомодель не поддерживает дополнительные референсы")
         if caps.get("supports_start_frame") is False:
             unavailable.append("Выбранная модель не поддерживает обязательный стартовый кадр")
         if "end_frame" in frames and caps.get("supports_end_frame", caps.get(
@@ -680,10 +771,12 @@ class _Planner:
                 if length := self.duration(voice_item):
                     constraints["min_duration_s"] = line["offset"] + length - _EPSILON
         omitted, warnings, scope_sha = self.scene_loras(segment, cast, "video", model, params, segment_problems)
+        if refs and model.provider == "wavespeed" and caps.get("supports_refs") is True and "end_frame" not in frames:
+            warnings.append("WaveSpeed использует начальный кадр как первый референс. Совпадение с ним приблизительное")
         if segment.get("sync") == "none" and segment.get("voice_line_id") is not None:
             warnings.append("При выключенной синхронизации связь voice_line_id не используется")
         deps = [dependency for items in media_dependencies.values() for dependency in items]
-        self.add(item_id, "segment", "video", params, deps=deps, problems=segment_problems,
+        self.add(item_id, "segment", "video", params, model=model, deps=deps, problems=segment_problems,
                  warnings=warnings, bindings={"recipe": camera["recipe"]} if camera and "recipe" in camera else None,
                  id=identifier, n=n, characters=cast, lora_omitted=omitted, lora_scope_sha=scope_sha,
                  media_constraints=constraints, generation_problems=unavailable, media_dependencies=media_dependencies)
@@ -1028,6 +1121,9 @@ def _voice_assignments(planner: _Planner) -> list[dict]:
                 or profile.get("available") is False or profile.get("engine_available") is False):
             planner.warnings.append(f"Очередь голосов: проверьте сохранённый профиль и движок в позиции {index}")
             break
+        if key[0] == "wangp" and (issue := wangp_voice_problem(profile, planner.project.models)):
+            planner.warnings.append(f"Очередь голосов, позиция {index}. {issue}")
+            break
         assigned.add(key)
         available.append({k: profile[k] for k in VOICE_PROFILE_FIELDS if k in profile})
         if len(available) == len(missing):
@@ -1081,7 +1177,14 @@ def build_plan(project_dir: Path, episode: str, *, project_override=None, shots_
         result["assembly"]["problems"] = planner.problems
         return result
 
-    keys = planner.frames(frames, cast, cast_problems)
+    clips = sorted(shots.get("segments") or (), key=lambda entry: entry["n"])
+    frame_entries = {key: frame for frame in frames for key in (frame["n"], entry_id(frame))}
+    related = defaultdict(list)
+    for clip in clips:
+        for identifier in dict.fromkeys(entry_id(frame_entries[edge]) for edge in _frame_links(clip).values()):
+            related[identifier].append(clip)
+    dialogue = {line["segment"] for line in audio["voice_lines"] if _spoken_line(line)}
+    keys = planner.frames(frames, cast, cast_problems, related, dialogue)
     rows = _audio_rows(planner, audio, shots)
     if stills_mode(shots):
         mode = "stills"
@@ -1091,8 +1194,7 @@ def build_plan(project_dir: Path, episode: str, *, project_override=None, shots_
         lines = defaultdict(list)
         for line in rows["voice_lines"]:
             lines[line["segment_id"]].append(line)
-        segments = [planner.video(segment, keys, lines[entry_id(segment)])
-                    for segment in sorted(shots["segments"], key=lambda entry: entry["n"])]
+        segments = [planner.video(segment, keys, frame_entries, lines[entry_id(segment)]) for segment in clips]
     _timeline(planner, segments)
     timing_problems = _place_audio(planner, rows, segments)
     visual = [scene["video_item_id"] for scene in segments]
@@ -1107,8 +1209,13 @@ def build_plan(project_dir: Path, episode: str, *, project_override=None, shots_
 
 
 def _plan_sha(planner: _Planner, shots, audio: dict) -> str:
-    return _sha([planner.episode, shots, audio, planner.style_digest, planner.cast.intent(), planner.assets,
-                 {key: planner.project.raw[key] for key in _INTENT_FIELDS if key in planner.project.raw}])
+    values = [planner.episode, shots, audio, planner.style_digest, planner.cast.intent(), planner.assets,
+              {key: planner.project.raw[key] for key in _INTENT_FIELDS if key in planner.project.raw}]
+    selected_models = [(unit["item_id"], unit["model"], unit["version"])
+                       for unit in planner.units.values() if unit.get("model_auto")]
+    if selected_models:
+        values.append(selected_models)
+    return _sha(values)
 
 
 def _assembly(planner: _Planner, segments: list[dict], audio: dict,

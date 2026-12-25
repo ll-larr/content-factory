@@ -161,18 +161,30 @@ def fake_provider(monkeypatch, cls=FakeProvider):
     return fp
 
 
-def run(proj, stage):
-    return gb.main(["--project", str(proj), "--episode", "ep01",
-                    "--stage", stage, "--yes"])
+def run(proj, stage, *options):
+    return gb.main(["--project", str(proj), "--episode", "ep01", "--stage", stage, *options])
 
 
 def test_happy_path_storyboard(proj, monkeypatch):
     fp = fake_provider(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda *args: pytest.fail("CLI запросил подтверждение сметы"))
     assert run(proj, "storyboard") == 0
     assert len(fp.submitted) == 3
     m = Manifest(proj / "manifest.json")
     assert m.get("ep01/storyboard/001")["status"] == "generated"
     assert (proj / "episodes" / "ep01" / "storyboard" / "001.png").exists()
+
+
+def test_legacy_dry_run_validates_without_submitting_or_saving_manifest(proj, monkeypatch, capsys):
+    fp = fake_provider(monkeypatch)
+    before = set(proj.rglob("*"))
+
+    assert run(proj, "storyboard", "--dry-run", "--yes") == 0
+
+    assert len(fp.estimates) == 3
+    assert fp.submitted == []
+    assert "СМЕТА" in capsys.readouterr().out
+    assert set(proj.rglob("*")) == before
 
 
 def test_storyboard_passes_resolution(proj, monkeypatch):
@@ -1053,8 +1065,8 @@ def test_storyboard_gate_speaks_before_shots_are_loaded(proj, monkeypatch, capsy
 
 def test_missing_provider_key_blocks_before_estimate(proj, monkeypatch, capsys):
     """D-2: провайдер объявил api_key_env, переменной в окружении нет. Это ошибка
-    конфигурации, известная до первого байта в сеть: код 2 до сметы и до вопроса
-    [y/N], одной строкой на батч, без роста attempts в манифесте."""
+    конфигурации, известная до первого байта в сеть. Код 2 до сметы, одной
+    строкой на батч и без роста attempts в манифесте."""
     monkeypatch.delenv("KEYED_API_KEY", raising=False)
     fp = fake_provider(monkeypatch, KeyedProvider)
     assert run(proj, "storyboard") == 2
@@ -1461,12 +1473,7 @@ def test_failed_voice_process_keeps_paid_original(proj, monkeypatch):
 
 
 def test_autonomous_run_without_a_ceiling_is_allowed(proj, monkeypatch, capsys):
-    """Потолок бюджета БОЛЬШЕ не обязателен автономному режиму (2026-09-09).
-
-    Тормозом стала смета с подтверждением перед стартом автономного прогона:
-    человек видит сумму заранее и решает один раз. Требование `budget_usd`
-    только мешало — включить режим было нельзя, пока не выдумаешь число.
-    """
+    """Для прежнего формата проекта `budget_usd` остаётся необязательным."""
     fake_provider(monkeypatch)
     pj = json.loads((proj / "project.json").read_text(encoding="utf-8"))
     pj["autonomy"] = "full"

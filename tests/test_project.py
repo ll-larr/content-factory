@@ -179,9 +179,10 @@ def test_resolution_from_models_video(tmp_path):
     assert load_project(write(tmp_path, data)).resolution == "1080p"
 
 
-def test_resolution_invalid_raises(tmp_path):
+def test_resolution_480p_is_only_supported_in_v2(tmp_path):
     with pytest.raises(ProjectError, match="resolution"):
         load_project(write(tmp_path, {**BASE, "resolution": "480p"}))
+    assert load_project(write(tmp_path, {**BASE, "schema_version": 2, "resolution": "480p"})).resolution == "480p"
 
 
 def test_video_dict_missing_model_raises(tmp_path):

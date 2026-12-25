@@ -242,14 +242,7 @@ def cmd_diff(project_dir: Path, rel: str) -> int:
 
 
 def cmd_budget(project_dir: Path, estimate: float) -> int:
-    """Влезает ли смета в остаток budget_usd.
-
-    Потолок применяется ВЕЗДЕ, где задан, а не только при `autonomy: full`
-    (решение пользователя 2026-09-09): он затем и задан, а прежнее правило
-    молча не применяло его к тому, кто работает вручную. Не задан — ограничения
-    нет: трату подтверждает человек, а в автономном режиме — смета всего
-    прогона перед стартом.
-    """
+    """Проверяет смету относительно остатка заданного бюджета проекта."""
     data = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
     budget = data.get("budget_usd")
     if budget is None:
@@ -406,16 +399,7 @@ def cmd_models(project_dir: Path, set_expr: str | None) -> int:
 
 
 def cmd_estimate(project_dir: Path, episode: str) -> int:
-    """Одна смета на весь остаток эпизода — то, что видит человек на чекпоинте.
-
-    Раньше смета печаталась перед КАЖДОЙ платной стадией по отдельности, и общей
-    цены серии человек не видел никогда: он соглашался четыре раза на четыре
-    куска. Здесь стадии складываются, а уже принятое не считается — платить
-    второй раз за принятый кадр не придётся.
-
-    Считает `factory.estimate`, здесь только печать: те же числа показывает
-    панель, и две слегка разные сметы однажды разошлись бы в ответе.
-    """
+    """Печатает смету оставшихся медиаопераций серии по данным панели."""
     from factory.webapp import WebappError, episode_estimate
 
     try:
@@ -477,7 +461,7 @@ def cmd_run(project_dir: Path, args) -> int:
             project = load_project(project_dir / "project.json")
             bypass = mode == "full" and project.bypass_permission and args.bypass_permission is not False
             print(json.dumps({"project": project_dir.name, "mode": mode, "bypass_permission": bypass,
-                              "review_policy": "Первые образ и голос, планы и материалы принимает автопилот"
+                              "review_policy": "Автопилот принимает планы и актуальные дубли, включая уже ожидающие приёмки"
                               if bypass else "Первый образ и голос утверждает автор" if mode == "full"
                               else "Материалы принимает автор на каждом шаге",
                               "stage": args.stage, "item_id": args.item, "grants": grants, "limit_usd": args.limit_usd,
@@ -491,18 +475,11 @@ def cmd_run(project_dir: Path, args) -> int:
     if run_id is None:
         if mode == "checkpoints" and len(episodes) != 1:
             raise ValueError("Для отдельного шага укажите одну серию через --episode")
-        if (mode == "full" and args.bypass_permission is None
-                and load_project(project_dir / "project.json").bypass_permission):
-            raise ValueError("При активном тумблере выберите --bypass-permission для автоматической приёмки "
-                             "первых образов и голосов или --no-bypass-permission для приёмки автором")
-        if (grants or mode == "full") and (not args.plan_sha or not args.approval_sha):
-            raise ValueError("Перед полным или внешним запуском проверьте --dry-run и укажите "
-                             "актуальные --plan-sha и --approval-sha для каждой серии")
         versions = dict(value.split("=", 1) for value in args.plan_sha) or None
         inputs = dict(value.split("=", 1) for value in args.approval_sha) or None
         run = production.start_run(project_dir, episodes, mode=mode, grants=grants, limit_usd=args.limit_usd,
                                    expected_plans=versions, expected_inputs=inputs, stage=stage, item_id=args.item,
-                                   bypass_permission=args.bypass_permission is True)
+                                   bypass_permission=args.bypass_permission)
         run_id = run["run_id"]
     stored = production.get_run(project_dir, run_id)
     episode = args.episode[0] if args.episode and stored["mode"] == "checkpoints" else None
@@ -553,12 +530,15 @@ def main(argv=None) -> int:
     run.add_argument("--stage")
     run.add_argument("--item")
     run.add_argument("--mode", choices=("checkpoints", "full"))
-    run.add_argument("--bypass-permission", action=argparse.BooleanOptionalAction, default=None)
+    run.add_argument("--bypass-permission", action=argparse.BooleanOptionalAction, default=None,
+                     help="автоприёмка при полном запуске, по умолчанию из настроек проекта")
     run.add_argument("--dry-run", action="store_true")
     run.add_argument("--grant", action="append", default=[], help="JSON разрешения для внешней пары")
     run.add_argument("--limit-usd")
-    run.add_argument("--plan-sha", action="append", default=[], metavar="EPISODE=SHA")
-    run.add_argument("--approval-sha", action="append", default=[], metavar="EPISODE=SHA")
+    run.add_argument("--plan-sha", action="append", default=[], metavar="EPISODE=SHA",
+                     help="проверить версию плана серии при запуске")
+    run.add_argument("--approval-sha", action="append", default=[], metavar="EPISODE=SHA",
+                     help="сверить входы и смету серии с результатом --dry-run")
 
     args = ap.parse_args(argv)
     # Ключи из .env рядом с корнем: на чужой машине это единственный способ

@@ -192,10 +192,7 @@ def test_pipeline_uses_stored_run_and_stops_at_correct_checkpoint(project, tmp_p
             takes.request_reshoot(Manifest(root / "manifest.json"), FRAME, reason="сравнить кадры")
 
         runner = CapturedTaskRunner()
-        shown = production.preview(root, EP)
-        start = autopilot.kick(runner, root.parent, root.name, confirmation={
-            "episodes": [EP], "bypass_permission": mode == "bypass", "grants": [], "limit_usd": 0,
-            "expected_plans": {EP: shown["plan_sha"]}, "expected_inputs": {EP: shown["approval_sha"]}})
+        start = autopilot.kick(runner, root.parent, root.name, confirmation={"episodes": [EP]})
         run = start["run"]
         assert start["task"]["run_id"] == run["run_id"] and run["status"] == "active"
         assert webapp.latest_production_run(root)["run_id"] == run["run_id"]
@@ -308,6 +305,41 @@ def test_cli_model_select_requires_provider_and_dry_run_shows_permission(project
     assert dry_run["grants"] == [] and dry_run["limit_usd"] is None
     assert dry_run["episodes"][0]["approval_sha"]
     assert webapp.latest_production_run(project) is None
+
+
+@pytest.mark.parametrize(("flags", "bypass"), [((), True), (("--no-bypass-permission",), False)],
+                         ids=["inherit", "explicit-opt-out"])
+def test_cli_full_run_uses_bypass_from_dry_run(project, monkeypatch, capsys, flags, bypass):
+    def finish(project_dir, run_id, **kwargs):
+        return production.finish_run(project_dir, run_id)
+
+    monkeypatch.setattr(run_pipeline, "drive", finish)
+    args = ["run", "--project", str(project), "--episode", EP, "--mode", "full", *flags]
+    assert cli.main([*args, "--dry-run"]) == 0
+    dry_run = json.loads(capsys.readouterr().out)
+    assert dry_run["bypass_permission"] is bypass
+    for version in ("--plan-sha", "--approval-sha"):
+        assert cli.main([*args, version, f"{EP}=old-version"]) == 1
+        assert webapp.latest_production_run(project) is None
+
+    assert cli.main(args) == 0
+    assert webapp.latest_production_run(project)["bypass_permission"] is bypass
+
+
+def test_cli_external_checkpoint_uses_grant_and_requires_limit(project, monkeypatch):
+    def finish(project_dir, run_id, **kwargs):
+        return production.finish_run(project_dir, run_id)
+
+    monkeypatch.setattr(run_pipeline, "drive", finish)
+    grant = {"provider": "wavespeed", "model": "z_image_turbo", "roles": ["image"]}
+    args = ["run", "--project", str(project), "--episode", EP, "--stage", "storyboard",
+            "--grant", json.dumps(grant)]
+    assert cli.main(args) == 1
+    assert webapp.latest_production_run(project) is None
+
+    assert cli.main([*args, "--limit-usd", "0.25"]) == 0
+    run = webapp.latest_production_run(project)
+    assert run["limit_usd"] == 0.25 and run["grants"][0]["provider"] == grant["provider"]
 
 
 def test_stale_reviewed_estimate_refuses_external_scope_before_start(project):

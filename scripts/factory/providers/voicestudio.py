@@ -14,7 +14,7 @@ import wave
 from factory.providers.base import ProviderError, ProviderJobFailed
 from factory.providers.local_jobs import LocalJobs
 from factory.providers.local_state import (LockBusy, StateError, attempt_key, digest, file_digest,
-                                           lock_file, private_directory, state_directory, write_atomic,
+                                           lock_file, lock_is_held, private_directory, state_directory, write_atomic,
                                            write_record)
 
 
@@ -267,6 +267,13 @@ class VoiceStudioProvider(LocalJobs):
         write_atomic(output, data, expected_sha=sha)
         write_record(path, {**record, "status": "completed", "phase": "ready", "output": receipt["source"],
                             "sha256": sha, "properties": properties})
+
+    def job_status_snapshot(self, job_id: str) -> dict | None:
+        record = super().job_status_snapshot(job_id)
+        if (record and record.get("status") == "running"
+                and not lock_is_held(self._record_path(job_id).with_suffix(".lock"))):
+            return {**record, "status": "unknown"}
+        return record
 
     def poll(self, job_id: str) -> dict:
         record = self._record(job_id)

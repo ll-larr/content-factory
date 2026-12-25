@@ -45,6 +45,7 @@ class KeyedHTTPClient:
     """Ключ из окружения и общий HTTP-вызов для видеопровайдеров."""
     name: str = ""
     api_key_env: str = ""
+    request_timeout = 300
 
     def _missing_key(self) -> bool:
         """Объявлен ли ключ и отсутствует ли он в окружении.
@@ -71,7 +72,7 @@ class KeyedHTTPClient:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         req.add_unredirected_header("Authorization", f"Bearer {self._key()}")
         try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
+            with urllib.request.urlopen(req, timeout=self.request_timeout) as resp:
                 raw = resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", "replace") if hasattr(e, "read") else ""

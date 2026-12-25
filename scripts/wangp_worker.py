@@ -17,8 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "factory" / "providers"
 
 from local_state import (LockBusy, PENDING, StateError, digest, file_digest, lock_file,
                          private_directory, read_record, write_atomic, write_record)
-from wangp_request import (RequestError, _facts, capabilities, lora_collection, prepare_request,
-                           recover_record, result_source, roles)
+import wangp_foley
+from wangp_request import (RequestError, capabilities, check_result, lora_collection, model_availability,
+                           prepare_request, recover_record, result_source, roles)
 
 
 def _failure(error: object) -> str:
@@ -116,6 +117,7 @@ class Worker:
         self.validate_resolution = None
         self.job = None
         self.active_record: Path | None = None
+        self.active_foley = False
         self.callback: Progress | None = None
         self.cancel_sent = False
         self.status = "starting"
@@ -142,20 +144,30 @@ class Worker:
                 if record["status"] not in PENDING:
                     continue
                 write_record(path, recover_record(self.state, path, record))
+                if record.get("unit", {}).get("role") == "foley":
+                    self._cleanup_foley(path.stem)
 
     def _models(self) -> list[dict]:
         models = []
-        for meta in self.session.list_model_metadata(main_output=["image", "video"],
+        for meta in self.session.list_model_metadata(main_output=["image", "video", "audio"],
                                                     include_availability=True):
             model = meta["model_type"]
             definition = self.session.get_model_def(model)
+            if not isinstance(definition, dict):
+                continue
             caps = capabilities(meta, definition)
+            supported = roles(meta, caps, definition)
+            if not supported:
+                continue
+            availability = model_availability(meta.get("availability"), self.root, meta, definition)
             models.append({"model": model, "provider": "wangp", "name": meta.get("name") or model,
-                           "roles": roles(meta, caps), "version": definition.get("version") or self.version,
-                           "capabilities": caps, "available": meta.get("availability", {}).get("available") is True})
-        return models
+                           "roles": supported, "version": definition.get("version") or self.version,
+                           "capabilities": caps, **availability})
+        return models + wangp_foley.discover(self.session, version=self.version)
 
     def _prepare(self, unit: dict, attempt_id: str) -> dict:
+        if unit.get("role") == "foley":
+            return wangp_foley.prepare(self.session, unit, attempt_id, version=self.version)
         return prepare_request(self.session, self.root, self.library, self.state, self.version, unit, attempt_id,
                                validate_resolution=self.validate_resolution)
 
@@ -233,6 +245,7 @@ class Worker:
             write_record(path, {**record, "status": "running", "phase": "preflight", "owner": self.worker})
         self._status("busy")
         self.active_record = path
+        self.active_foley = record["unit"].get("role") == "foley"
         try:
             prepared = self._prepare(record["unit"], record["attempt_id"])
             if prepared != record["prepared"]:
@@ -248,7 +261,13 @@ class Worker:
                 self.callback = Progress()
                 try:
                     write_record(path.with_suffix(".dispatch"), {"submission_sha": record["submission_sha"]})
-                    self.job = self.session.submit_task(prepared["settings"], callbacks=self.callback)
+                    if self.active_foley:
+                        self.job = wangp_foley.submit(self.session, prepared["settings"], callbacks=self.callback,
+                                                     state=self.state, attempt_id=record["attempt_id"])
+                    else:
+                        self.job = self.session.submit_task(prepared["settings"], callbacks=self.callback)
+                except RequestError as exc:
+                    self._patch(path, status="failed", error=str(exc))
                 except ValueError as exc:
                     self._patch(path, status="failed", error=_failure(exc))
                 except Exception as exc:
@@ -257,12 +276,18 @@ class Worker:
             self._clear()
 
     def _publish(self, path: Path, record: dict, files) -> None:
-        if not isinstance(files, (list, tuple)) or len(files) != 1 or not isinstance(files[0], (str, Path)):
-            raise StateError("WanGP должен вернуть один финальный файл")
-        extension = record["prepared"]["media_constraints"]["extension"]
-        source = result_source(self.state, self.root / files[0], record["attempt_id"], extension)
-        _facts(source, "image" if extension == ".png" else "video")
+        attempt = record["attempt_id"]
+        prepared = record["prepared"]
+        constraints = prepared["media_constraints"]
+        if self.active_foley:
+            source = wangp_foley.stage_result(self.state, attempt, files, prepared)
+        else:
+            if not isinstance(files, (list, tuple)) or len(files) != 1 or not isinstance(files[0], (str, Path)):
+                raise StateError("WanGP должен вернуть один финальный файл")
+            source = self.root / files[0]
+        source = result_source(self.state, source, attempt, constraints["extension"])
         output = path.with_suffix(source.suffix.lower())
+        check_result(source, constraints)
         sha = file_digest(source)
         receipt = {"source": source.relative_to(self.state).as_posix(), "sha256": sha}
         self._patch(path, phase="copy", result_receipt=receipt)
@@ -319,8 +344,17 @@ class Worker:
         if self.callback.update:
             self._patch(path, **self.callback.update)
 
+    def _cleanup_foley(self, attempt_id: str) -> None:
+        try:
+            wangp_foley.cleanup_input(self.state, attempt_id)
+        except (OSError, RequestError, StateError):
+            pass  # Итог уже в журнале. Не менять его из-за временного файла.
+
     def _clear(self):
+        if self.active_foley:
+            self._cleanup_foley(self.active_record.stem)
         self.job = self.active_record = self.callback = None
+        self.active_foley = False
         self.cancel_sent = False
         self._status("idle")
 

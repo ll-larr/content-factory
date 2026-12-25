@@ -88,12 +88,19 @@ class TaskRunner:
             return self._continuing or (self._task is not None
                                         and self._task["status"] == "running")
 
+    def _project_is_running(self, project_id: str) -> bool:
+        return self._task is not None and self._task["project"] == project_id and (
+            self._continuing or self._task["status"] == "running")
+
+    def is_project_running(self, project_id: str) -> bool:
+        with self._lock:
+            return self._project_is_running(project_id)
+
     @contextmanager
     def guard_change(self, project_id: str):
         """Синхронизировать правку проекта с регистрацией и завершением задачи."""
         with self._lock:
-            if (self._task and self._task["project"] == project_id
-                    and (self._continuing or self._task["status"] == "running")):
+            if self._project_is_running(project_id):
                 raise TaskBusyError("В проекте идёт задача. Дождитесь её окончания или остановите её.")
             yield
 

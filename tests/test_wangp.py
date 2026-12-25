@@ -28,7 +28,7 @@ class Session:
 
     def get_model_schema(self, model):
         return {"metadata": {"model_type": model, "main_output": ["image"],
-                "media_inputs": {"image": {"reference": True}}}}
+                "media_inputs": {"image": {"reference": True, "start": True}}}}
 
     def get_model_def(self, model):
         return {"vae_block_size": 16, "image_ref_choices": {"choices": [["Reference", "I"]]},
@@ -185,6 +185,24 @@ def _submitted(root: Path) -> list[dict]:
     return [json.loads(row) for row in file.read_text().splitlines()] if file.exists() else []
 
 
+@pytest.mark.parametrize(("aspect", "width", "height"), [("16:9", 832, 480), ("9:16", 480, 832)])
+def test_worker_prepares_480p_with_exact_wan_dimensions(worker, aspect, width, height):
+    provider, root, _ = worker
+    assert _start(provider)["status"] == "idle"
+    prepared = _prepared(provider, _unit(resolution="480p", aspect_ratio=aspect), "preset-480p")["prepared"]
+    assert prepared["settings"]["resolution"] == f"{width}x{height}"
+    assert prepared["media_constraints"] == {"extension": ".png", "width": width, "height": height}
+    assert _submitted(root) == []
+
+
+def test_480p_respects_wan_model_grid_and_source_geometry():
+    params = {"resolution": "480p", "aspect_ratio": "16:9"}
+    with pytest.raises(wangp_request.RequestError, match="сетку"):
+        wangp_request._dimensions(params, {"vae_block_size": 64}, {}, None)
+    with pytest.raises(wangp_request.RequestError, match="Источник 1280x720 изменит размер"):
+        wangp_request._dimensions(params, {}, {}, {"width": 1280, "height": 720})
+
+
 def test_subprocess_reuses_session_and_recovers_lost_response_and_restart(worker, tmp_path):
     provider, root, _ = worker
     assert get_provider("wangp").name == "wangp"
@@ -268,18 +286,40 @@ def test_ambiguous_generation_result_is_rejected(worker):
     assert "нехватка памяти" in provider.wait("oom", timeout_sec=10)["error"]
 
 
-def test_worker_delivers_a_single_jpeg_from_the_attempt_filename(worker, tmp_path, make_jpeg):
+def test_worker_delivers_a_single_jpeg_from_the_attempt_filename(worker, tmp_path, make_still):
     from factory.ffmpeg_tools import PNG_MAGIC, ensure_png
+    from factory.takes import inspect_media
 
     provider, root, _ = worker
-    expected = make_jpeg(root / "sample.jpg").read_bytes()
+    expected = make_still(root / "sample.jpg").read_bytes()
     assert _start(provider)["status"] == "idle"
     provider.submit("image-model", _prepared(provider, _unit("jpeg"), "jpeg"))
-    assert provider.wait("jpeg", timeout_sec=10)["status"] == "completed"
+    status = provider.wait("jpeg", timeout_sec=10)
+    assert status["status"] == "completed", status
     fetched = provider.download("jpeg", tmp_path / "canonical.png")
     assert fetched.read_bytes() == expected
     assert ensure_png(fetched).read_bytes().startswith(PNG_MAGIC)
+    frame = inspect_media(fetched, "frame")
+    assert (frame["width"], frame["height"], frame["video_codec"]) == (512, 288, "png")
     assert len(_submitted(root)) == 1
+
+
+@pytest.mark.parametrize("suffix", [".jpg", ".png", ".webp"])
+def test_worker_prepares_a_local_start_frame(worker, tmp_path, make_still, suffix):
+    provider, _, _ = worker
+    start = make_still(tmp_path / ("start" + suffix))
+    assert _start(provider)["status"] == "idle"
+    prepared = _prepared(provider, _unit(start_frame=str(start), resolution="512x288"), "with-start")
+    assert prepared["prepared"]["settings"]["image_start"] == str(start.resolve())
+    assert prepared["prepared"]["settings"]["image_prompt_type"] == "S"
+
+
+@pytest.mark.parametrize(("source_suffix", "result_suffix"), [(".png", ".jpg"), (".bmp", ".png")])
+def test_worker_result_check_rejects_a_mismatched_image_suffix(tmp_path, make_still, source_suffix, result_suffix):
+    source = make_still(tmp_path / ("result" + source_suffix))
+    result = source.rename(source.with_suffix(result_suffix))
+    with pytest.raises(wangp_request.RequestError):
+        wangp_request.check_result(result, {"extension": ".png"})
 
 
 def test_worker_refuses_lookalike_result_from_another_attempt(worker):

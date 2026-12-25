@@ -374,6 +374,41 @@ def test_role_pair_scopes_model_capabilities(episode):
     assert "аудиовход" in " ".join(cloud["generation_problems"])
 
 
+@pytest.mark.parametrize("character_id", ["Спящий в ванной", "sleeping-guest"])
+def test_multicomponent_character_name_resolves_to_a_frame_input(episode, tmp_path, character_id):
+    from factory.artifact import Artifact, save_artifact
+
+    root, directory, brief, shots, _ = episode
+    name = "Спящий в ванной"
+    if character_id != name:
+        brief["character_profiles"] = {character_id: {"name": "Гость", "aliases": [name]}}
+    brief["style"] = "Muted watercolour"
+    write(root / "project.json", brief)
+    save_artifact(Artifact(path=root / "bible" / "characters" / f"{character_id}.md",
+                           meta={"kind": "character", "status": "approved"},
+                           body="<!-- canonical:appearance -->Guest in a green coat<!-- /canonical:appearance -->"))
+    shots["segments"] = []
+    shots["frames"][0]["prompt"] = "Close-up of {{char: Спящий в ванной }}"
+    shots["frames"][0]["action"] = "{{ char : Спящий в ванной }} reaches for a towel"
+    shots["frames"][1]["prompt"] = "{{unknown: Спящий в ванной }}"
+    write(directory / "shots.json", shots)
+    write(directory / "audio.json", {})
+
+    portrait_id = f"bible/characters/{character_id}"
+    waiting = units(build_plan(root, EP))[FRAME_1]
+    assert waiting["status"] == "waiting" and waiting["deps"] == [portrait_id]
+    portrait = accept(root, portrait_id, png(tmp_path / "guest.png"))
+
+    resolved = units(build_plan(root, EP))
+    frame = resolved[FRAME_1]
+    assert frame["status"] == "ready" and frame["input_sha"]
+    assert frame["params"]["refs"] == [portrait["file"]]
+    assert frame["params"]["prompt"].count("Guest in a green coat") == 2
+    assert "{{" not in frame["params"]["prompt"]
+    assert resolved[FRAME_2]["status"] == "blocked"
+    assert "плейсхолдеры" in " ".join(resolved[FRAME_2]["problems"])
+
+
 def test_character_ref_has_no_dependency_on_its_own_portrait_and_loras_are_local_to_scene(
         episode, tmp_path, monkeypatch):
     root, directory, brief, shots, _ = episode

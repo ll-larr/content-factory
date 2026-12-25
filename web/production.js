@@ -5,6 +5,11 @@ const FactoryProduction = (() => {
   const sections = {plan: "Этапы", scenes: "Материалы", cast: "Персонажи и голоса", builds: "История сборок"};
   const titles = {portrait: "Портрет", image: "Кадр", video: "Отрезок", tts: "Реплика",
     music: "Музыка", sfx: "Эффект", foley: "Фоли", lipsync: "Липсинк", voice_sample: "Проба голоса"};
+  const etaItems = {character_ref: "образа", frame: "кадра", segment: "видеоотрезка",
+    voice_sample: "пробы голоса", tts: "реплики", music: "музыкальной дорожки", sfx: "звукового эффекта",
+    foley: "фоли", lipsync: "липсинка"};
+  const etaStages = {characters_generate: "образа", storyboard_generate: "кадра", segments: "видеоотрезка",
+    audio: "задания", foley: "фоли", lipsync: "липсинка"};
   const stages = {characters: "Референсы", storyboard: "Кадры", segments: "Отрезки",
     audio: "Звук", foley: "Фоли", lipsync: "Липсинк", render: "Монтаж"};
   const sectionIcons = {plan: "layout-list", scenes: "clapperboard", cast: "users-round", builds: "layers"};
@@ -17,7 +22,8 @@ const FactoryProduction = (() => {
     decoding: "Декодирование", downloading_output: "Подготовка файла", preflight: "Проверка входов",
     ready: "Файл готов", synthesis: "Синтез речи", copy: "Копирование"};
   const statuses = {current: "Актуален", ready: "Готово к запуску", waiting: "Ждёт входов", blocked: "Заблокировано",
-    review: "Ждёт приёмки", running: "Выполняется", unknown: "Результат неизвестен", active: "В работе",
+    review: "Ждёт приёмки", auto_review: "Будет принят автоматически", running: "Выполняется",
+    unknown: "Результат неизвестен", active: "В работе",
     stopped: "Остановлено", cancelled: "Отменено", cancel_requested: "Запрошена отмена", cancelling: "Отменяется",
     completed: "Завершено", finished: "Завершено", done: "Принят", generated: "Кандидат", accepted_with_notes: "Принят с замечаниями",
     failed: "Ошибка", rejected: "Отклонён", queued: "В очереди", copy_failed: "Требуется повторить копирование",
@@ -56,7 +62,7 @@ const FactoryProduction = (() => {
   const providers = {wangp: "WanGP", voicestudio: "VoiceStudio", wavespeed: "WaveSpeed", runware: "Runware", openrouter: "OpenRouter"};
   const workerTransitions = new Set(["starting", "stopping"]);
   const activeRun = FactoryWorkflow.activeRuns;
-  const writeActions = new Set(["next-text", "estimate-episodes", "scene", "sound", "voice-line", "profile",
+  const writeActions = new Set(["next-text", "run", "run-episodes", "run-permissions", "scene", "sound", "voice-line", "profile",
     "queue", "character", "audio-preview", "accept-candidate", "clear-profile", "restore", "restore-confirm",
     "resolve-job", "resolve-not-sent", "resolve-cost", "resolve-retry", "reconcile", "repeat-copy",
     "cancel-attempt", "worker", "migrate-confirm"]);
@@ -74,6 +80,8 @@ const FactoryProduction = (() => {
   const list = (value) => Array.isArray(value) ? value : [];
   const statusText = (value) => statuses[value] || value || "—";
   const providerName = (value) => providers[value] || value || "—";
+  const modelName = (item) => item.model_label || item.model ||
+    (item.model_auto ? "Нет подходящей модели" : "Исполнитель не выбран");
   const short = (value) => String(value || "").slice(0, 12);
   const unitTitle = (unit) => unit.kind === "character_ref" ? titles.portrait : titles[unit.kind] || titles[unit.role] || "Материал";
   const byId = (id, values) => list(values).find((row) => row.id === id);
@@ -98,7 +106,7 @@ const FactoryProduction = (() => {
   const btn = (action, label, attributes = "", classes = "sm", glyph = "") =>
     `<button type="button" class="btn ${classes}" data-prod="${action}" ${attributes}${writeActions.has(action) ? " data-prod-lock" : ""}>${glyph
       ? `${icon(glyph, 16)}<span>${esc(label)}</span>` : esc(label)}</button>`;
-  const submit = (label = "Сохранить") => `<button type="submit" class="btn primary">${esc(label)}</button>`;
+  const submit = (label = "Сохранить", attrs = "") => `<button type="submit" class="btn primary"${attrs}>${esc(label)}</button>`;
   const errors = (values, tone = "error") => list(values).length
     ? `<ul class="prod-errors" data-tone="${tone}">${values.map(problem => `<li>${esc(problem)}</li>`).join("")}</ul>` : "";
   const empty = (message) => `<p class="empty">${esc(message)}</p>`;
@@ -106,10 +114,12 @@ const FactoryProduction = (() => {
   const emptyState = (glyph, title, description = "") => `<div class="prod-empty"${glyph === "circle-alert" ? ' data-tone="error"' : ""}>
     <span class="prod-empty-icon">${icon(glyph, 24)}</span><div><h3>${esc(title)}</h3>
     ${description ? `<p>${esc(description)}</p>` : ""}</div></div>`;
-  const badge = (value) => `<span class="prod-status" data-status="${esc(value)}">${esc(statusText(value))}</span>`;
+  const badge = (value, label = statusText(value)) => `<span class="prod-status" data-status="${esc(value)}">${esc(label)}</span>`;
   const active = (ctx) => context === ctx && state.project === ctx.project && state.episode === ctx.episode;
   const activeDialog = (data) => data && data === dialogData && active(data.ctx) && !veil.hidden;
   const running = (ctx) => projectBusy(ctx.project) || activeRun.has(ctx.run?.status);
+  const unitStatus = (ctx, unit) => FactoryWorkflow.mediaStatus(unit, ctx.bypass);
+  const unitBadge = (ctx, unit) => badge(unitStatus(ctx, unit));
   const route = (action, args) => `/api/production/${action}?${new URLSearchParams(args)}`;
   const get = (ctx, action, args = {}) => api(route(action, {project: ctx.project, episode: ctx.episode, ...args}));
   const send = (ctx, action, args = {}) => post(`/api/production/${action}`, {project: ctx.project, episode: ctx.episode, ...args});
@@ -149,6 +159,7 @@ const FactoryProduction = (() => {
   function unmount() {
     clearTimeout(poll);
     clearTimeout(context?.workerPoll);
+    clearTimeout(context?.etaTimer);
     context?.stopWatchingFullscreen?.();
     if (context?.timelineNode) timeline()?.unmount(context.timelineNode);
     dialogRequest++;
@@ -292,7 +303,7 @@ const FactoryProduction = (() => {
       <button type="button" class="icon-btn" data-prod="production-settings" title="Настройки производства"
         aria-label="Настройки производства">${icon("settings-2", 19)}</button>
       <button type="button" class="icon-btn prod-delete" id="delete-project" title="Удалить проект"
-        aria-label="Удалить проект" data-prod-lock>${icon("trash-2", 19)}</button>
+        aria-label="Удалить проект">${icon("trash-2", 19)}</button>
     </div>`;
   }
 
@@ -310,9 +321,10 @@ const FactoryProduction = (() => {
     (replacement || $("[data-workflow-focus]", root))?.focus?.({preventScroll: true});
   }
 
-  function mount(project, episode, overview) {
+  function mount(project, episode, overview, {reload = true} = {}) {
     const same = context?.project === project && context.episode === episode;
     const mode = FactoryWorkflow.mode(overview);
+    const bypass = FactoryWorkflow.bypassEnabled(overview);
     if (!same) {
       unmount();
       const tab = $("#tab-pipe");
@@ -324,7 +336,7 @@ const FactoryProduction = (() => {
         <div id="prod-activity" aria-live="polite"></div>
         <div id="prod-timeline" hidden></div>
         <div id="prod-content"></div></div>`;
-      context = {project, episode, mode, overview, run: overview.production_run, plan: null, edits: null,
+      context = {project, episode, mode, bypass, overview, run: overview.production_run, plan: null, edits: null,
         builds: null, catalog: null, errors: {}};
     }
 
@@ -337,6 +349,12 @@ const FactoryProduction = (() => {
       const body = $(".prod-workspace");
       if (body?.dataset) body.dataset.productionMode = mode;
     }
+    if (ctx.bypass !== bypass) {
+      ctx.bypass = bypass;
+      ctx.selectedStep = "";
+      ctx.inlineReview = null;
+      ctx.inlineReviewRequest = null;
+    }
     ctx.overview = overview;
     if (overview.production_run || !activeRun.has(ctx.run?.status)) ctx.run = overview.production_run;
     updateMarkup($("#prod-project-header"), projectHeader(ctx));
@@ -348,14 +366,21 @@ const FactoryProduction = (() => {
     if (tabLabel) tabLabel.textContent = "Конвейер";
     if (!same && activeRun.has(ctx.run?.status)) poll = setTimeout(() => checkRun(ctx), 500);
     syncActivity();
-    return loadSection(ctx);
+    if (reload || !same) return loadSection(ctx);
   }
 
   async function loadSection(ctx) {
     const request = ctx.sectionRequest = {};
+    const scope = {mode: ctx.mode, bypass_permission: ctx.bypass};
     const requests = {
       plan: get(ctx, "plan").then(data => {
-        if (ctx.sectionRequest === request) { ctx.plan = data.plan; ctx.preview = data.preview; }
+        if (ctx.sectionRequest === request) {
+          ctx.plan = data.plan;
+          ctx.preview = data.preview;
+          ctx.launchSettings = data.launch;
+          ctx.previewScope = {mode: data.launch?.autonomy ?? scope.mode,
+            bypass_permission: data.launch?.bypass_permission ?? scope.bypass_permission};
+        }
       }),
       edits: get(ctx, "edits").then(data => { if (ctx.sectionRequest === request) ctx.edits = data; }),
       builds: get(ctx, "builds").then(data => { if (ctx.sectionRequest === request) ctx.builds = data.builds; }),
@@ -413,6 +438,12 @@ const FactoryProduction = (() => {
     return {title, description, duration, camera};
   }
 
+  function automaticModelInfo(unit) {
+    if (!unit?.model_auto) return "";
+    return `<p class="prod-unit-facts" title="${esc(unit.model)}">${esc(providerName(unit.provider))} · ${esc(modelName(unit))}${
+      unit.model_reason ? ` · ${esc(unit.model_reason)}` : ""}</p>`;
+  }
+
   function unitCard(ctx, unit, units) {
     const item = esc(unit.item_id);
     const stage = stageFor(unit);
@@ -424,35 +455,38 @@ const FactoryProduction = (() => {
       : list(unit.warnings).length ? "Замечания и детали" : "Детали";
     const facts = [duration, camera, unit.current && unit.status !== "current" ? "Прежний дубль актуален" : "",
       unit.required === false ? "Вне сборки" : ""].filter(Boolean).join(" · ");
-    const review = unit.status === "review";
+    const review = unitStatus(ctx, unit) === "review";
     const ready = unit.status === "ready" && unit.required && ctx.mode === "checkpoints";
     const external = ready && unit.provider && !localProviders.has(unit.provider);
     const blocker = ["blocked", "unknown"].includes(unit.status) ? list(unit.problems)[0] : "";
+    const details = [unit.model_auto ? "" : esc(unit.model ? `${providerName(unit.provider)} · ${modelName(unit)}` : modelName(unit)), unit.selected ?
+      `Дубль <span class="mono" title="${esc(unit.selected.take_id)}">${esc(short(unit.selected.take_id))}</span>` : ""
+    ].filter(Boolean).join(" · ");
     return `<article class="prod-unit prod-plan-unit">
       ${thumbnail(ctx.project, visual, stageIcons[stage], unit.kind === "segment" ? "Стартовый кадр" : "", portrait)}
       <div class="prod-unit-info">
-        <div class="prod-line"><h4>${esc(title)}</h4>${badge(unit.status)}</div>
+        <div class="prod-line"><h4>${esc(title)}</h4>${unitBadge(ctx, unit)}</div>
         ${description ? `<p class="prod-excerpt">${esc(description)}</p>` : ""}
         ${facts ? `<p class="prod-unit-facts">${esc(facts)}</p>` : ""}
-        ${external ? `<p class="prod-unit-facts">Внешний сервис · ${esc(providerName(unit.provider))} · требуется разрешение</p>` : ""}
+        ${automaticModelInfo(unit)}
+        ${external ? `<p class="prod-unit-facts">Внешний сервис · ${unit.model_auto ? "" : `${esc(providerName(unit.provider))} · `}требуется разрешение</p>` : ""}
         ${blocker ? `<p class="prod-excerpt prod-unit-blocker">${esc(blocker)}</p>` : ""}
         <details class="prod-unit-details">${disclosure(detailsLabel)}
           ${description ? `<p class="prod-unit-fulltext">${esc(description)}</p>` : ""}
-          <p>${esc(unit.model ? `${providerName(unit.provider)} · ${unit.model}` : "Исполнитель не выбран")}
-            ${unit.selected ? ` · дубль <span class="mono" title="${esc(unit.selected.take_id)}">${esc(short(unit.selected.take_id))}</span>` : ""}</p>
+          ${details ? `<p>${details}</p>` : ""}
           <small class="mono">${item}</small>
           ${errors(unit.problems)}${errors(unit.warnings, "warning")}
         </details>
       </div>
       <div class="prod-actions prod-unit-actions">
         ${btn("history", review ? "Открыть приёмку" : "Дубли", `data-item="${item}"`, review ? "sm" : "sm ghost", "history")}
-        ${ready ? btn("estimate", "Проверить и запустить", `data-item="${item}"`, "sm primary") : ""}
+        ${ready ? runActions(ctx, "Запустить", {item_id: unit.item_id}, "sm primary") : ""}
       </div></article>`;
   }
 
   function migrationConflicts(ctx) {
     const conflicts = Object.entries(ctx.edits?.migration_conflicts || {});
-    if (!conflicts.length) return "";
+    if (ctx.bypass || !conflicts.length) return "";
     return `<section class="prod-stage"><h3>Соответствие материалов прежнего проекта</h3>
       <p>Откройте прежний файл и выберите постоянный ID из текущего плана.</p>
       ${conflicts.map(([item, choices]) => `<div class="prod-unit"><div>
@@ -511,7 +545,7 @@ const FactoryProduction = (() => {
 
   function reviewStage(ctx, row) {
     const unit = list(row.reviewed)[0];
-    if (!unit) return "";
+    if (ctx.bypass || !unit) return "";
     const cached = ctx.inlineReview?.key === reviewKey(ctx, unit) ? ctx.inlineReview : null;
     const take = cached?.take;
     const name = materialInfo(ctx, unit).title;
@@ -524,33 +558,35 @@ const FactoryProduction = (() => {
     return `<div class="workflow-review">
       <div class="workflow-review-head"><strong>${esc(name)}</strong>
         <small>${row.reviewed.length === 1 ? "Дубль к приёмке" : `К приёмке · ${row.reviewed.length}`}</small></div>
+      ${automaticModelInfo(unit)}
       ${take ? player(ctx.project, take.file, `Кандидат · ${name}`, {
         portrait: ctx.overview.aspect === "9:16",
       }) : ""}
       <div class="prod-actions">${accept}${comparison}</div>
       ${row.reviewed.length > 1 ? `<ul class="workflow-review-list">${row.reviewed.slice(1).map(other =>
-        `<li>${btn("history", `Сравнить · ${materialInfo(ctx, other).title}`, `data-item="${esc(other.item_id)}"`, "sm ghost", "history")}</li>`
+        `<li>${btn("history", `Сравнить · ${materialInfo(ctx, other).title}`, `data-item="${esc(other.item_id)}"`, "sm ghost", "history")}
+          ${automaticModelInfo(other)}</li>`
       ).join("")}</ul>` : ""}
     </div>`;
   }
 
   async function loadInlineReview(ctx, row) {
     const unit = list(row.reviewed)[0];
-    if (!unit?.candidate_ids?.length || running(ctx)) return;
+    if (ctx.bypass || !unit?.candidate_ids?.length || running(ctx)) return;
     const key = reviewKey(ctx, unit);
-    if (key === ctx.inlineReview?.key || key === ctx.inlineReviewRequest) return;
-    ctx.inlineReviewRequest = key;
+    if (key === ctx.inlineReview?.key || key === ctx.inlineReviewRequest?.key) return;
+    const request = ctx.inlineReviewRequest = {key};
     try {
       const history = await get(ctx, "history", {item_id: unit.item_id});
-      if (!active(ctx) || ctx.inlineReviewRequest !== key) return;
+      if (!active(ctx) || ctx.inlineReviewRequest !== request) return;
       const valid = history.plan_sha === ctx.plan?.plan_sha ? list(history.candidates).filter(take =>
         take.file && take.input_sha === unit.input_sha && unit.candidate_ids.includes(take.take_id) &&
         Number.isInteger(take.selection_revision)) : [];
       ctx.inlineReview = {key, take: valid.length === 1 ? valid[0] : null, unit};
       renderSection(ctx);
     } catch {
-      if (active(ctx) && ctx.inlineReviewRequest === key) ctx.inlineReview = {key, take: null, unit};
-    } finally { if (ctx.inlineReviewRequest === key) ctx.inlineReviewRequest = null; }
+      if (active(ctx) && ctx.inlineReviewRequest === request) ctx.inlineReview = {key, take: null, unit};
+    } finally { if (ctx.inlineReviewRequest === request) ctx.inlineReviewRequest = null; }
   }
 
   function workflowAction(ctx, row) {
@@ -571,16 +607,15 @@ const FactoryProduction = (() => {
       </div>`;
     }
     if (ctx.mode === "full") {
-      if (row.id !== ctx.workflow.focus?.id || accepts || (!row.canGenerate && !row.canApprove)) return "";
-      const label = ctx.run?.status === "stopped" ? "Смета и продолжение" : "Смета и запуск";
-      return btn("estimate", label, "", "primary", "arrow-right");
+      if (row.id !== ctx.workflow.focus?.id || accepts || (!row.canGenerate && !row.canApprove && row.status !== "ready")) return "";
+      const label = ctx.run?.status === "stopped" ? "Продолжить серию" : "Запустить серию";
+      return runActions(ctx, label);
     }
     if (!row.canGenerate) return "";
     if (row.group === "media") {
       if (!ctx.plan) return "";
       const count = accepts ? row.units.filter(unit => unit.status === "ready").length : 0;
-      return btn("estimate", row.id === "render" ? "Проверить и собрать" : "Смета этапа",
-        `data-stage-id="${row.id}"`, accepts ? "sm" : "primary", "arrow-right")
+      return runActions(ctx, row.id === "render" ? "Собрать" : "Запустить этап", {stage: row.id}, accepts ? "sm" : "primary")
         + (count ? `<small>К запуску · ${count}</small>` : "");
     }
     return `<div class="workflow-text-action">
@@ -595,14 +630,18 @@ const FactoryProduction = (() => {
     const units = list(row.units);
     const done = status === "done";
     const report = row.id === "factcheck" && facts?.exists ? btn("report", "Открыть отчёт", "", "sm ghost", "file-text") : "";
-    const blockingFact = row.id === "script" && facts && !facts.passed && row.artifacts.length;
+    const blockingFact = !ctx.bypass && row.id === "script" && facts && !facts.passed && row.artifacts.length;
     const reason = !done && row.problem && (!row.canGenerate || status === "blocked" || row.id === "factcheck") ? row.problem : "";
-    const allUnits = units.filter(unit => unit.status !== "review");
+    const allUnits = units.filter(unit => {
+      const state = unitStatus(ctx, unit);
+      return state !== "review" && (state !== "auto_review" || unit.model_auto);
+    });
     const unitsById = new Map(list(ctx.plan?.units).map(unit => [unit.item_id, unit]));
     const unresolved = units.find(unit => unit.status === "unknown");
     const progress = row.group === "media" && units.length ? `${row.current} из ${units.length} готовы` : "";
-    const bypass = ctx.mode === "full" && ctx.overview.bypass_permission === true;
-    const intro = ["ready", "waiting", "setup"].includes(status) && !list(row.artifacts).length
+    const factNotice = ctx.mode === "full" && row.id === next?.id && facts && !facts.passed ||
+      row.id === "factcheck" && !done && row.canGenerate;
+    const intro = !row.autoApprove && ["ready", "waiting", "setup"].includes(status) && !list(row.artifacts).length
       && !list(row.reviewed).length ? row.description : "";
     return `<section class="workflow-detail" id="workflow-detail" aria-labelledby="workflow-step-title">
       <header class="workflow-detail-head">
@@ -614,14 +653,18 @@ const FactoryProduction = (() => {
       ${intro ? `<p class="workflow-description">${row.description}</p>` : ""}
       ${reason ? `<p class="workflow-reason">${esc(reason)}</p>` : ""}
       ${!reason && status === "waiting" && next?.id !== row.id ? `<p class="workflow-reason">Следующий этап · ${esc(next?.title || "")}</p>` : ""}
-      ${row.id === "factcheck" && !done && row.canGenerate ? `<p class="workflow-reason">${FACT_CHECK_NOTICE}</p>` : ""}
+      ${factNotice ? `<p class="workflow-reason">${FACT_CHECK_NOTICE}</p>` : ""}
       ${blockingFact ? btn("step", "К проверке фактов", 'data-step-id="factcheck"', "sm", "arrow-right") : ""}
       ${row.group === "text" ? workflowArtifacts(ctx, row) : reviewStage(ctx, row)}
-      ${ctx.mode === "full" && !running(ctx) && !row.engineProblem && (row.canApprove || row.canGenerate) && row.id === next?.id && row.group === "text"
-        ? `<p class="workflow-reason">${bypass ? "Автоприёмка новых дублей действует в пределах согласованных разрешений и лимита."
-          : "Прогон согласует тексты и остановится, если материал требует ручной приёмки."}</p>` : ""}
+      ${row.autoApprove ? `<p class="workflow-reason">${row.group === "media"
+        ? `Автоприёмка в прогоне · ${row.autoApprove}` : "Материалы этапа будут согласованы автоматически."}</p>` : ""}
+      ${ctx.mode === "full" && !ctx.bypass && !running(ctx) && !row.engineProblem && (row.canApprove || row.canGenerate)
+        && row.id === next?.id && row.group === "text"
+        ? '<p class="workflow-reason">Прогон согласует тексты и остановится, если материал требует ручной приёмки.</p>' : ""}
       <div class="workflow-action prod-actions">${workflowAction(ctx, row)}${report}
-        ${unresolved ? btn("attempt", "Сверить попытку", `data-item="${esc(unresolved.item_id)}"`, "sm", "history") : ""}
+        ${ctx.mode === "full" && list(ctx.overview.episodes).length > 1
+          ? btn("run-episodes", "Запустить несколько серий", "", "sm ghost") : ""}
+        ${unresolved && !ctx.bypass ? btn("attempt", "Сверить попытку", `data-item="${esc(unresolved.item_id)}"`, "sm", "history") : ""}
         ${done && row.id === "storyboard" ? btn("section", "Открыть материалы", 'data-section="scenes"', "sm ghost", "folder") : ""}
         ${done && row.id === "render" ? btn("section", "История сборок", 'data-section="builds"', "sm ghost", "history") : ""}
       </div>
@@ -686,7 +729,7 @@ const FactoryProduction = (() => {
     const ready = production?.render_current === true && (hasFinal || builds.some(build => build.active && build.file));
     const step = planOpen ? selectedWorkflowStep(ctx) : null;
     const workInFocus = [step, ctx.workflow.focus].some(row =>
-      row && row.id !== "render" && ["review", "running"].includes(stepState(ctx, row)));
+      row && row.id !== "render" && (row.autoApprove || ["review", "running"].includes(stepState(ctx, row))));
     const visible = manual || materialsOpen && hasVideo || planOpen && (step?.id === "render" || ready && !workInFocus);
     if (!visible && state.tab === "pipe" && (planOpen || materialsOpen) && keepFullscreen(ctx, root)) return;
     ctx.stopWatchingFullscreen?.();
@@ -740,6 +783,68 @@ const FactoryProduction = (() => {
         : !ctx.run ? empty("Записей пока нет.") : ""}`;
   }
 
+  function etaSnapshot(ctx, run, working, target, currentStage) {
+    const episode = target || working?.episode || (list(run.episodes).length === 1 ? run.episodes[0] : null);
+    const stage = currentStage || FactoryWorkflow.unitStage(working);
+    const units = episode === ctx.episode ? list(ctx.plan?.units) :
+      Object.entries(byId(episode, ctx.overview.episodes)?.production?.statuses || {})
+        .map(([item_id, status]) => ({item_id, status, required: true}));
+    const scope = [run.run_id, stage, episode, run.item_id, run.started_at];
+    const sample = JSON.stringify([...scope, working?.attempt_id, working?.item_id,
+      working?.progress, working?.started_at, working?.updated_at]);
+    const key = JSON.stringify([sample, run.mode, list(run.text_events).length, working?.history_seconds,
+      units.map(row => [row.item_id, row.episode, row.status, row.required, row.kind, row.role, row.provider, row.model]),
+      list(run.reservations).map(row => [row.attempt_id, row.item_id, row.episode, row.stage, row.status,
+        row.provider_status, row.provider, row.model, row.progress, row.started_at, row.updated_at, row.finished_at])]);
+    const previous = ctx.etaSnapshot;
+    if (previous?.key === key) return previous;
+    const observedAt = previous?.sample === sample ? previous.observedAt : Date.now();
+    const {itemSeconds, stageSeconds} = FactoryWorkflow.estimateRemaining({
+      run: {...run, current_stage: stage, current_episode: episode}, working, units, now: observedAt,
+    });
+    const unit = units.find(row => row.item_id === working?.item_id);
+    const item = etaItems[unit?.kind] || etaItems[unit?.role] || etaStages[stage] || "задания";
+    const deadline = seconds => Number.isFinite(seconds) ? observedAt + seconds * 1000 : null;
+    return {key, sample, observedAt, item, itemEnd: deadline(itemSeconds),
+      stageEnd: stageSeconds === itemSeconds ? null : deadline(stageSeconds)};
+  }
+
+  function paintEta(ctx) {
+    const snapshot = ctx.etaSnapshot;
+    if (!active(ctx) || !snapshot || !ctx.etaTargets.length) return;
+    const now = Date.now();
+    const remaining = end => end !== null && end > now ? FactoryWorkflow.formatRemaining((end - now) / 1000) : "";
+    const stage = remaining(snapshot.stageEnd);
+    const item = remaining(snapshot.itemEnd);
+    const elapsed = [snapshot.stageEnd, snapshot.itemEnd].some(end => end !== null && end <= now);
+    const values = {stage: stage ? `До конца этапа ≈ ${stage}` : "",
+      item: item ? `До конца ${snapshot.item} ≈ ${item}` : "",
+      pending: elapsed ? "Уточняем время…" : stage || item ? "" : "Оцениваем время…"};
+    for (const target of ctx.etaTargets) {
+      for (const [key, label] of Object.entries(values)) {
+        const node = target.querySelector(`[data-eta="${key}"]`);
+        if (node.textContent !== label) node.textContent = label;
+      }
+    }
+    if (!ctx.etaTimer && Math.max(snapshot.itemEnd ?? 0, snapshot.stageEnd ?? 0) > now) {
+      ctx.etaTimer = setTimeout(() => {
+        ctx.etaTimer = null;
+        paintEta(ctx);
+      }, 1000);
+    }
+  }
+
+  function syncEta(ctx, details, ...roots) {
+    ctx.etaTargets = roots.map(root => root?.querySelector?.(".workflow-eta")).filter(Boolean);
+    if (!details || !ctx.etaTargets.length) {
+      clearTimeout(ctx.etaTimer);
+      ctx.etaTimer = ctx.etaSnapshot = null;
+      return;
+    }
+    ctx.etaSnapshot = etaSnapshot(ctx, details.run, details.working, details.target, details.stage);
+    paintEta(ctx);
+  }
+
   function activityStatus(ctx) {
     const run = ctx.run;
     const task = state.task;
@@ -754,17 +859,22 @@ const FactoryProduction = (() => {
       const preparing = !runActive && !taskActive;
       const target = current?.episode || (ownTask ? task?.episode : null);
       const stopping = Boolean(stop || runActive && run.status !== "active"
-        || taskActive && (task.status === "cancelling" || cancelledTasks.has(task.id)));
+        || taskActive && (["cancelling", "cancel_requested"].includes(task.status) || cancelledTasks.has(task.id)));
       const reservations = list(runActive ? run.reservations : null).filter(row => !target || row.episode === target);
-      const working = reservations.find(row => ["running", "queued", "submitted"].includes(row.status) &&
-        (!current?.id || current.id === FactoryWorkflow.unitStage(row)));
+      const live = reservations.filter(row => ["running", "queued", "submitted"].includes(row.status) &&
+        (!run.item_id || row.item_id === run.item_id) && (!current?.id || current.id === FactoryWorkflow.unitStage(row)));
+      const working = live.find(row => row.status === "running") || live[0];
       const phase = working ? phases[working.phase] || statusText(working.provider_status || working.status) : "";
       const message = preparing ? "Запускаем" : stopping ? "Останавливаем" : "В работе";
       const title = currentName || (runActive ? "Производственный прогон" : ownTask ? taskLabel(task)
         : taskActive ? "Другая задача" : taskLabel(pending));
       const progress = Number.isFinite(working?.progress) ? Math.min(100, Math.max(0, working.progress)) : null;
       const location = !ownTask && taskActive && !runActive ? task.project : target && target !== ctx.episode ? `Серия ${target}` : "";
-      return `<div class="workflow-activity" data-tone="running">
+      const finishedTask = ownTask && run?.run_id && task.run_id === run.run_id && !taskActive;
+      const estimating = run?.status === "active" && !stopping && !finishedTask &&
+        (working || Object.hasOwn(etaStages, current?.id));
+      const eta = estimating ? {run, working, target, stage: current?.id} : null;
+      const markup = `<div class="workflow-activity" data-tone="running">
         <div class="workflow-activity-copy">
           <span class="workflow-spinner">${icon("loader-circle", 18)}</span>
           <div><p><strong>${message} · ${esc(title)}</strong>${location ? `<span> · ${esc(location)}</span>` : ""}</p>
@@ -779,30 +889,36 @@ const FactoryProduction = (() => {
               ? btn("cancel-task", "Остановить", stopping ? "disabled" : "", "sm danger") : ""}
         </div>
         <progress class="workflow-job-progress" aria-label="Ход текущей работы" max="100"${progress == null ? "" : ` value="${progress}"`}></progress>
+        ${eta ? `<div class="workflow-eta" aria-live="off">
+          <span data-eta="stage"></span><span data-eta="item"></span><span data-eta="pending"></span>
+        </div>` : ""}
       </div>`;
+      return {markup, eta};
     }
 
-    if (!taskStatusKnown) return `<div class="workflow-activity" role="status">${icon("clock-3", 17)}
-      <strong>Проверяем состояние задач</strong>${btn("refresh-activity", "Проверить ещё раз", "", "sm ghost")}</div>`;
-    const failed = ownTask && ["failed", "cancelled"].includes(task.status) && task.kind !== "production";
+    if (!taskStatusKnown) return {markup: `<div class="workflow-activity" role="status">${icon("clock-3", 17)}
+      <strong>Проверяем состояние задач</strong>${btn("refresh-activity", "Проверить ещё раз", "", "sm ghost")}</div>`};
+    const failed = ownTask && ["failed", "cancelled"].includes(task.status);
     const stopped = ["stopped", "cancelled"].includes(run?.status);
-    const newerTask = failed && (!run || Number(task.finished_at) * 1000 > Date.parse(run.finished_at || run.started_at));
+    const sameRun = task?.kind === "production" && task.run_id && task.run_id === run?.run_id;
+    const newerTask = failed && (!run || !sameRun && Number(task.finished_at) * 1000 > Date.parse(run.finished_at || run.started_at));
     if (failed || stopped) {
-      const review = !newerTask && stopped && ctx.workflow.rows.some(row => row.status === "review");
+      const review = !ctx.bypass && !newerTask && stopped && ctx.workflow.rows.some(row => row.status === "review");
+      const reason = stopped && !newerTask ? run.reason : task?.lines?.at(-1);
       const text = newerTask ? `${taskLabel(task)} · ${task.status === "cancelled" ? "остановлено" : "ошибка"}`
         : review ? "Прогон ждёт приёмки" : stopped ? "Прогон остановлен" : `${taskLabel(task)} · ошибка`;
-      return `<div class="workflow-activity" data-tone="${review || run?.status === "cancelled" ? "waiting" : "issue"}">
+      return {markup: `<div class="workflow-activity" data-tone="${review || run?.status === "cancelled" ? "waiting" : "issue"}">
         <div class="workflow-activity-copy">${icon(review ? "clock-3" : "circle-alert", 17)}<div>
           <strong>${esc(text)}</strong>
-          ${stopped && !newerTask && !review && run.reason ? `<p class="workflow-activity-phase">${esc(run.reason)}</p>` : ""}</div></div>
-        ${btn("show-run", "Журнал", "", "sm ghost", "list-ordered")}</div>`;
+          ${!review && reason ? `<p class="workflow-activity-phase">${esc(reason)}</p>` : ""}</div></div>
+        ${btn("show-run", "Журнал", "", "sm ghost", "list-ordered")}</div>`};
     }
-    return "";
+    return {markup: ""};
   }
 
   function syncControls(ctx) {
     const locked = running(ctx);
-    const selector = '[data-prod-lock], button[data-prod="estimate"]:not([data-view-only]), ' +
+    const selector = '[data-prod-lock], ' +
       'form[data-prod-form] :is(button, input, select, textarea):not([data-close])';
     setBusyControls(document, selector, locked);
     if (activeDialog(dialogData)) {
@@ -818,18 +934,20 @@ const FactoryProduction = (() => {
     const task = state.task?.project === ctx.project && taskIsActive(state.task) ? state.task : null;
     ctx.workflow = FactoryWorkflow.describe({...ctx, task, pending: pendingProjectActions.get(ctx.project)});
     if (ctx.mode !== "manual") {
-      for (const row of ctx.workflow.rows.filter(row => row.group === "text" && row.canGenerate)) {
+      for (const row of ctx.workflow.rows.filter(row => row.group === "text" && row.canGenerate && !row.autoApprove)) {
         const choice = textSelection({projectOnly: ctx.mode === "full"});
         row.engineProblem = state.text ? textActionProblem(row.id, choice, ctx.episode) : "Проверяем доступность движка…";
       }
     }
-    const activity = activityStatus(ctx);
-    updateMarkup($("#prod-activity"), activity);
+    const {markup, eta} = activityStatus(ctx);
+    const activity = $("#prod-activity");
+    updateMarkup(activity, markup);
     const background = $("#prod-background-activity");
     if (background) {
-      background.hidden = state.tab === "pipe" || !activity;
-      if (!background.hidden) updateMarkup(background, activity);
+      background.hidden = state.tab === "pipe" || !markup;
+      if (!background.hidden) updateMarkup(background, markup);
     }
+    syncEta(ctx, eta, activity, background?.hidden ? null : background);
     renderSection(ctx);
     if (activeDialog(dialogData) && dialogData.log) updateMarkup($("#prod-dialog-body", veilBody), runLog(ctx));
     syncControls(ctx);
@@ -847,12 +965,17 @@ const FactoryProduction = (() => {
   function settingsForm(ctx) {
     const overview = ctx.overview;
     const seconds = list(overview.segment_options);
+    const durations = seconds.map(n => ({id: n, label: n}));
+    if (seconds.length && !seconds.includes(overview.segment_seconds)) {
+      durations.unshift({id: overview.segment_seconds, label: `${overview.segment_seconds} · недоступно`, disabled: true});
+    }
     return `<form data-prod-form="settings" class="prod-settings">
         <div class="prod-grid">
-        ${field("resolution", "Размер", overview.resolution, 'placeholder="1280x720" required')}
+        ${field("resolution", "Размер", overview.resolution, 'list="prod-resolutions" placeholder="720p или 1280x720" required')}
+        <datalist id="prod-resolutions"><option value="480p"><option value="720p"><option value="1080p"></datalist>
         ${field("fps", "Кадров в секунду", overview.fps, 'type="number" min="0.01" step="any"')}
         ${field("num_frames", "Число кадров", overview.num_frames, 'type="number" min="1" step="1"')}
-        ${seconds.length ? select("segment_seconds", "Длительность отрезка, с", seconds.map(n => ({id: n, label: n})), overview.segment_seconds)
+        ${seconds.length ? select("segment_seconds", "Длительность отрезка, с", durations, overview.segment_seconds)
           : field("segment_seconds", "Длительность отрезка, с", overview.segment_seconds, 'type="number" min="1" step="1" required')}
         ${field("budget_usd", "Бюджет проекта, USD", overview.budget?.limit, 'type="number" min="0" step="0.0001"')}
         </div>
@@ -883,14 +1006,15 @@ const FactoryProduction = (() => {
     return [...keys].filter(key => transferTitles[key]);
   }
 
-  function launchPayload(ctx, scope, estimates, approvals = [], limit = null) {
-    const episodes = Object.keys(estimates);
-    const plans = Object.fromEntries(episodes.map(ep => [ep, estimates[ep].preview.plan_sha]));
-    const inputs = Object.fromEntries(episodes.map(ep => [ep, estimates[ep].preview.approval_sha]));
+  function launchPayload(ctx, scope, episodes, snapshots, approvals, limit) {
     const grants = approvals.map(({episode, item, fields, future}) => ({provider: item.provider, model: item.model,
       roles: [item.role], episodes: [episode], ...(future ? {} : {item_ids: [item.item_id]}), inputs: [...fields]}));
-    return {project: ctx.project, episodes, ...scope, expected_plans: plans, expected_inputs: inputs,
-      grants, limit_usd: grants.length ? limit : 0};
+    const payload = {project: ctx.project, episodes, ...scope, grants, limit_usd: grants.length ? limit : 0};
+    if (snapshots) {
+      payload.expected_plans = Object.fromEntries(episodes.map(ep => [ep, snapshots[ep].plan_sha]));
+      payload.expected_inputs = Object.fromEntries(episodes.map(ep => [ep, snapshots[ep].approval_sha]));
+    }
+    return payload;
   }
 
   function futureOptions(overview, episode, plan) {
@@ -901,7 +1025,7 @@ const FactoryProduction = (() => {
       if (role === "lipsync" && overview.genre?.lipsync === false) return [];
       const pair = key.startsWith("audio.") ? overview.models?.audio?.[key.split(".")[1]] : overview.models?.[key];
       if (!pair?.provider || !pair.model || localProviders.has(pair.provider)) return [];
-      return [{episode, item: {provider: pair.provider, model: pair.model, role}, fields, future: true}];
+      return [{episode, item: {provider: pair.provider, model: pair.model, model_label: pair.model_label, role}, fields, future: true}];
     });
   }
 
@@ -939,151 +1063,228 @@ const FactoryProduction = (() => {
         ? `Дубль ${esc(short(input.take_id))} · ` : ""}SHA-256 ${esc(short(input.sha256))}</small>` : ""}</li>`).join("")}</ul>` : "";
   }
 
-  function quotePermission(approvals, approval) {
+  function grantMarkup(approvals, approval, inputs) {
     const index = approvals.push(approval) - 1;
     const {item, fields, future} = approval;
-    const label = `Разрешить · ${unitTitle(item)} · ${providerName(item.provider)} · ${item.model}`;
+    const label = `Разрешить · ${unitTitle(item)} · ${providerName(item.provider)} · ${modelName(item)}`;
     return `<fieldset class="prod-grant"><legend>${future ? "Будущая передача" : "Передача для этой операции"}</legend>
       ${check(`grant-${index}`, label, false, "data-grant")}
-      <div data-grant-fields hidden>${fields.map(key => check(`transfer-${index}-${key}`, transferTitles[key], false)).join("")}</div>
+      ${item.item_id ? `<small class="mono">${esc(item.item_id)}</small>` : ""}
+      <div data-grant-fields hidden>${fields.map(key => check(`transfer-${index}-${key}`, transferTitles[key], false)).join("")}
+        ${quoteInputs(list(inputs))}</div>
       </fieldset>`;
   }
 
-  function quoteItem(row, approvals, scope, viewOnly) {
-    const {episode, item, unit, reuse, sharedWith} = row;
-    const grant = !viewOnly && !reuse && item.execution === "external" && item.model && item.provider &&
-      (item.status === "ready" && Number.isFinite(item.estimate_usd) && !list(item.problems).length ||
-       item.status === "waiting" && scope.mode === "full" && !list(unit?.generation_problems).length);
-    const cost = reuse ? "Используется принятый дубль" : item.execution === "local" ? "Локально"
+  function estimateRows(data, scope, episode) {
+    const units = new Map(list(data.plan.units).map(unit => [unit.item_id, unit]));
+    return estimateItems(data, scope).map(item => {
+      const status = FactoryWorkflow.mediaStatus(item, scope.bypass_permission);
+      const reuse = scope.stage === "render" || item.current && !["ready", "review", "auto_review"].includes(status);
+      return {episode, item, unit: units.get(item.item_id), status, reuse};
+    });
+  }
+
+  function grantOptions(ctx, data, scope, episode) {
+    if (scope.stage === "render") return [];
+    const known = data.plan && data.preview ? estimateRows(data, scope, episode).flatMap(({item, unit, reuse}) => {
+      const permitted = !reuse && item.execution === "external" && item.model && item.provider &&
+        (item.status === "ready" && Number.isFinite(item.estimate_usd) && !list(item.problems).length ||
+          item.status === "waiting" && scope.mode === "full" && !list(unit?.generation_problems).length);
+      return permitted ? [{episode, item, fields: grantFields(item, unit)}] : [];
+    }) : [];
+    return scope.mode === "full" && data.plan
+      ? [...known, ...futureOptions(data.launch || data.launchSettings || ctx.overview, episode, data.plan)] : known;
+  }
+
+  function quoteItem(row) {
+    const {item, unit, status, reuse, sharedWith} = row;
+    const automatic = status === "auto_review";
+    const cost = reuse ? "Используется принятый дубль" : automatic ? "" : item.execution === "local" ? "Локально"
       : Number.isFinite(item.estimate_usd) ? money(item.estimate_usd)
         : item.execution === "external" && item.model ? "Цена неизвестна" : "";
     const inputs = reuse && unit?.selected ? [{field: item.role, file: unit.selected.file, sha256: unit.selected.sha256,
       take_id: unit.selected.take_id}] : list(item.inputs);
     const number = unit?.n ?? item.n;
-    return `<details class="prod-quote-item" ${scope.item_id || grant ? "open" : ""}>
+    return `<details class="prod-quote-item">
       <summary class="prod-disclosure">${icon(stageIcons[stageFor(unit || item)], 17)}
-        <b>${esc(unitTitle(unit || item))}${number != null ? ` ${esc(number)}` : ""}</b>${badge(item.status)}
+        <b>${esc(unitTitle(unit || item))}${number != null ? ` ${esc(number)}` : ""}</b>${badge(status)}
         ${cost ? `<small class="prod-quote-price">${esc(cost)}</small>` : ""}${icon("chevron-down", 16)}</summary>
-      <p>${esc(providerName(item.provider))} · ${esc(item.model || "Исполнитель не выбран")}
+      <p title="${esc(item.model)}">${esc(providerName(item.provider))} · ${esc(modelName(item))}
       ${item.version ? ` · ${esc(item.version)}` : ""}</p>
+      ${item.model_reason ? `<p>${esc(item.model_reason)}</p>` : ""}
       <small class="mono">${esc(item.item_id)}</small>
       ${sharedWith ? `<p>Общий материал учтён в смете ${esc(sharedWith)}</p>` : ""}
       ${reuse && (item.reuse_reason || unit?.reuse_reason) ? `<p>${esc(item.reuse_reason || unit.reuse_reason)}</p>` : ""}
-      ${errors(item.problems)}${errors(unit?.warnings, "warning")}${quoteInputs(inputs)}
-      ${grant ? quotePermission(approvals, {episode, item, fields: grantFields(item, unit)}) : ""}</details>`;
+      ${errors(automatic ? unit?.problems : item.problems)}${errors(unit?.warnings, "warning")}${quoteInputs(inputs)}</details>`;
   }
 
-  async function loadEstimate(ctx, scope, episodes) {
-    const owner = dialogData;
-    const viewOnly = owner.viewOnly;
-    const request = invalidateEstimate(owner, "Проверяем план и выбранные дубли…");
-    const needsCheck = !viewOnly && scope.mode === "full" && list(ctx.overview.episodes).some(ep =>
-      episodes.includes(ep.id) && ep.fact_check && !ep.fact_check.passed);
+  async function showEstimate(ctx, episode) {
+    const scope = runScope(ctx);
+    const canChoose = scope.mode === "full" && list(ctx.overview.episodes).length > 1;
+    dialog(ctx, `Смета · ${FactoryWorkflow.modes[ctx.mode]}`, "",
+      `<div data-estimate-series>${canChoose ? episodeFields(ctx, episode) : ""}</div>
+      <div id="prod-quote" aria-live="polite"></div><div class="prod-actions">
+        <button type="button" class="btn" data-close>Закрыть</button></div>`, {scope, estimate: true}, true);
+    await loadEstimate(dialogData, [episode]);
+  }
+
+  async function loadEstimate(owner, episodes) {
+    const {ctx, scope} = owner;
+    const box = $("#prod-quote");
+    const request = owner.quoteRequest = {};
+    const current = () => activeDialog(owner) && owner.quoteRequest === request;
+    showMessage("");
+    box.innerHTML = empty(episodes.length ? "Загружаем смету…" : "Выберите хотя бы одну серию");
+    if (!episodes.length) return;
     let rows;
     try {
       rows = await Promise.all(episodes.map(async episode => [episode, await get(ctx, "plan", {episode})]));
-      if (needsCheck && !state.text) await loadText();
+      if (rows.some(([, {plan, preview}]) => !plan || !preview || plan.plan_sha !== preview.plan_sha))
+        throw new Error("План обновился. Откройте смету снова");
     } catch (error) {
-      if (!activeDialog(owner) || owner.quoteRequest !== request) return;
-      $("#prod-quote").innerHTML = empty("Смета недоступна");
-      throw error;
+      if (!current()) return;
+      box.innerHTML = empty("Смета недоступна");
+      showMessage(error.message, true);
+      return;
     }
-    if (!activeDialog(owner) || owner.quoteRequest !== request) return;
-    const mismatch = rows.some(([, {plan, preview, launch}]) =>
-      !plan || !preview || plan.plan_sha !== preview.plan_sha || !viewOnly && !!launch?.active_run ||
-      launch && (launch.autonomy !== scope.mode || Boolean(launch.bypass_permission) !== scope.bypass_permission));
-    if (mismatch) {
-      $("#prod-quote").innerHTML = empty("Откройте смету заново после обновления проекта");
-      throw new Error("План или настройки запуска изменились. Обновите проект");
-    }
-    const estimates = Object.fromEntries(rows);
-    const approvals = [];
-    const work = rows.map(([episode, data]) => {
-      const units = new Map(list(data.plan.units).map(unit => [unit.item_id, unit]));
-      return {episode, data, items: estimateItems(data, scope).map(item => ({episode, item, unit: units.get(item.item_id),
-        reuse: scope.stage === "render" || item.current && !["ready", "review"].includes(item.status)}))};
-    });
+    if (!current()) return;
+    const work = rows.map(([episode, data]) => ({episode, data, items: estimateRows(data, scope, episode)}));
     const summary = quoteSummary(work.flatMap(row => row.items));
+    const budget = rows[0][1].preview.budget || {};
     const body = work.map(({episode, data, items}) => {
       const changed = items.filter(row => !row.reuse), reused = items.filter(row => row.reuse);
-      const future = !viewOnly && scope.mode === "full" ? futureOptions(data.launch || ctx.overview, episode, data.plan) : [];
-      return `<section class="prod-stage prod-quote-stage"><div class="prod-subheading">${icon("clapperboard", 18)}<h4>Серия ${esc(episode)}</h4></div>
-        <p>${scope.stage === "render" ? "Локальная сборка из принятых дублей" : `Операции по смете · ${changed.length}`}</p>
-        ${errors(data.preview.problems)}${scope.stage === "render" ? errors(data.plan.assembly?.problems) : ""}
-        ${changed.map(row => quoteItem(row, approvals, scope, viewOnly)).join("")}
+      return `<section class="prod-stage prod-quote-stage">
+        <div class="prod-subheading">${icon("clapperboard", 18)}<h4>Серия ${esc(episode)}</h4></div>
+        ${errors(data.preview.problems)}
+        ${changed.map(quoteItem).join("")}
         ${reused.length ? `<details class="prod-case">${disclosure(`Используются принятые дубли · ${reused.length}`, "history")}
-          ${reused.map(row => quoteItem(row, approvals, scope, viewOnly)).join("")}</details>` : ""}
-        ${future.length ? `<details class="prod-case">${disclosure("Внешние работы после подготовки плана", "list-ordered")}
-          <p>Операции ещё формируются. Разрешение действует для выбранной пары, роли, серии и отмеченных входов.
-          Перед отправкой фабрика заново проверит состав входов и цену в пределах лимита.</p>
-          ${future.map(option => quotePermission(approvals, option)).join("")}</details>` : ""}</section>`;
+          ${reused.map(quoteItem).join("")}</details>` : ""}
+      </section>`;
     }).join("");
-    const ready = rows.every(([,data]) => data.preview.plan_sha && data.preview.approval_sha);
-    const selected = rows.some(([,data]) => scope.stage === "render" ? data.plan.assembly?.status === "ready"
-      : scope.mode === "full" || estimateItems(data, scope).some(item => item.status === "ready"));
-    const checkProblem = needsCheck ? factCheckServiceProblem() : "";
-    owner.estimates = estimates;
-    owner.options = approvals;
-    owner.episodes = [...episodes];
-    owner.canLaunch = !viewOnly && ready && selected && !checkProblem;
-    const budget = rows[0][1].preview.budget || {};
     const knownLocal = `Операций · ${summary.local}${summary.frames ? ` · Кадров и референсов · ${summary.frames}` : ""}
       ${summary.seconds ? ` · ${Math.round(summary.seconds * 100) / 100} с` : ""}${summary.lines ? ` · Реплик · ${summary.lines}` : ""}`;
-    $("#prod-quote").innerHTML = `<div class="prod-quote-total">
+    box.innerHTML = `<div class="prod-quote-total">
       <div class="prod-grid"><div><b>Внешние работы · известная оценка ${money(summary.external)}</b>
       ${summary.unknown ? `<p>Операций с неизвестной ценой · ${summary.unknown}</p>` : ""}
       ${summary.waiting ? `<p>Внешние операции, ожидающие входов · ${summary.waiting}</p>` : ""}
       <p>Использование текстовых движков учитывается отдельно от этой сметы.</p>
-      ${needsCheck ? `<p>${FACT_CHECK_NOTICE}</p>` : ""}
-      ${checkProblem ? `<p class="err">${esc(checkProblem)}</p>` : ""}</div>
-      <div><b>Без оплаты внешнему API</b><p>${scope.stage === "render" ? "Монтаж и сведение" : knownLocal}</p></div></div>
+      </div><div><b>Без оплаты внешнему API</b><p>${knownLocal}</p></div></div>
       <p>Учтено ${money(budget.spent || 0)} · зарезервировано ${money(budget.reserved || 0)} · по оценке ${money(budget.estimated || 0)}
         · остаток ${budget.left == null ? "без общего лимита" : money(budget.left)}</p>
-      </div>${body}
-      <div class="prod-quote-footer">
-      ${viewOnly ? "" : "<p>По умолчанию производство медиа остаётся локальным. Разрешения на передачу выдаются для выбранных операций или ролей.</p>"}
-      ${approvals.length ? field("limit_usd", "Лимит разрешённых внешних работ, USD", "", 'type="number" min="0" step="0.0001" placeholder="Введите сумму"') : ""}
-      <div class="prod-actions"><button type="button" class="btn ghost" data-close>${viewOnly ? "Закрыть" : "Отмена"}</button>
-      ${viewOnly ? "" : `<button type="submit" class="btn primary" ${owner.canLaunch ? "" : "disabled"}>${scope.stage === "render" ? "Собрать" : "Подтвердить запуск"}</button>`}</div>
-      </div>`;
-    syncControls(ctx);
+      </div>${body}`;
   }
 
-  function invalidateEstimate(owner, message) {
-    owner.estimates = null;
-    owner.options = [];
-    owner.episodes = [];
-    owner.canLaunch = false;
-    $("#prod-quote").innerHTML = empty(message);
-    return owner.quoteRequest = {};
+  function runScope(ctx, selection = {}) {
+    const item = ctx.mode === "checkpoints" ? selection.item_id : null;
+    const stage = ctx.mode === "checkpoints" ? selection.stage : null;
+    return {mode: ctx.mode, ...(item ? {item_id: item} : {}), ...(stage ? {stage} : {}), bypass_permission: ctx.bypass};
   }
 
-  async function launch(selection = {}, episode = context?.episode, viewOnly = false) {
-    const ctx = context;
-    if (!ctx || !active(ctx) || !episode) return;
-    const mode = ctx.mode;
-    viewOnly ||= mode === "manual";
-    if ((!viewOnly && running(ctx)) || selection.mode && selection.mode !== mode) return;
-    const item = mode === "checkpoints" ? selection.item_id : null;
-    const stage = mode === "checkpoints" ? selection.stage : null;
-    const scope = {mode, ...(item ? {item_id: item} : {}), ...(stage ? {stage} : {}),
-      bypass_permission: mode === "full" && ctx.overview.bypass_permission === true};
+  function runActions(ctx, label, selection = {}, classes = "primary") {
+    const {item_id, stage} = selection;
+    const scope = runScope(ctx, selection);
+    const attributes = [item_id && `data-item="${esc(item_id)}"`, stage && `data-stage-id="${esc(stage)}"`].filter(Boolean).join(" ");
+    const canChoose = ctx.mode === "full" && list(ctx.overview.episodes).length > 1;
+    const hasExternal = canChoose || grantOptions(ctx, ctx, scope, ctx.episode).length > 0;
+    return btn("run", label, attributes, classes, "arrow-right")
+      + (hasExternal ? btn("run-permissions", "Внешние разрешения", attributes, "sm ghost") : "");
+  }
+
+  function episodeFields(ctx, episode) {
+    return `<fieldset class="prod-fieldset prod-episodes"><legend>Серии для прогона</legend>
+      ${list(ctx.overview.episodes).map(ep => check("run-episode", ep.id, ep.id === episode,
+        `value="${esc(ep.id)}"`)).join("")}</fieldset>`;
+  }
+
+  function runButtons(label, disabled = false) {
+    return `<div class="prod-actions"><button type="button" class="btn ghost" data-close>Отмена</button>
+      <button type="submit" class="btn primary"${disabled ? " disabled" : ""}>${esc(label)}</button></div>`;
+  }
+
+  async function openRunForm(ctx, scope, episode, permissions) {
+    const canChoose = scope.mode === "full" && list(ctx.overview.episodes).length > 1;
     const unit = list(ctx.plan?.units).find(unit => unit.item_id === scope.item_id);
-    const label = unit && episode === ctx.episode ? materialInfo(ctx, unit).title
+    const scopeLabel = unit && episode === ctx.episode ? materialInfo(ctx, unit).title
       : scope.item_id || FactoryWorkflow.forStep(scope.stage)?.title || stages[scope.stage];
-    const canChoose = !viewOnly && mode === "full" && list(ctx.overview.episodes).length > 1;
-    const lead = mode === "manual" ? "Оценка работ из производственного плана серии."
-      : scope.bypass_permission ? "byPass permission включён. Первые образы, голоса и другие новые дубли пройдут автоприёмку в пределах выбранных разрешений."
-      : mode === "full" ? "byPass permission выключен. Прогон остановится у дублей, которым нужна ручная приёмка."
-      : "Подтвердите операции, входы и разрешения выбранного этапа.";
-    dialog(ctx, `Смета · ${FactoryWorkflow.modes[mode]}${label ? ` · ${label}` : ""}`, lead,
-    `<${viewOnly ? "div" : 'form data-prod-form="launch"'}>
-      ${canChoose ? `<fieldset class="prod-fieldset prod-episodes"><legend>Серии для прогона</legend>${list(ctx.overview.episodes).map(ep =>
-        check("run-episode", ep.id, ep.id === episode, `value="${esc(ep.id)}"`)).join("")}
-        ${btn("estimate-episodes", "Пересчитать смету", "", "sm", "refresh-cw")}</fieldset>` : ""}
-      <div id="prod-quote">${empty("Проверяем план и выбранные дубли…")}</div>
-      </${viewOnly ? "div" : "form"}>`, {scope, viewOnly, canChoose}, true);
-    await loadEstimate(ctx, scope, [episode]);
+    const title = permissions ? `Внешние разрешения${scopeLabel ? ` · ${scopeLabel}` : ""}` : "Запустить несколько серий";
+    const lead = permissions ? "Выберите, какие материалы могут получить внешние исполнители, и задайте лимит прогона." : "";
+    dialog(ctx, title, lead, `<form data-prod-form="launch">
+      ${canChoose ? episodeFields(ctx, episode) : ""}
+      ${permissions ? '<div id="prod-run-permissions" aria-live="polite"></div>' : runButtons("Запустить выбранные серии")}
+      </form>`, {scope, permissions, canChoose, episodes: [episode]}, true);
+    if (permissions) await loadPermissions(dialogData, [episode]);
+  }
+
+  async function loadPermissions(owner, episodes) {
+    const {ctx, scope} = owner;
+    const box = $("#prod-run-permissions");
+    const request = owner.permissionRequest = {};
+    const current = () => activeDialog(owner) && owner.permissionRequest === request;
+    owner.snapshots = null;
+    owner.options = [];
+    showMessage("");
+    box.innerHTML = empty(episodes.length ? "Загружаем операции для разрешений…" : "Выберите хотя бы одну серию");
+    if (!episodes.length) return;
+    try {
+      const rows = await Promise.all(episodes.map(async episode => [episode, await get(ctx, "plan", {episode})]));
+      if (!current()) return;
+      if (rows.some(([, {plan, preview, launch}]) => !plan?.plan_sha || !preview?.approval_sha ||
+          plan.plan_sha !== preview.plan_sha || launch && (launch.active_run ||
+            launch.autonomy !== scope.mode || Boolean(launch.bypass_permission) !== scope.bypass_permission))) {
+        throw new Error("План или настройки запуска изменились. Откройте разрешения снова");
+      }
+      owner.snapshots = Object.fromEntries(rows.map(([episode, data]) => [episode, data.preview]));
+      owner.episodes = [...episodes];
+      const content = rows.map(([episode, data]) => {
+        const options = grantOptions(ctx, data, scope, episode);
+        return `<section class="prod-stage"><h4>Серия ${esc(episode)}</h4>
+          ${options.length ? options.map(option => grantMarkup(owner.options, option, option.item.inputs)).join("")
+            : empty("Нет операций, для которых можно выдать разрешение")}</section>`;
+      }).join("");
+      box.innerHTML = content + (owner.options.length ?
+        field("limit_usd", "Лимит разрешённых внешних работ, USD", "", 'type="number" min="0" step="0.0001"') : "") +
+        runButtons("Запустить с разрешениями", !owner.options.length);
+      syncControls(ctx);
+    } catch (error) {
+      if (!current()) return;
+      box.innerHTML = empty("Внешние разрешения недоступны");
+      showMessage(error.message, true);
+    }
+  }
+
+  function cachedSnapshots(ctx, scope, episodes) {
+    const preview = ctx.preview;
+    if (episodes.length !== 1 || episodes[0] !== ctx.episode || !preview?.plan_sha || !preview.approval_sha ||
+        preview.plan_sha !== ctx.plan?.plan_sha || ctx.previewScope?.mode !== scope.mode ||
+        ctx.previewScope.bypass_permission !== scope.bypass_permission) return null;
+    return {[ctx.episode]: preview};
+  }
+
+  async function startRun(ctx, scope, episodes, {owner, approvals = [], limit = null} = {}) {
+    const snapshots = approvals.length ? owner.snapshots : cachedSnapshots(ctx, scope, episodes);
+    const payload = launchPayload(ctx, scope, episodes, snapshots, approvals, limit);
+    const response = await post("/api/production/run", payload);
+    if (context?.project === ctx.project) {
+      const current = context;
+      current.runRequest = {};
+      setRun(current, response.run);
+      current.selectedStep = "";
+      if (owner && activeDialog(owner)) closeDialog();
+      clearTimeout(poll);
+      poll = setTimeout(() => checkRun(current), 500);
+    }
+    if (response.task) trackTask(response.task);
+  }
+
+  async function launch(selection = {}, episode = context?.episode) {
+    const ctx = context;
+    if (!ctx || !active(ctx) || !episode || ctx.mode === "manual" || running(ctx) ||
+        selection.mode && selection.mode !== ctx.mode) return;
+    const scope = runScope(ctx, selection);
+    const release = beginProjectAction(ctx.project, {kind: "production", stage: scope.stage || ctx.workflow.focus?.id, episode});
+    if (!release) return;
+    try { await startRun(ctx, scope, [episode]); }
+    finally { release(); }
   }
 
   function sceneGroup(ctx, rows, scope) {
@@ -1101,15 +1302,17 @@ const FactoryProduction = (() => {
         const duration = seconds(scene?.duration ?? row.duration ?? unit?.selected?.properties?.duration_s);
         const title = `${frame ? "Кадр" : "Отрезок"} ${row.n}`;
         const file = unit?.selected?.file;
-        const preview = frame ? file : startFrame(units.get(scene?.base_item_id) || unit, units);
+        const baseUnit = units.get(scene?.base_item_id) || unit;
+        const preview = frame ? file : startFrame(baseUnit, units);
         const sync = syncs[scene?.sync || row.sync || "none"];
         const sound = (sounds[scene?.sound?.mode] || sounds.project)[0];
         return `<article class="prod-scene">
           ${thumbnail(ctx.project, preview, stageIcons[frame ? "storyboard" : "segments"], frame ? title : "Стартовый кадр", portrait)}
           <div class="prod-card-body">
-            <header class="prod-line"><h4>${esc(title)}</h4>${unit ? badge(unit.status) : ""}
+            <header class="prod-line"><h4>${esc(title)}</h4>${unit ? unitBadge(ctx, unit) : ""}
               ${duration ? `<small class="prod-scene-duration">${icon("clock-3", 14)}${esc(duration)}</small>` : ""}</header>
             <p class="prod-scene-description">${esc(row.prompt)}</p>
+            ${automaticModelInfo(baseUnit)}
             <p class="muted">${esc((frame ? [camera] : [camera, sync, sound]).filter(Boolean).join(" · "))}</p>
             ${scene?.sound?.reason ? `<small class="muted">${esc(scene.sound.reason)}</small>` : ""}
             ${!frame && file ? `<details class="prod-media-disclosure">${disclosure("Смотреть выбранный отрезок", "play")}
@@ -1308,47 +1511,96 @@ const FactoryProduction = (() => {
     return ctx.catalogPromise;
   }
 
-  function voiceFields(ctx, saved = {}, required = true) {
-    const voices = ctx.catalog?.voices || {};
-    const engines = list(voices.engines).map(engine => ({id: engine.id,
-      label: `${engine.name || engine.id} · ${engine.id}`,
-      disabled: !engine.available || !engine.capabilities?.supports_cloning}));
-    if (saved.engine && !engines.some(engine => engine.id === saved.engine))
-      engines.push({id: saved.engine, label: `${saved.engine} · каталог недоступен`, disabled: true});
-    const stored = list(voices.profiles);
-    const profiles = stored.map(profile => ({id: profile.profile_id || profile.id,
-      label: `${profile.name || profile.id} · ${profile.profile_id || profile.id}`}));
-    if (saved.profile_id && !profiles.some(profile => profile.id === saved.profile_id))
-      profiles.push({id: saved.profile_id, label: `${saved.profile_id} · сохранённая привязка`, disabled: true});
+  const voiceProvider = (profile) => profile.provider || "voicestudio";
+  const voiceEngineKey = (provider, engine) => `${provider}:${engine}`;
+  const voiceEngineLabel = (profile) => `${providerName(voiceProvider(profile))} · ${profile.engine}`;
+  const profileId = (profile) => profile.profile_id || profile.id;
+
+  function wangpVoiceEngine(ctx) {
+    const tts = list(ctx.catalog?.roles).find(role => role.role === "audio.tts");
+    if (!tts || !wangpSupported(tts) || tts.current?.provider !== "wangp" || !tts.current.model) return null;
+    const candidate = modelCandidate(tts, "wangp", tts.current.model);
+    if (!canSelectModel(candidate, liveWanGP(ctx.catalog?.workers?.wangp)) ||
+      !["number", "string"].includes(typeof candidate.version) || !String(candidate.version).trim()) return null;
+    const caps = candidate.capabilities || {};
+    const presets = [...new Set(list(caps.voices).filter(id => typeof id === "string" && id.trim()))];
+    if (!presets.length) return null;
+    const pinned = tts.current.capabilities || {};
+    const pinnedVoices = new Set(list(pinned.voices));
+    const available = tts.current.version === candidate.version && pinned.supports_direction === (caps.supports_direction === true)
+      && presets.every(id => pinnedVoices.has(id));
+    return {id: candidate.model, name: candidate.name, provider: "wangp", available, updateModel: !available,
+      version: candidate.version, capabilities: caps, profiles: presets.map(id => ({id, revision: candidate.version}))};
+  }
+
+  function voiceEngines(ctx, saved) {
+    const engines = list(ctx.catalog?.voices?.engines).map(engine => ({...engine, provider: "voicestudio",
+      available: !!engine.available && !!engine.capabilities?.supports_cloning}));
+    const local = wangpVoiceEngine(ctx);
+    if (local) engines.push(local);
+    if (saved.engine && !engines.some(engine => engine.provider === voiceProvider(saved) && engine.id === saved.engine)) {
+      engines.push({id: saved.engine, provider: voiceProvider(saved), available: false});
+    }
+    return engines;
+  }
+
+  function voiceProfiles(ctx, engine) {
+    if (!engine?.available) return [];
+    return engine.provider === "wangp" ? engine.profiles : list(ctx.catalog?.voices?.profiles);
+  }
+
+  function voiceFields(ctx, saved = {}, required = true, engineKey) {
+    const engines = voiceEngines(ctx, saved);
+    const restored = engineKey == null ? saved : {};
+    const key = engineKey ?? (saved.engine ? voiceEngineKey(voiceProvider(saved), saved.engine) : "");
+    const hasWanGP = engines.some(engine => engine.provider === "wangp");
+    const engine = engines.find(row => voiceEngineKey(row.provider, row.id) === key);
+    const wangp = engine?.provider === "wangp";
+    const stored = voiceProfiles(ctx, engine);
+    const profiles = stored.map(profile => ({id: profileId(profile),
+      label: profile.name && profile.name !== profileId(profile) ? `${profile.name} · ${profileId(profile)}` : profileId(profile)}));
+    if (restored.profile_id && !profiles.some(profile => profile.id === restored.profile_id))
+      profiles.push({id: restored.profile_id, label: `${restored.profile_id} · сохранённая привязка`, disabled: true});
     const choose = {id: "", label: "Выберите…"};
-    const selected = stored.find(profile => (profile.profile_id || profile.id) === saved.profile_id);
-    const serverRevision = selected?.revision;
+    const selected = stored.find(profile => profileId(profile) === restored.profile_id);
+    const serverRevision = wangp && engine.available && (selected || !restored.profile_id) ? engine.version : selected?.revision;
     const attributes = required ? "required" : "";
     return `<div class="prod-grid">
-      ${select("engine", "Движок VoiceStudio", [choose, ...engines], saved.engine, attributes)}
-      ${select("profile_id", "ID сохранённого профиля", [choose, ...profiles], saved.profile_id, attributes)}
-      ${field("revision", "Ревизия привязки", serverRevision ?? saved.revision ?? "1",
-        `${attributes}${serverRevision == null ? "" : " readonly"}`)}
-      </div><p data-revision-hint class="muted"${serverRevision == null ? "" : " hidden"}>
-      Если VoiceStudio не сообщает ревизию, укажите её вручную. После изменения профиля увеличьте ревизию и подтвердите новую пробу.</p>
-      ${!profiles.length ? '<p class="muted">Откройте VoiceStudio и снова откройте форму, чтобы обновить список профилей.</p>' : ""}`;
+      ${select("engine", hasWanGP ? "Движок" : "Движок VoiceStudio", [choose, ...engines.map(row => ({
+        id: voiceEngineKey(row.provider, row.id), disabled: !row.available,
+        label: [hasWanGP ? providerName(row.provider) : "", row.name || row.id,
+          row.provider === "voicestudio" && row.name && row.name !== row.id ? row.id : "",
+          !row.available ? "недоступен" : ""].filter(Boolean).join(" · "),
+      }))], key, attributes)}
+      ${select("profile_id", wangp ? "Голос WanGP" : "ID сохранённого профиля", [
+        engine ? choose : {id: "", label: "Сначала выберите движок"}, ...profiles,
+      ], restored.profile_id, `${attributes}${profiles.length ? "" : " disabled"}`)}
+      ${field("revision", "Ревизия привязки", serverRevision ?? restored.revision ?? "1",
+        `${attributes}${wangp || serverRevision != null ? " readonly" : ""}`)}
+      </div><p data-revision-hint class="muted"${engine && !wangp && serverRevision == null ? "" : " hidden"}>
+      Если VoiceStudio не сообщает ревизию, укажите её вручную. После изменения профиля увеличьте ревизию.
+      ${ctx.bypass ? "Новая проба будет принята автоматически во время прогона." : "Подтвердите новую пробу."}</p>
+      ${engines.some(row => row.updateModel) ? '<p class="muted">Обновите привязку модели озвучки WanGP на вкладке «Модели», чтобы выбрать её голос.</p>' : ""}
+      ${!wangp && !list(ctx.catalog?.voices?.profiles).length && (engine || !hasWanGP)
+        ? '<p class="muted">Откройте VoiceStudio и снова откройте форму, чтобы обновить список профилей.</p>' : ""}`;
   }
 
   function readProfile(ctx, form, existing = {}) {
-    const engine = list(ctx.catalog?.voices?.engines).find(row => row.id === value(form, "engine"));
-    const profile = list(ctx.catalog?.voices?.profiles).find(row => (row.profile_id || row.id) === value(form, "profile_id"));
-    if (!engine?.available || !engine.capabilities?.supports_cloning || !profile)
-      throw new Error("Выберите доступный движок и точный ID сохранённого профиля");
+    const engine = voiceEngines(ctx, existing).find(row => voiceEngineKey(row.provider, row.id) === value(form, "engine"));
+    const profile = voiceProfiles(ctx, engine).find(row => profileId(row) === value(form, "profile_id"));
+    if (!engine?.available || !profile) throw new Error("Выберите доступный движок и голос из его списка");
     const revision = profile.revision ?? value(form, "revision").trim();
     if (!String(revision).trim()) throw new Error("Укажите ревизию сохранённого профиля");
-    const sameEngine = existing.engine === engine.id;
-    const sameProfile = existing.profile_id === (profile.profile_id || profile.id);
+    const sameProvider = voiceProvider(existing) === engine.provider;
+    const sameEngine = sameProvider && existing.engine === engine.id;
+    const sameProfile = sameProvider && existing.profile_id === profileId(profile);
     const engineVersion = engine.version ?? (sameEngine ? existing.engine_version : null);
     const profileSha = profile.sha256 ?? (sameProfile ? existing.profile_sha : null);
-    return {provider: "voicestudio", engine: engine.id, profile_id: profile.profile_id || profile.id,
+    return {provider: engine.provider, engine: engine.id, profile_id: profileId(profile),
       revision,
       ...(engineVersion != null ? {engine_version: engineVersion} : {}),
-      ...(profileSha ? {profile_sha: profileSha} : {}), supports_direction: engine.capabilities.supports_direction === true,
+      ...(engine.provider === "voicestudio" && profileSha ? {profile_sha: profileSha} : {}),
+      supports_direction: engine.capabilities?.supports_direction === true,
       ...(existing.sample_text ? {sample_text: existing.sample_text} : {})};
   }
 
@@ -1372,8 +1624,8 @@ const FactoryProduction = (() => {
         return `<article class="prod-cast">
           <div class="prod-cast-head">
             ${thumbnail(ctx.project, portrait?.current && portrait.selected?.file, id === "narrator" ? "mic" : "user-round")}
-            <div class="prod-unit-info"><div class="prod-line"><h3>${esc(name)}</h3>${unit ? badge(unit.status) : ""}</div>
-              <p>${voice ? `${esc(voice.engine)} · ${esc(voice.profile_id)}` : "Голос ещё не выбран"}</p>
+            <div class="prod-unit-info"><div class="prod-line"><h3>${esc(name)}</h3>${unit ? unitBadge(ctx, unit) : ""}</div>
+              <p>${voice ? `${esc(voiceEngineLabel(voice))} · ${esc(voice.profile_id)}` : "Голос ещё не выбран"}</p>
               ${voice?.revision != null ? `<small>Ревизия ${esc(voice.revision)}</small>` : ""}</div>
           </div>
           ${char?.appearance ? `<p class="prod-excerpt">${esc(char.appearance)}</p>` : ""}
@@ -1384,31 +1636,31 @@ const FactoryProduction = (() => {
             ${id === "narrator" ? "" : btn("character", "Карточка", `data-key="${esc(id)}"`, "sm ghost", "pencil")}
             ${portrait ? btn("history", "Дубли портрета", `data-item="${esc(portrait.item_id)}"`, "sm ghost") : ""}
             ${unit ? btn("history", "Проба голоса", `data-item="${esc(unit.item_id)}"`, "sm ghost") : ""}
-            ${unit?.status === "ready" && ctx.mode === "checkpoints" ? btn("estimate", "Запустить пробу", `data-item="${esc(unit.item_id)}"`, "sm primary") : ""}
+            ${unit?.status === "ready" && ctx.mode === "checkpoints" ? runActions(ctx, "Запустить пробу", {item_id: unit.item_id}, "sm primary") : ""}
           </div></article>`;
       }).join("")}</div>
       <div class="prod-subheading">${icon("list-ordered", 19)}<h3>Очередь голосов</h3></div>
       ${list(edits.voice_queue).length ? `<ol class="prod-queue-display">${edits.voice_queue.map(profile =>
-        `<li><b>${esc(profile.profile_id)}</b><span>${esc(profile.engine)}</span></li>`).join("")}</ol>`
+        `<li><b>${esc(profile.profile_id)}</b><span>${esc(voiceEngineLabel(profile))}</span></li>`).join("")}</ol>`
         : emptyState("list-ordered", "Очередь пуста", "Добавьте сохранённые профили для новых говорящих персонажей в полном прогоне.")}
       </section>`;
   }
 
   async function profileDialog(ctx, id) {
     const request = ++dialogRequest;
-    await loadCatalog(ctx);
+    await loadCatalog(ctx, true);
     if (!active(ctx) || request !== dialogRequest) return;
     const saved = ctx.edits?.voice_profiles?.[id] || {};
     dialog(ctx, id === "narrator" ? "Голос диктора" : `Голос · ${ctx.edits?.characters?.[id]?.name || id}`,
-      "Выберите сохранённый профиль. Новую версию голоса сначала подтверждают по пробе.",
-      `<form data-prod-form="profile">${voiceFields(ctx, saved)}
+      ctx.bypass ? "Выберите движок и голос." : "Выберите движок и голос. Новую версию голоса сначала подтверждают по пробе.",
+      `<form data-prod-form="profile"><div data-voice-fields>${voiceFields(ctx, saved)}</div>
         <div class="prod-actions">${saved.profile_id ? btn("clear-profile", "Снять привязку", "", "ghost danger") : ""}
         <button type="button" class="btn ghost" data-close>Отмена</button>${submit("Сохранить голос")}</div></form>`,
       {id, saved, revision: ctx.edits.revision});
   }
 
   function queueRow(profile, index) {
-    return `<li data-queue-row data-index="${index}"><span class="mono">${esc(profile.profile_id)}</span><span>${esc(profile.engine)}</span>
+    return `<li data-queue-row data-index="${index}"><span class="mono">${esc(profile.profile_id)}</span><span>${esc(voiceEngineLabel(profile))}</span>
       <div class="prod-actions">${btn("move-row", "Выше", 'data-shift="-1" data-row-type="queue"')}
       ${btn("move-row", "Ниже", 'data-shift="1" data-row-type="queue"')}
       ${btn("remove-row", "Убрать", 'data-row-type="queue"', "sm ghost")}</div></li>`;
@@ -1416,14 +1668,14 @@ const FactoryProduction = (() => {
 
   async function queueDialog(ctx) {
     const request = ++dialogRequest;
-    await loadCatalog(ctx);
+    await loadCatalog(ctx, true);
     if (!active(ctx) || request !== dialogRequest) return;
     const queue = [...list(ctx.edits?.voice_queue)];
     dialog(ctx, "Очередь голосов", "Профили назначаются новым говорящим персонажам по порядку. Уже назначенные голоса сохраняются.",
       `<form data-prod-form="queue">
       <ol data-queue-rows class="prod-queue-edit">${queue.map(queueRow).join("")}</ol>
-      <details class="prod-case">${disclosure("Добавить сохранённый профиль", "mic")}
-      ${voiceFields(ctx, {}, false)}${btn("queue-add", "Добавить в очередь")}</details>
+      <details class="prod-case">${disclosure("Добавить голос", "mic")}
+      <div data-voice-fields>${voiceFields(ctx, {}, false)}</div>${btn("queue-add", "Добавить в очередь")}</details>
       <div class="prod-actions"><button type="button" class="btn ghost" data-close>Отмена</button>${submit("Сохранить очередь")}</div>
       </form>`, {queue, revision: ctx.edits.revision});
   }
@@ -1460,119 +1712,493 @@ const FactoryProduction = (() => {
       {row, id, adapters, revision: ctx.edits.revision});
   }
 
-  function needsWorkerStart(status = "unavailable") {
-    return status === "stopped" || status === "unavailable";
-  }
-
-  function missingWorkerModels(catalog) {
-    const candidates = list(catalog?.roles).flatMap(role => list(role.candidates))
-      .filter(row => row.provider === "wangp");
-    const local = candidates.filter(row => Object.hasOwn(row, "local_available"));
-    return local.length > 0 && !candidates.some(row => row.selectable !== false) && local.every(row =>
-      row.local_available === false);
-  }
+  const wangpSupported = (role) => role.wangp_supported !== false;
+  const localCatalogRow = (row) => row.provider === "wangp" && Object.hasOwn(row, "local_available");
+  const liveWanGP = (worker) => worker?.status === "idle" && !worker.error && !worker.catalog_error && !worker.cached;
+  const canUseWanGP = (ctx) => liveWanGP(ctx?.catalog?.workers?.wangp) &&
+    liveWanGP(ctx.worker || ctx.catalog.workers.wangp) && !ctx.modelError;
 
   function workerPanel(ctx, catalog, pending = false) {
     const worker = ctx.worker || {status: "unavailable"};
-    const disabled = pending || workerTransitions.has(worker.status) ? " disabled" : "";
+    const disabled = pending ? " disabled" : "";
+    const local = list(catalog?.roles).filter(wangpSupported).flatMap(role => list(role.candidates).filter(localCatalogRow));
+    const cached = worker.cached || catalog?.workers?.wangp?.cached;
+    const problems = [...new Set([worker.error, worker.catalog_error, ctx.modelError].filter(Boolean))];
+    const messages = {
+      starting: "Список моделей обновится после запуска.",
+      stopping: "Список моделей обновится после остановки.",
+      busy: "Дождитесь результата или запросите отмену задания в прогоне.",
+      stopped: "Запустите WanGP, чтобы обновить каталог и проверить веса.",
+      unavailable: "Запустите WanGP, чтобы загрузить список моделей.",
+    };
+    let message = pending && worker.status === "idle" ? "Проверяем каталог WanGP…" : messages[worker.status];
+    if (!pending && canUseWanGP(ctx)) {
+      const groups = new Set(local.map(localModelGroup));
+      if (!local.length) message = "В каталоге WanGP нет моделей для этих задач.";
+      else if (groups.has("missing") || groups.has("partial")) {
+        message = `${groups.has("ready") ? "" : "Готовых моделей пока нет. "}Установите файлы модели в WanGP, затем обновите список.`;
+      }
+    }
     return `<section class="prod-worker"><div class="prod-section-head">
-      <div class="prod-line"><span class="prod-stage-icon">${icon("cpu", 18)}</span><h3>WanGP</h3>${badge(worker.status)}
+      <div class="prod-line"><span class="prod-stage-icon">${icon("cpu", 18)}</span><h3>WanGP</h3>${badge(worker.status,
+        worker.status === "idle" ? "Запущен" : statusText(worker.status))}
         ${worker.version ? `<small>Версия ${esc(worker.version)}</small>` : ""}</div>
       <div class="prod-actions">
         ${worker.status === "idle" ? btn("worker", "Остановить WanGP", `data-operation="stop"${disabled}`, "sm danger")
-          : worker.status === "busy" ? btn("show-run", "Открыть прогон")
+          : worker.status === "busy" ? btn("show-run", "Открыть прогон") : workerTransitions.has(worker.status) ? ""
           : btn("worker", "Запустить WanGP", `data-operation="start"${disabled}`, "sm", "play")}
         ${btn("refresh-models", "Обновить список", "", "sm ghost", "refresh-cw")}
       </div></div>
-      ${errors(worker.error ? [worker.error] : [])}
-      ${worker.status === "idle" && missingWorkerModels(catalog)
-        ? '<p class="muted">Нет доступных локальных моделей. Проверьте или установите веса в WanGP и нажмите «Обновить список».</p>' : ""}
-      ${worker.status === "busy" ? '<p class="muted">Дождитесь результата или запросите отмену задания в прогоне.</p>' : ""}</section>`;
+      ${errors(problems)}
+      ${cached ? '<p class="muted">Показан последний каталог. Готовность моделей предстоит проверить.</p>' : ""}
+      ${message ? `<p class="muted">${esc(message)}</p>` : ""}</section>`;
   }
 
-  const modelProvider = (role) => role.current?.provider || (role.role.startsWith("audio.") ? "" : "wangp");
+  const wangpDefaultRoles = new Set(["image", "video", "audio.music", "audio.sfx", "audio.foley", "audio.lipsync"]);
+  const modelNameOrder = new Intl.Collator("ru", {numeric: true, sensitivity: "base"});
+  const modelGrades = {"1": "1 · Черновик", "2": "2 · Базовая", "3": "3 · Хорошая", "4": "4 · Сильная",
+    "5": "5 · Подтверждённая", special: "Специализированная", unknown: "Нет оценки"};
+  const modelFits = {fits: "Хватит памяти", trial: "На пределе", heavy: "Мало памяти",
+    incompatible: "GPU не подходит", unknown: "Нет оценки"};
+  const modelGrade = profile => Object.hasOwn(modelGrades, profile?.quality) ? String(profile.quality) : "unknown";
+  const modelFit = profile => Object.hasOwn(modelFits, profile?.fit) ? profile.fit : "unknown";
+  const localCatalogGroups = {ready: ["Готовые", "готово"], missing: ["Не установлены", "не установлено"],
+    partial: ["Установлены частично", "установлено частично"], incompatible: ["Несовместимые с проектом", "несовместимо"],
+    unavailable: ["Недоступны", "недоступно"], unsupported: ["Режим не поддерживается", "режим не поддерживается"],
+    unknown: ["Готовность не подтверждена", "без проверки"]};
 
-  function modelForm(role, chosenProvider = modelProvider(role), chosenModel = role.current?.model || "") {
-    const names = new Set(list(role.candidates).map(c => c.provider).filter(Boolean));
-    if (chosenProvider) names.add(chosenProvider);
-    if (["image", "video", "audio.lipsync"].includes(role.role)) names.add("wangp");
-    const providers = [{id: "", label: "Не выбран"}, ...[...names].map(id => ({id, label: providerName(id)}))];
-    const candidates = list(role.candidates).filter(row => row.provider === chosenProvider);
-    const models = [{id: "", label: "Модель не выбрана"}, ...candidates.map(row => ({id: row.model,
-      label: `${row.name && row.name !== row.model ? `${row.name} · ` : ""}${row.model} · ${localProviders.has(row.provider)
-        ? "локально" : row.price == null ? "цена неизвестна" : `${money(row.price)}${row.price_unit ? ` / ${row.price_unit}` : ""}`}`,
-      disabled: row.selectable === false}))];
-    if (chosenModel && !models.some(row => row.id === chosenModel)) {
-      const saved = chosenProvider === modelProvider(role) && chosenModel === role.current?.model;
-      models.push({id: chosenModel, label: `${chosenModel} · ${saved ? "текущая привязка" : "недоступна"}`, disabled: true});
+  function modelProvider(role) {
+    const saved = role.current?.provider;
+    if (saved && (saved !== "wangp" || wangpSupported(role))) return saved;
+    return wangpSupported(role) && wangpDefaultRoles.has(role.role) ? "wangp" : "";
+  }
+
+  const savedModel = (role, provider) => provider !== "voicestudio" && provider === role.current?.provider ? role.current?.model || "" : "";
+  const modelEdited = (role, provider, model) => provider !== modelProvider(role) || model !== savedModel(role, provider);
+  const modelCandidate = (role, provider, model) => list(role?.candidates).find(row => row.provider === provider && row.model === model);
+
+  function localModelGroup(row) {
+    const status = row?.availability_status;
+    if (["missing", "partial", "unavailable", "unsupported", "unknown"].includes(status)) return status;
+    if (row?.local_available === false) return "missing";
+    if (row?.local_available !== true && !(row?.local_available === null && status === "available")) return "unknown";
+    return (row.compatible ?? row.selectable) ? "ready" : "incompatible";
+  }
+
+  function canSelectModel(row, wangpReady) {
+    return !!row && (row.provider === "wangp"
+      ? wangpReady && row.local_available === true && row.selectable === true && localModelGroup(row) === "ready"
+      : row.selectable !== false);
+  }
+
+  function canSaveModel(role, provider, model, wangpReady) {
+    if (!role || !provider) return false;
+    if (provider !== "wangp" && !modelEdited(role, provider, model)) return false;
+    if (provider === "voicestudio") return wangpSupported(role) && role.role === "audio.tts" && !model;
+    if (provider === "wangp" && !wangpSupported(role)) return false;
+    return !!model && canSelectModel(modelCandidate(role, provider, model), wangpReady);
+  }
+
+  function wavespeedAutoPairs(roles) {
+    const pairs = {};
+    for (const key of ["image", "video"]) {
+      const role = roles.find(row => row.role === key);
+      const auto = list(role?.candidates).find(row => row.provider === "wavespeed" && row.automatic && row.selectable);
+      if (!auto) return null;
+      pairs[key] = {provider: auto.provider, model: auto.model};
     }
-    const candidate = candidates.find(row => row.model === chosenModel);
+    return pairs;
+  }
+
+  function modelSubmitLabel(role, provider, edited, canSave) {
+    if (provider === "voicestudio" && wangpSupported(role) && role.role === "audio.tts") return "Использовать VoiceStudio";
+    return canSave && !edited ? "Обновить привязку" : "Сохранить пару";
+  }
+
+  const localModelReason = (row) => row.reason?.replace(/^(?:Локальная модель недоступна|Файлы модели WanGP отсутствуют|Неполный комплект файлов модели WanGP)\.?\s*/u, "") || "";
+
+  const positiveNumber = value => Number.isFinite(value) && value > 0;
+  const memoryLabel = value => positiveNumber(value) ? `${numberFormat.format(value)} ГБ` : "Нет данных";
+  const modelFact = (label, content, attributes = "") => `<div><dt>${esc(label)}</dt><dd ${attributes}>${esc(content)}</dd></div>`;
+
+  function memoryRange(range) {
+    const [min, max] = list(range);
+    if (positiveNumber(min) && positiveNumber(max) && max > min)
+      return `${numberFormat.format(min)}–${memoryLabel(max)}`;
+    return memoryLabel(min ?? max);
+  }
+
+  function modelFiles(row) {
+    const availability = row?.availability_status;
+    if (availability === "partial") return "Комплект неполный";
+    if (availability === "missing" || row?.local_available === false && !availability) return "Не установлены";
+    if (row?.local_available === true) return "Установлены";
+    if (availability === "available") return "Были установлены";
+    return "Установка не проверена";
+  }
+
+  function modelFacts(row) {
+    const profile = row?.profile;
+    const grade = modelGrade(profile), fit = modelFit(profile);
+    return `<dl class="prod-model-facts">
+      ${modelFact("Качество", modelGrades[grade], `data-grade="${grade}"`)}
+      ${modelFact("На этом ПК", modelFits[fit], `data-fit="${fit}"`)}
+      ${modelFact("VRAM", memoryRange(profile?.vram))}
+      ${modelFact("ОЗУ", memoryRange(profile?.ram))}
+      ${modelFact("Файлы", modelFiles(row))}
+      </dl>`;
+  }
+
+  function versionSummary(description) {
+    if (description.length <= 160) return description;
+    const firstSentence = description.match(/^.*?[.!?](?=\s|$)/u)?.[0];
+    if (firstSentence && firstSentence.length <= 160) return firstSentence;
+    const cut = description.lastIndexOf(" ", 155);
+    return `${description.slice(0, cut > 0 ? cut : 155)}…`;
+  }
+
+  function modelVersion(row, {compact = false, open = false} = {}) {
+    const {description, fit_reason, warning} = row?.profile || {};
+    const text = typeof description === "string" ? description.trim() : "";
+    const brief = compact ? versionSummary(text) : text;
+    const rest = text.slice(brief.replace(/…$/u, "").length).trim();
+    const detail = `${rest ? `<p class="prod-model-description">${esc(rest)}</p>` : ""}
+      ${compact && fit_reason ? `<p class="prod-model-fit-reason">${esc(fit_reason)}</p>` : ""}
+      ${compact && warning ? `<p class="prod-model-warning">${esc(warning)}</p>` : ""}`.trim();
+    return `<p class="prod-model-description">${esc(brief || "Описание версии недоступно")}</p>
+      ${!compact && fit_reason ? `<p class="prod-model-fit-reason">${esc(fit_reason)}</p>` : ""}
+      ${!compact && warning ? `<p class="prod-model-warning">${esc(warning)}</p>` : ""}
+      ${detail ? `<details class="prod-model-version" data-version-details="${esc(row.model)}"${open ? " open" : ""}>
+        ${disclosure("Подробнее о версии")}${detail}</details>` : ""}`;
+  }
+
+  function localProfileRow(role, id) {
+    const candidate = modelCandidate(role, "wangp", id);
+    if (candidate?.profile || list(role.candidates).some(localCatalogRow)) return candidate || {model: id};
+    const reference = list(role.reference_models).find(row => row.provider === "wangp" && row.model === id);
+    if (!reference) return candidate || {model: id};
+    return {...reference, ...candidate, profile: reference.profile};
+  }
+
+  function selectedModelProfiles(role, provider, model) {
+    if (!wangpSupported(role)) return "";
+    const chosen = provider === "wangp" && model;
+    const saved = role.current?.provider === "wangp" && role.current.model;
+    const render = (id, title) => {
+      const row = localProfileRow(role, id);
+      const reason = row.reason;
+      return `<div class="prod-model-profile">${title ? `<h4>${esc(title)}</h4>` : ""}
+        ${modelFacts(row)}${modelVersion(row)}
+        ${reason ? `<p class="prod-model-fit-reason">${esc(reason)}</p>` : ""}</div>`;
+    };
+    return (chosen ? render(chosen, chosen === saved ? "" : localProfileRow(role, chosen).name || chosen) : "") +
+      (saved && saved !== chosen ? render(saved, "Сохранённая модель WanGP") : "");
+  }
+
+  function hardwareProfile(hardware) {
+    const gpu = typeof hardware?.gpu === "string" ? hardware.gpu : "";
+    const cc = positiveNumber(hardware?.compute_capability) ? numberFormat.format(hardware.compute_capability) : "";
+    const known = gpu || positiveNumber(hardware?.vram_gb) || positiveNumber(hardware?.ram_gb) || cc;
+    return `<section class="prod-model-hardware" aria-labelledby="prod-hardware-title">
+      <h4 id="prod-hardware-title">Этот ПК</h4>
+      ${known ? `<dl class="prod-model-facts">
+        ${modelFact("GPU", gpu || "Не определена")}
+        ${modelFact("VRAM", memoryLabel(hardware.vram_gb))}
+        ${modelFact("ОЗУ", memoryLabel(hardware.ram_gb))}
+        ${cc ? modelFact("CUDA Compute Capability", cc) : ""}
+        </dl>` : '<p class="muted">Характеристики ПК недоступны.</p>'}
+      <p class="muted">Требования к памяти приблизительные и рассчитаны для WanGP с выгрузкой в ОЗУ.<br>
+        Качество оценено по задаче. Для 5/5 в видео нужно прямое сравнение с Kling или Seedance.</p>
+    </section>`;
+  }
+
+  function modelVersionGuide() {
+    return `<details class="prod-model-guide">
+      ${disclosure("Как читать названия версий")}
+      <dl>
+        <div><dt>Размер модели и кадра</dt><dd><b>4B, 14B, 33B</b> — миллиарды параметров, а <b>480p, 720p</b> — разрешение изображения.</dd></div>
+        <div><dt>Скорость</dt><dd><b>4/8 Steps</b> — итерации генерации. <b>Distilled, Turbo, Lightning</b> — ускоренные варианты. <b>PDD</b> сокращает вычисления на шагах, <b>VDN</b> ускоряет длинные сцены.</dd></div>
+        <div><dt>Семейство и веса</dt><dd><b>Base, Dev</b> обозначают версии внутри семейства. <b>Pruned</b> содержит меньше параметров. <b>GGUF Q4/Q6/Q8, FP8, INT4</b> экономят память за счёт точности весов. Поддержка зависит от GPU и загрузчика.</dd></div>
+        <div><dt>Входы для видео</dt><dd><b>I2V</b> — видео из изображения, <b>T2V</b> — из текста. <b>FL2VA</b> принимает первый, последний кадр или оба, <b>Ref2VA и MSR</b> — изображения-референсы.</dd></div>
+        <div><dt>Оценка качества</dt><dd><b>Специализированная</b> — модель для отдельной задачи, например фоли. <b>Нет оценки</b> — пока недостаточно данных для присвоения уровня.</dd></div>
+      </dl>
+    </details>`;
+  }
+
+  function groupBy(rows, keyOf) {
+    const groups = new Map();
+    for (const row of rows) {
+      const key = keyOf(row);
+      const group = groups.get(key);
+      if (group) group.push(row);
+      else groups.set(key, [row]);
+    }
+    return groups;
+  }
+
+  const catalogText = value => String(value || "").normalize("NFKC").toLocaleLowerCase("ru").replaceAll("ё", "е");
+
+  function catalogRow(row, label, open) {
+    const profile = row.profile;
+    const search = catalogText([label, row.model, row.version, profile?.family].filter(Boolean).join(" "));
+    return `<li class="prod-model-catalog-row" data-catalog-row data-model-id="${esc(row.model)}"
+      data-model-search="${esc(search)}" data-grade="${modelGrade(profile)}" data-fit="${modelFit(profile)}">
+      <strong>${esc(label)}</strong>
+      ${label !== row.model && !label.endsWith(` · ${row.model}`) ? `<small class="mono">${esc(row.model)}</small>` : ""}
+      ${modelFacts(row)}${modelVersion(row, {compact: true, open})}
+      </li>`;
+  }
+
+  function localCatalogDetails(rows, role, state, wangpReady, labelForModel, reference) {
+    if (!rows.length) return "";
+    const groups = groupBy(rows, localModelGroup);
+    const present = Object.entries(localCatalogGroups).filter(([key]) => groups.has(key));
+    const total = rows.length;
+    const counts = ["ready", "missing"].filter(key => groups.has(key)).map(key =>
+      `${key === "ready" && !wangpReady ? "с весами" : localCatalogGroups[key][1]} ${groups.get(key).length}`);
+    const caption = reference ? `Справочник WanGP · ${total} · установка не проверена` :
+      [`Каталог WanGP · ${total}`, ...counts].join(" · ");
+    const any = {id: "", label: "Все оценки"};
+    return `<details class="prod-unit-details prod-model-catalog" data-model-catalog="${esc(role)}"${state.open ? " open" : ""}>
+      ${disclosure(caption)}
+      <div class="prod-model-filters">
+        ${field("model-query", "Поиск по названию или ID", state.query, 'type="search" data-model-filter="query"')}
+        ${select("model-fit", "На этом ПК", [any, ...labels(modelFits)], state.fit, 'data-model-filter="fit"')}
+        ${select("model-grade", "Качество", [any, ...labels(modelGrades)], state.grade, 'data-model-filter="grade"')}
+      </div>
+      <p class="prod-model-catalog-count" data-model-count data-total="${total}" role="status">Показано ${total} из ${total}</p>
+      <div class="prod-model-catalog-list" role="region" tabindex="0" aria-label="${reference ? "Справочник WanGP" : "Каталог WanGP"}">
+      ${present.map(([key, [heading]]) => {
+        const entries = groups.get(key);
+        const reasons = groupBy(entries, localModelReason);
+        return `<section data-model-group><h4>${reference ? "Модели WanGP" :
+          key === "ready" && !wangpReady ? "С весами при последней проверке" : heading} · <span data-model-group-count>${entries.length}</span></h4>
+          ${[...reasons].map(([reason, matches]) => `<div data-model-reason-group>
+            ${reason ? `<p class="prod-model-group-reason">${esc(reason)}</p>` : ""}<ul>${matches.map(row =>
+              catalogRow(row, labelForModel(row), state.versions?.has(row.model))).join("")}</ul></div>`).join("")}</section>`;
+      }).join("")}
+      <p class="prod-model-catalog-count" data-model-empty hidden>По этим фильтрам модели не найдены</p>
+      </div></details>`;
+  }
+
+  function catalogFilters(catalog) {
+    return Object.fromEntries($$("[data-model-filter]", catalog).map(control => [control.dataset.modelFilter, control.value]));
+  }
+
+  function applyCatalogFilters(catalog) {
+    const {query, fit, grade} = catalogFilters(catalog);
+    const terms = catalogText(query).match(/[\p{L}\p{N}]+/gu) || [];
+    let count = 0;
+    for (const group of $$("[data-model-group]", catalog)) {
+      let groupCount = 0;
+      for (const subsection of $$("[data-model-reason-group]", group)) {
+        let visible = 0;
+        for (const row of $$("[data-catalog-row]", subsection)) {
+          const matches = (!fit || row.dataset.fit === fit) && (!grade || row.dataset.grade === grade) &&
+            terms.every(term => row.dataset.modelSearch.includes(term));
+          row.hidden = !matches;
+          if (matches) visible++;
+        }
+        subsection.hidden = !visible;
+        groupCount += visible;
+      }
+      group.hidden = !groupCount;
+      $("[data-model-group-count]", group).textContent = groupCount;
+      count += groupCount;
+    }
+    const counter = $("[data-model-count]", catalog);
+    const message = `Показано ${count} из ${counter.dataset.total}`;
+    if (counter.textContent !== message) counter.textContent = message;
+    $("[data-model-empty]", catalog).hidden = count !== 0;
+  }
+
+  function rememberModelCatalog(ctx, catalog) {
+    if (!catalog?.dataset?.modelCatalog) return;
+    const states = ctx.modelCatalogStates ||= new Map();
+    states.set(catalog.dataset.modelCatalog, {...catalogFilters(catalog), open: catalog.open,
+      scroll: $(".prod-model-catalog-list", catalog).scrollTop,
+      versions: new Set($$("details[data-version-details][open]", catalog).map(details => details.dataset.versionDetails)),
+    });
+  }
+
+  function restoreModelCatalog(ctx, catalog) {
+    const state = ctx.modelCatalogStates?.get(catalog?.dataset?.modelCatalog);
+    if (!state) return;
+    applyCatalogFilters(catalog);
+    $(".prod-model-catalog-list", catalog).scrollTop = state.scroll;
+  }
+
+  function filterModelCatalog(control) {
+    const catalog = control.closest("details[data-model-catalog]");
+    if (!catalog) return;
+    applyCatalogFilters(catalog);
+    $(".prod-model-catalog-list", catalog).scrollTop = 0;
+  }
+
+  function modelForm(role, chosenProvider = modelProvider(role), chosenModel = savedModel(role, chosenProvider),
+    {wangpReady = canUseWanGP(context), catalogState = {}} = {}) {
+    const names = new Set(list(role.candidates).map(row => row.provider).filter(Boolean));
+    if (role.current?.provider) names.add(role.current.provider);
+    if (chosenProvider) names.add(chosenProvider);
+    if (wangpSupported(role)) names.add("wangp");
+    else names.delete("wangp");
+    if (wangpSupported(role) && role.role === "audio.tts") names.add("voicestudio");
+    const providers = [{id: "", label: "Выберите исполнителя"}, ...[...names].map(id => ({id, label: providerName(id)}))];
+    const candidates = list(role.candidates).filter(row => row.provider === chosenProvider);
+    const wangp = chosenProvider === "wangp" && wangpSupported(role);
+    const voiceStudio = chosenProvider === "voicestudio" && wangpSupported(role) && role.role === "audio.tts";
+    const local = wangp ? candidates.filter(localCatalogRow) : [];
+    const referenceRows = wangp && !local.length ? list(role.reference_models).filter(row => row.provider === "wangp") : [];
+    const catalog = (local.length ? local.slice() : referenceRows).sort((a, b) =>
+      modelNameOrder.compare(a.name || a.model, b.name || b.model) || modelNameOrder.compare(a.model, b.model));
+    const localNames = groupBy(catalog, row => row.name || row.model);
+    const labelForModel = (row) => row.name && row.name !== row.model && localNames.get(row.name)?.length > 1
+      ? `${row.name} · ${row.model}` : row.name || row.model;
+    const selectable = wangp ? (local.length ? catalog.filter(row => canSelectModel(row, wangpReady)) : []) : candidates;
+    let placeholder = "Модель не выбрана";
+    if (wangp) {
+      if (selectable.length) placeholder = "Выберите модель";
+      else if (wangpReady) placeholder = local.length ? "Нет готовых моделей" : "Для этой роли в каталоге нет моделей";
+      else placeholder = local.length ? "Готовность не подтверждена" : "Каталог пока недоступен";
+    }
+    const models = [{id: "", label: placeholder}, ...selectable.map(row => ({id: row.model,
+      label: wangp ? labelForModel(row) : row.automatic ? row.name : `${row.name || row.model} · ${localProviders.has(row.provider)
+        ? "локально" : row.price == null ? "цена неизвестна" : `${money(row.price)}${row.price_unit ? ` / ${row.price_unit}` : ""}`}`,
+      disabled: !canSelectModel(row, wangpReady)}))];
+    const candidate = modelCandidate(role, chosenProvider, chosenModel);
+    if (chosenModel && !models.some(row => row.id === chosenModel)) {
+      const group = wangp ? localModelGroup(candidate) : "unavailable";
+      const availability = {missing: "не установлена", partial: "установлена частично", incompatible: "несовместима",
+        unknown: "без проверки"}[group] || "недоступна";
+      const shown = wangp ? localProfileRow(role, chosenModel) : candidate;
+      models.push({id: chosenModel, label: `${shown?.name || chosenModel} · ${availability}`, disabled: true});
+    }
     const selectionId = `prod-model-selection-${esc(role.role)}`;
-    const selectedLabel = chosenModel && models.find(row => row.id === chosenModel)?.label;
-    const selection = selectedLabel ? `${providerName(chosenProvider)} · ${selectedLabel}` : "";
+    const selectedLabel = chosenModel ? models.find(row => row.id === chosenModel)?.label : "";
+    const edited = modelEdited(role, chosenProvider, chosenModel);
+    const canSave = canSaveModel(role, chosenProvider, chosenModel, wangpReady);
+    const saved = role.current?.model || role.current?.provider === "voicestudio";
+    const currentName = (role.current?.provider === "wangp" ? localProfileRow(role, role.current.model) :
+      modelCandidate(role, role.current?.provider, role.current?.model))?.name || role.current?.model;
+    const savedLabel = ["Сохранено", providerName(role.current?.provider), currentName].filter(Boolean).join(" · ");
     const roleIcon = {image: "image", video: "film", "audio.tts": "mic", "audio.music": "music-2",
       "audio.sfx": "audio-lines", "audio.foley": "volume-2", "audio.lipsync": "mic"}[role.role] || "cpu";
     return `<section class="prod-stage prod-model" data-model-card="${esc(role.role)}"><header class="prod-model-head">
       <span class="prod-stage-icon">${icon(roleIcon, 18)}</span>
-      <div><h3>${esc(role.label)}</h3><p class="muted">${esc(role.current?.model
-        ? `${providerName(role.current.provider)} · ${role.current.model}` : "Модель не выбрана")}</p></div></header>
+      <div><h3>${esc(role.label)}</h3>${saved ? `<p class="muted">${esc(savedLabel)}</p>` : ""}</div></header>
       <form data-prod-form="model" data-model-role="${esc(role.role)}">
         <div class="prod-grid">${select("provider", "Исполнитель", providers, chosenProvider)}
           <div class="prod-model-choice">
-            ${select("model", "Модель", models, chosenModel,
-              `aria-describedby="${selectionId}" title="${esc(selection)}" ${chosenProvider ? "" : "disabled"}`)}
-            <small id="${selectionId}" data-model-selection${selection ? "" : " hidden"}>${esc(selection)}</small>
+            ${voiceStudio ? `<p class="muted">Голос выбирается в профиле говорящего на вкладке «Голоса». Здесь можно выбрать WanGP.</p>`
+              : select("model", "Модель", models, chosenModel, `aria-describedby="${selectionId}" title="${esc(selectedLabel)}" ${
+                chosenProvider && (!wangp || selectable.length) ? "" : "disabled"}`)}
+            <small id="${selectionId}" data-model-selection${edited ? "" : " hidden"}>Не сохранено</small>
           </div></div>
-        <div data-capabilities>${modelCapabilities(candidate)}</div>
-        ${chosenProvider === "wangp" && !candidates.length && needsWorkerStart(context?.worker?.status)
-          ? '<p class="muted" data-wangp-start>Запустите WanGP и обновите список локальных моделей.</p>' : ""}
-        ${candidates.some(row => row.reason) ? `<details class="prod-unit-details">${disclosure("Причины недоступности")}
-          ${errors(candidates.filter(row => row.reason).map(row => `${row.model} · ${row.reason}`))}</details>` : ""}
-        <div class="prod-actions">${btn("model-reset", "Отмена", "", "ghost")}${submit("Сохранить пару")}</div>
-      </form></section>`;
+        <div data-model-profile>${selectedModelProfiles(role, chosenProvider, chosenModel)}</div>
+        <div data-capabilities>${modelCapabilities(candidate, role.role)}</div>
+        <div class="prod-actions">${btn("model-reset", "Отмена", edited ? "" : "disabled", "ghost")}${
+          submit(modelSubmitLabel(role, chosenProvider, edited, canSave), canSave ? "" : " disabled")}</div>
+      </form>
+      ${wangp ? localCatalogDetails(catalog, role.role, catalogState, wangpReady, labelForModel, Boolean(referenceRows.length)) :
+        !voiceStudio && candidates.some(row => row.reason) ? `<details class="prod-unit-details">${disclosure("Причины недоступности")}
+          ${errors(candidates.filter(row => row.reason).map(row => `${row.name || row.model} · ${row.reason}`))}</details>` : ""}
+      </section>`;
   }
 
-  function modelCapabilities(candidate) {
+  function modelCapabilities(candidate, role) {
     if (!candidate) return "";
+    if (candidate.automatic) return `<p class="prod-unit-facts">WaveSpeed выбирает модель для каждого материала. Выбор и его причина видны в этапах.</p>`;
     const caps = candidate.capabilities || {};
-    const known = [["Стартовый кадр", caps.supports_start_frame],
-      ["Конечный кадр", caps.supports_end_frame ?? candidate.start_end], ["Референсы", caps.supports_refs ?? candidate.refs],
-      ["Управление по WAV", caps.supports_audio_input], ["LoRA", caps.supports_lora]]
-      .filter(([,supported]) => typeof supported === "boolean");
-    return known.length ? `<ul class="prod-capabilities" aria-label="Возможности модели">${known.map(([label, supported]) =>
+    const choices = {
+      video: [["Стартовый кадр", caps.supports_start_frame], ["Конечный кадр", caps.supports_end_frame ?? candidate.start_end],
+        ["Референсы", caps.supports_refs ?? candidate.refs], ["Управление по WAV", caps.supports_audio_input], ["LoRA", caps.supports_lora]],
+      image: [["Референсы", caps.supports_refs ?? candidate.refs], ["LoRA", caps.supports_lora]],
+      "audio.tts": [["Ремарки к репликам", caps.supports_direction]],
+      "audio.foley": [["Звук по видео", caps.supports_video_input]],
+      "audio.lipsync": [["Готовое видео", caps.supports_video_input], ["Запись речи", caps.supports_audio_input]],
+    };
+    const known = (choices[role] || []).filter(([,supported]) => typeof supported === "boolean");
+    const frameInfo = [];
+    if (role === "video") {
+      if (Number.isFinite(caps.fps) && caps.fps > 0) frameInfo.push(`${numberFormat.format(caps.fps)} кадр/с`);
+      if (Number.isInteger(caps.frames_steps) && caps.frames_steps > 0 && Number.isInteger(caps.frames_offset)) {
+        frameInfo.push(`Число кадров с шагом ${caps.frames_steps} и сдвигом ${caps.frames_offset}`);
+      }
+    }
+    return known.length || frameInfo.length ? `<ul class="prod-capabilities" aria-label="Возможности модели">${known.map(([label, supported]) =>
       `<li data-supported="${supported}" title="${supported ? "Доступно" : "Недоступно"}">
-        ${icon(supported ? "check" : "minus", 14)}<span>${label}<span class="prod-sr-only"> · ${supported ? "доступно" : "недоступно"}</span></span></li>`).join("")}</ul>` : "";
+        ${icon(supported ? "check" : "minus", 14)}<span>${label}<span class="prod-sr-only"> · ${supported ? "доступно" : "недоступно"}</span></span></li>`).join("")}${
+      frameInfo.map(info => `<li>${esc(info)}</li>`).join("")}</ul>` : "";
   }
 
   function displayModels(ctx, catalog, root) {
+    const roles = list(catalog.roles);
     const drafts = new Map();
     if (ctx.renderedModelRoles) {
       for (const form of $$("form[data-model-role]", root)) {
         const role = ctx.renderedModelRoles.find(row => row.role === form.dataset.modelRole);
-        if (!role) continue;
+        const latest = roles.find(row => row.role === form.dataset.modelRole);
+        if (!role || !latest) continue;
+        const latestProvider = modelProvider(latest);
+        if (modelEdited(role, latestProvider, savedModel(latest, latestProvider))) continue;
         const provider = value(form, "provider"), model = value(form, "model");
-        if (provider !== modelProvider(role) || model !== (role.current?.model || "")) drafts.set(role.role, {provider, model});
+        if (modelEdited(role, provider, model)) drafts.set(role.role, {provider, model});
       }
     }
-    const roles = list(catalog.roles);
+    const catalogs = "details[data-model-catalog]";
+    const focused = document.activeElement;
+    const filter = focused?.dataset?.modelFilter;
+    const focusedRole = filter && focused.closest(catalogs)?.dataset.modelCatalog;
+    const selection = filter === "query" ? [focused.selectionStart, focused.selectionEnd] : null;
+    for (const details of $$(catalogs, root)) rememberModelCatalog(ctx, details);
+    const wangpReady = canUseWanGP(ctx);
+    const auto = wavespeedAutoPairs(roles);
+    const autoEnabled = auto && roles.every(row => !auto[row.role] || !modelEdited(row, auto[row.role].provider, auto[row.role].model));
     const text = catalog.text;
     state.textChoice = text ? {engine: text.engine, model: text.model, effort: text.effort} : null;
     root.innerHTML = `<div class="production prod-model-page"><div class="prod-section-head prod-page-head"><h2>Исполнители и модели</h2></div>
-      <div id="prod-worker">${workerPanel(ctx, catalog)}</div>${text ? textModelsBlock(text) : ""}
+      ${text ? textModelsBlock(text) : ""}
       <div class="prod-subheading">${icon("layers", 19)}<h3>Медиа</h3></div>
+      <div id="prod-worker" aria-live="polite">${workerPanel(ctx, catalog)}</div>
+      ${hardwareProfile(catalog.hardware)}
+      ${modelVersionGuide()}
+      ${auto ? `<form data-prod-form="models-auto" class="prod-actions prod-model-auto">
+        <span class="muted">WaveSpeed — платный сервис.</span>
+        ${submit(autoEnabled ? "Автоподбор для кадров и отрезков включён" : "Включить WaveSpeed Авто для кадров и отрезков",
+          autoEnabled ? " disabled" : "")}</form>` : ""}
       <div class="prod-models">${roles.map(role => {
         const draft = drafts.get(role.role);
-        return modelForm(role, draft?.provider, draft?.model);
+        return modelForm(role, draft?.provider, draft?.model, {wangpReady, catalogState: ctx.modelCatalogStates?.get(role.role)});
       }).join("")}</div></div>`;
     ctx.renderedModelRoles = roles;
+    for (const details of $$(catalogs, root)) restoreModelCatalog(ctx, details);
+    if (focusedRole) {
+      const replacement = $(`[data-model-catalog="${CSS.escape(focusedRole)}"] [data-model-filter="${CSS.escape(filter)}"]`, root);
+      replacement?.focus({preventScroll: true});
+      if (selection) replacement?.setSelectionRange(...selection);
+    }
   }
 
   const modelsVisible = (ctx) => active(ctx) && state.tab === "models";
 
   function displayWorker(ctx, pending = false) {
     const root = $("#prod-worker");
-    if (root) root.innerHTML = workerPanel(ctx, null, pending);
-    if (!needsWorkerStart(ctx.worker?.status)) $$("[data-wangp-start]").forEach(hint => hint.remove());
+    if (root) root.innerHTML = workerPanel(ctx, ctx.catalog, pending);
+  }
+
+  function replaceModelCard(form, role, provider, model) {
+    const card = form.closest("[data-model-card]");
+    const ctx = context;
+    rememberModelCatalog(ctx, $("details[data-model-catalog]", card));
+    card.outerHTML = modelForm(role, provider, model, {catalogState: ctx.modelCatalogStates?.get(role.role)});
+    restoreModelCatalog(ctx, $(`[data-model-catalog="${CSS.escape(role.role)}"]`));
+  }
+
+  function lockWanGPCards(ctx, root) {
+    for (const form of $$("form[data-model-role]", root)) {
+      const role = list(ctx.renderedModelRoles).find(row => row.role === form.dataset.modelRole);
+      if (role && value(form, "provider") === "wangp") replaceModelCard(form, role, "wangp", value(form, "model"));
+    }
   }
 
   function models(ctx = context, options) {
@@ -1590,7 +2216,7 @@ const FactoryProduction = (() => {
     const wasDisabled = button?.disabled;
     if (button) button.disabled = true;
     if (!ctx.renderedModelRoles) root.innerHTML = empty("Загружаем исполнителей и модели…");
-    let updatedWorker = false;
+    const wasReady = canUseWanGP(ctx);
     let delay = 1000;
     try {
       if (operation || probe) {
@@ -1598,20 +2224,23 @@ const FactoryProduction = (() => {
         if (!modelsVisible(ctx)) return;
         const transitioning = workerTransitions.has(ctx.worker.status);
         displayWorker(ctx, !transitioning);
-        updatedWorker = true;
+        if (wasReady && !canUseWanGP(ctx)) lockWanGPCards(ctx, root);
         if (transitioning) return;
       }
       const catalog = await loadCatalog(ctx, true);
       ctx.worker = catalog.workers?.wangp;
+      ctx.modelError = "";
       if (modelsVisible(ctx)) displayModels(ctx, catalog, root);
     } catch (error) {
       delay = 4000;
       if (!modelsVisible(ctx)) return;
+      ctx.modelError = error.message;
       if (!ctx.renderedModelRoles) {
-        root.innerHTML = `<div class="production">${emptyState("circle-alert", "Каталог недоступен", error.message)}</div>`;
+        root.innerHTML = `<div class="production">${emptyState("circle-alert", "Каталог недоступен", error.message)}
+          ${btn("refresh-models", "Обновить список", "", "sm ghost", "refresh-cw")}</div>`;
       } else {
-        if (updatedWorker) displayWorker(ctx);
-        if (!probe || !workerTransitions.has(ctx.worker?.status)) toast(error.message, true);
+        displayWorker(ctx);
+        if (wasReady) lockWanGPCards(ctx, root);
       }
     } finally {
       if (button) button.disabled = wasDisabled;
@@ -1785,7 +2414,7 @@ const FactoryProduction = (() => {
     const withAttempt = take => take && {...take, attempt: attempts.get(take.attempt_id)};
     const selected = withAttempt(history.selected);
     return `<div class="prod-compare">${comparisonCard(ctx, selected, "Выбранный дубль")}
-      ${candidates.map(take => `<article class="prod-review-card">${comparisonCard(ctx, withAttempt(take), "Новый дубль", selected, "Кандидат")}
+      ${ctx.bypass ? "" : candidates.map(take => `<article class="prod-review-card">${comparisonCard(ctx, withAttempt(take), "Новый дубль", selected, "Кандидат")}
         <form data-prod-form="decide" data-take="${esc(take.take_id)}" class="prod-decision">
         ${field("reason", "Примечание или причина отклонения", "")}
         <div class="prod-actions">
@@ -1794,9 +2423,9 @@ const FactoryProduction = (() => {
           <button type="submit" class="btn sm danger" value="reject">Отклонить</button>
         </div></form></article>`).join("")}</div>
       ${archive.length ? `<details class="prod-case">${disclosure(`Прежние дубли · ${archive.length}`, "history")}
-        <div class="prod-compare">${archive.map(take => comparisonCard(ctx, withAttempt(take), "Прежний дубль", selected)).join("")}</div></details>` : ""}
+        <div class="prod-compare">${archive.map(take => comparisonCard(ctx, withAttempt(take), "Прежний дубль", ctx.bypass ? null : selected)).join("")}</div></details>` : ""}
       ${errors(unit?.problems)}
-      ${oldTake(history) && (unit?.input_sha || list(history.migration_choices).length)
+      ${!ctx.bypass && oldTake(history) && (unit?.input_sha || list(history.migration_choices).length)
         ? `<form data-prod-form="legacy" class="prod-case"><p>Сверьте этот файл с текущим планом перед подтверждением.</p>
         ${list(history.migration_choices).length ? select("target_id", "Совпадающий ID материала",
           [{id: "", label: "Выберите соответствие"}, ...history.migration_choices.map(id => ({id, label: id}))], "", "required") : ""}
@@ -1807,7 +2436,7 @@ const FactoryProduction = (() => {
           <label class="fld"><span>Изображение, MP4 или звук до 47 МиБ</span>
            <input name="file" type="file" accept="image/png,image/jpeg,image/webp,video/mp4,audio/wav,audio/mpeg,.wav,.mp3" required></label>
           <p class="muted">Файлы большего размера можно импортировать через <code>scripts/production_control.py</code>.</p>
-          ${submit("Загрузить для приёмки")}</form>
+          ${submit(ctx.bypass ? "Загрузить файл" : "Загрузить для приёмки")}</form>
         ${history.selected ? `<form data-prod-form="reshoot" class="prod-case"><h4>Ещё дубль</h4>
           ${field("reason", "Причина пересъёмки", history.reshoot?.reason)}${submit("Запланировать дубль")}</form>` : ""}</div>` : ""}
       ${attemptRows.length ? `<details class="prod-case" ${attemptRows.some(a => a.status === "unknown" ||
@@ -1831,7 +2460,7 @@ const FactoryProduction = (() => {
       throw new Error("План изменился при открытии истории. Откройте её заново");
     const unit = list(plan?.units).find(unit => unit.item_id === item);
     const material = unit && episode === ctx.episode ? materialInfo(ctx, unit).title : item;
-    dialog(ctx, `Дубли · ${material}`, "Сравните выбранный файл с кандидатом и проверьте версии входов.",
+    dialog(ctx, `Дубли · ${material}`, ctx.bypass ? "" : "Сравните выбранный файл с кандидатом и проверьте версии входов.",
       historyBody(ctx, history, unit), {item, episode, history, unit, plan}, true);
   }
 
@@ -1953,14 +2582,29 @@ const FactoryProduction = (() => {
 
   async function handleSubmit(form, submitter) {
     const action = form.dataset.prodForm;
-    if (action === "model") {
+    if (action === "model" || action === "models-auto") {
       const ctx = context;
       if (!ctx || !active(ctx)) return;
-      const provider = value(form, "provider");
-      if (!provider) throw new Error("Выберите исполнителя");
-      const model = value(form, "model") || null;
-      await post("/api/models", {project: ctx.project, models: {[form.dataset.modelRole]: {provider, model}}});
-      if (active(ctx)) { toast("Пара сохранена"); await loadProject(); }
+      const roles = list(ctx.catalog?.roles);
+      let changes;
+      if (action === "models-auto") {
+        changes = wavespeedAutoPairs(roles);
+        if (!changes) throw new Error("Автоподбор WaveSpeed недоступен для кадров или отрезков");
+      } else {
+        const provider = value(form, "provider");
+        if (!provider) throw new Error("Выберите исполнителя");
+        const model = value(form, "model");
+        const role = roles.find(row => row.role === form.dataset.modelRole);
+        if (!canSaveModel(role, provider, model, canUseWanGP(ctx))) throw new Error("Выберите готовую модель для этого исполнителя");
+        const pair = {provider, model: model || null};
+        if (!modelEdited(role, provider, model) && role.current?.tier) pair.tier = role.current.tier;
+        changes = {[role.role]: pair};
+      }
+      await post("/api/models", {project: ctx.project, models: changes});
+      if (active(ctx)) {
+        toast(action === "models-auto" ? "Автоподбор включён для кадров и отрезков" : "Пара сохранена");
+        await loadProject();
+      }
       return;
     }
     if (action === "settings") {
@@ -1977,28 +2621,20 @@ const FactoryProduction = (() => {
     if (!activeDialog(data)) throw new Error("Проект или серия изменились. Откройте форму заново");
     const ctx = data.ctx;
     if (action === "launch") {
-      if (!data.estimates || !data.canLaunch) return;
-      if (data.scope.mode !== ctx.mode || data.scope.bypass_permission !== (ctx.mode === "full" && ctx.overview.bypass_permission === true))
-        throw new Error("Настройки запуска изменились. Откройте смету снова");
-      if (data.canChoose && checkedValues(form, "run-episode").sort().join() !== [...data.episodes].sort().join())
-        throw new Error("Пересчитайте смету для выбранных серий");
-      const approvals = permitChoices(form, data.options);
+      if (data.scope.mode !== ctx.mode || data.scope.bypass_permission !== ctx.bypass)
+        throw new Error("Настройки запуска изменились. Откройте форму снова");
+      const episodes = data.canChoose ? checkedValues(form, "run-episode") : data.episodes;
+      if (!episodes.length) throw new Error("Выберите хотя бы одну серию");
+      if (data.permissions && (!data.snapshots || episodes.length !== data.episodes.length ||
+          episodes.some(episode => !Object.hasOwn(data.snapshots, episode))))
+        throw new Error("Дождитесь загрузки разрешений для выбранных серий");
+      const approvals = data.permissions ? permitChoices(form, data.options) : [];
+      if (data.permissions && !approvals.length) throw new Error("Выберите внешние операции и входы");
       const limit = optionalNumber(form, "limit_usd");
       if (approvals.length && (limit === null || !Number.isFinite(limit) || limit < 0))
         throw new Error("Укажите лимит внешних работ в USD");
-      const payload = launchPayload(ctx, data.scope, data.estimates, approvals, limit);
-      showMessage("Подтверждаем запуск…");
-      const response = await post("/api/production/run", payload);
-      if (context?.project === ctx.project) {
-        const current = context;
-        current.runRequest = {};
-        setRun(current, response.run);
-        current.selectedStep = "";
-        if (activeDialog(data)) closeDialog();
-        clearTimeout(poll);
-        poll = setTimeout(() => checkRun(current), 500);
-      }
-      if (response.task) trackTask(response.task);
+      showMessage("Запускаем…");
+      await startRun(ctx, data.scope, episodes, {owner: data, approvals, limit});
     } else if (action === "scene") await edit(data, data.scope, data.row.id, readScene(data, form));
     else if (action === "sound") await edit(data, "segment", data.row.id, {sound: readSound(data, form)});
     else if (action === "voice-line") {
@@ -2013,7 +2649,7 @@ const FactoryProduction = (() => {
     } else if (action === "character") await edit(data, "character", data.id, {
       name: value(form, "name"), appearance: value(form, "appearance"), approved: enabled(form, "approved"), loras: readLoras(data, form)});
     else if (action === "decide") {
-      if (!submitter?.value) return;
+      if (ctx.bypass || !submitter?.value) return;
       const take = list(data.history.candidates).find(row => row.take_id === form.dataset.take);
       await send(ctx, "decide", {episode: data.episode, ...decisionPayload(data.item, take, submitter.value, value(form, "reason"))});
       toast("Решение сохранено");
@@ -2031,9 +2667,10 @@ const FactoryProduction = (() => {
       if (!Number.isInteger(data.history.selection_revision)) throw new Error("Обновите данные приёмки");
       await send(ctx, "import", {episode: data.episode, item_id: data.item, input_sha: data.unit.input_sha,
         selection_revision: data.history.selection_revision, name: file.name, data: encoded});
-      toast("Кандидат добавлен в приёмку");
+      toast(ctx.bypass ? "Файл добавлен для автоматической приёмки" : "Кандидат добавлен в приёмку");
       await refreshHistory(data);
     } else if (action === "legacy") {
+      if (ctx.bypass) return;
       const target = value(form, "target_id");
       const current = list(data.plan?.units).find(unit => unit.item_id === (target || data.item));
       if (!current?.input_sha) throw new Error("Сначала примите входы этого материала для текущего плана");
@@ -2136,15 +2773,14 @@ const FactoryProduction = (() => {
       openTextRequest();
     } else if (action === "artifact") await showArtifact(button.dataset.file, artifactTitle(button.dataset.file));
     else if (action === "report") await showFactCheckReport();
-    else if (action === "estimate") {
-      const {item, stageId, modeId, episodeId} = button.dataset;
-      const viewOnly = Object.hasOwn(button.dataset, "viewOnly");
-      await launch({mode: modeId, item_id: item, stage: stageId}, episodeId || ctx.episode, viewOnly);
-    } else if (action === "estimate-episodes") {
-      const selected = checkedValues(form, "run-episode");
-      if (!activeDialog(data) || running(ctx)) return;
-      if (!selected.length) throw new Error("Выберите хотя бы одну серию");
-      await loadEstimate(ctx, data.scope, selected);
+    else if (action === "estimate") await showEstimate(ctx, button.dataset.episodeId || ctx.episode);
+    else if (["run", "run-episodes", "run-permissions"].includes(action)) {
+      const {item, stageId, episodeId} = button.dataset;
+      const selection = {item_id: item, stage: stageId};
+      const episode = episodeId || ctx.episode;
+      if (action === "run") await launch(selection, episode);
+      else if (ctx.mode === "full" || ctx.mode === "checkpoints" && action === "run-permissions")
+        await openRunForm(ctx, runScope(ctx, selection), episode, action === "run-permissions");
     } else if (action === "cancel-task") await stopTask(ctx);
     else if (action === "cancel-run" && !ctx.stopRequest && (ctx.run?.status === "active" || canFinishStop(ctx))) {
       const finishing = canFinishStop(ctx);
@@ -2176,6 +2812,7 @@ const FactoryProduction = (() => {
       else row.nextElementSibling?.after(row);
     } else if (action === "audio-preview") await audioPreview(ctx);
     else if (action === "accept-candidate") {
+      if (ctx.bypass) return;
       const {unit, take} = ctx.inlineReview || {};
       if (!unit || take?.take_id !== button.dataset.take || unit.item_id !== button.dataset.item) return;
       await send(ctx, "decide", decisionPayload(unit.item_id, take, "accept", ""));
@@ -2190,7 +2827,7 @@ const FactoryProduction = (() => {
       const row = readProfile(ctx, form);
       if ($$("[data-queue-row]", form).some(node => {
         const previous = data.queue[Number(node.dataset.index)];
-        return previous.engine === row.engine && previous.profile_id === row.profile_id;
+        return voiceProvider(previous) === row.provider && previous.engine === row.engine && previous.profile_id === row.profile_id;
       })) throw new Error("Этот профиль уже в очереди");
       $("[data-queue-rows]", form).insertAdjacentHTML("beforeend", queueRow(row, data.queue.push(row) - 1));
     } else if (action === "character") characterDialog(ctx, button.dataset.key);
@@ -2210,7 +2847,9 @@ const FactoryProduction = (() => {
     else if (action === "worker") await models(ctx, {operation: button.dataset.operation});
     else if (action === "model-reset") {
       const role = list(ctx.catalog?.roles).find(role => role.role === form.dataset.modelRole);
-      form.closest("[data-model-card]").outerHTML = modelForm(role);
+      if (!role) return;
+      replaceModelCard(form, role);
+      $(`[data-model-card="${CSS.escape(role.role)}"] select[name="provider"]`)?.focus();
     } else if (action === "restore") {
       const build = list(ctx.builds).find(row => row.build_id === button.dataset.build);
       dialog(ctx, "Вернуться к сборке?", "Будут восстановлены план, выбранные дубли и настройки монтажа этой серии.",
@@ -2241,7 +2880,7 @@ const FactoryProduction = (() => {
     const ctx = context;
     if (!ctx || !active(ctx) || form.dataset.busy || button?.disabled || running(ctx)) return;
     const action = form.dataset.prodForm;
-    const launching = action === "launch" && activeDialog(dialogData) && dialogData.canLaunch;
+    const launching = action === "launch" && activeDialog(dialogData);
     const release = beginProjectAction(ctx.project, launching
       ? {kind: "production", stage: dialogData.scope.stage || ctx.workflow.focus?.id, episode: ctx.episode} : {});
     if (!release) return;
@@ -2260,7 +2899,7 @@ const FactoryProduction = (() => {
     if (pendingButtons.has(button)) return;
     const ctx = context;
     const action = button.dataset.prod;
-    const write = writeActions.has(action) || action === "estimate" && !Object.hasOwn(button.dataset, "viewOnly");
+    const write = writeActions.has(action);
     if (ctx && write && running(ctx)) return;
     const release = immediateWrites.has(action) && ctx
       ? beginProjectAction(ctx.project, action === "audio-preview" ? {kind: "audio_preview", stage: "audio", episode: ctx.episode} : {}) : null;
@@ -2284,31 +2923,66 @@ const FactoryProduction = (() => {
     }
   });
 
-  document.addEventListener("change", event => {
+  document.addEventListener("input", event => {
+    if (event.target.dataset?.modelFilter === "query") filterModelCatalog(event.target);
+  });
+
+  document.addEventListener("change", async event => {
     const control = event.target;
+    if (["fit", "grade"].includes(control.dataset?.modelFilter)) {
+      filterModelCatalog(control);
+      return;
+    }
+    if (control.name === "run-episode" && activeDialog(dialogData)) {
+      const owner = dialogData;
+      const estimate = control.closest("[data-estimate-series]");
+      if (estimate && owner.estimate) return loadEstimate(owner, checkedValues(estimate, "run-episode"));
+      const launch = control.closest('form[data-prod-form="launch"]');
+      if (launch && owner.permissions) return loadPermissions(owner, checkedValues(launch, "run-episode"));
+      return;
+    }
     const form = control.closest("form[data-prod-form]");
     if (!form) return;
     const name = control.name;
     if (name === "provider" && form.dataset.prodForm === "model") {
       const role = list(context?.catalog?.roles).find(role => role.role === form.dataset.modelRole);
-      form.closest("[data-model-card]").outerHTML = modelForm(role, control.value, "");
-      $(`[data-model-card="${CSS.escape(role.role)}"] select[name="model"]`)?.focus();
+      if (!role) return;
+      replaceModelCard(form, role, control.value, "");
+      const cardSelector = `[data-model-card="${CSS.escape(role.role)}"]`;
+      const focus = $(`${cardSelector} select[name="model"]:enabled`) || $(`${cardSelector} select[name="provider"]`);
+      focus?.focus();
     } else if (name === "model" && form.dataset.prodForm === "model") {
       const role = list(context?.catalog?.roles).find(role => role.role === form.dataset.modelRole);
+      if (!role) return;
       const provider = value(form, "provider");
-      const candidate = list(role?.candidates).find(row => row.provider === provider && row.model === control.value);
-      const selection = $("[data-model-selection]", form);
-      control.title = control.value ? `${providerName(provider)} · ${control.selectedOptions[0].textContent}` : "";
-      selection.textContent = control.title;
-      selection.hidden = !control.title;
-      $("[data-capabilities]", form).innerHTML = modelCapabilities(candidate);
-    } else if (name === "profile_id") {
-      const profile = list(context?.catalog?.voices?.profiles).find(row => (row.profile_id || row.id) === control.value);
-      const revision = form.elements.namedItem("revision");
-      revision.readOnly = profile?.revision != null;
-      revision.value = profile?.revision ?? ((profile?.profile_id || profile?.id) === dialogData?.saved?.profile_id
-        ? dialogData?.saved?.revision ?? "1" : "1");
-      $("[data-revision-hint]", form).hidden = revision.readOnly;
+      const edited = modelEdited(role, provider, control.value);
+      const canSave = canSaveModel(role, provider, control.value, canUseWanGP(context));
+      control.title = control.value ? control.selectedOptions[0]?.textContent || "" : "";
+      $("[data-model-selection]", form).hidden = !edited;
+      $("button[data-prod='model-reset']", form).disabled = !edited;
+      const submitter = $("button[type='submit']", form);
+      submitter.disabled = !canSave;
+      submitter.textContent = modelSubmitLabel(role, provider, edited, canSave);
+      $("[data-model-profile]", form).innerHTML = selectedModelProfiles(role, provider, control.value);
+      $("[data-capabilities]", form).innerHTML = modelCapabilities(modelCandidate(role, provider, control.value), role.role);
+    } else if (["engine", "profile_id"].includes(name) && ["profile", "queue"].includes(form.dataset.prodForm) && activeDialog(dialogData)) {
+      const {ctx, saved = {}} = dialogData;
+      if (name === "engine") {
+        const fields = $("[data-voice-fields]", form);
+        fields.innerHTML = voiceFields(ctx, saved, form.dataset.prodForm === "profile", control.value);
+        $('select[name="engine"]', fields)?.focus();
+      } else {
+        const key = value(form, "engine");
+        const engine = voiceEngines(ctx, saved).find(row => voiceEngineKey(row.provider, row.id) === key);
+        const profile = voiceProfiles(ctx, engine).find(row => profileId(row) === control.value);
+        const wangp = engine?.provider === "wangp";
+        const serverRevision = wangp ? engine.version : profile?.revision;
+        const original = saved.profile_id === control.value && voiceEngineKey(voiceProvider(saved), saved.engine) === key;
+        const revision = form.elements.namedItem("revision");
+        revision.readOnly = wangp || serverRevision != null;
+        revision.value = serverRevision ?? (original ? saved.revision ?? "1" : "1");
+        $("[data-revision-hint]", form).hidden = revision.readOnly;
+      }
     } else if (name === "camera") {
       const saved = control.value === dialogData.row.camera?.id ? dialogData.row.camera : {};
       $("[data-camera-fields]", form).innerHTML = cameraFields(saved, dialogData.scope === "frame", control.value);
@@ -2319,11 +2993,10 @@ const FactoryProduction = (() => {
       const captions = $("[data-caption-fields]", form);
       captions.hidden = captions.disabled = control.value !== "confirmed";
     } else if (name === "speaker_id") $("[data-crosscut]", form).hidden = control.value !== "narrator";
-    else if (name === "run-episode" && activeDialog(dialogData)) invalidateEstimate(dialogData, "Пересчитайте смету для выбранных серий");
     else if (control.matches("[data-grant]")) $("[data-grant-fields]", control.closest("fieldset")).hidden = !control.checked;
   });
 
   return {mount, unmount, navigation, launch, models, voices, syncActivity, taskChanged,
     probeRun: () => { if (context) return checkRun(context); },
-    mediaUrl, modelForm, launchPayload, soundChoice, decisionPayload};
+    mediaUrl, modelForm, soundChoice, decisionPayload};
 })();

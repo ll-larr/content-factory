@@ -9,19 +9,21 @@ from uuid import uuid4
 
 from factory.providers.base import ProviderError, ProviderJobFailed
 from factory.providers.local_jobs import LocalJobs
-from factory.providers.local_state import (LockBusy, PENDING, StateError, attempt_key, digest, lock_file,
+from factory.providers.local_state import (PENDING, StateError, attempt_key, digest, lock_file, lock_is_held,
                                            private_directory, read_record, state_directory, write_record)
-from factory.providers.wangp_request import recover_record, result_source, RequestError
+from factory.providers.wangp_request import TEXT_AUDIO_ROLES, RequestError, recover_record, result_source
 
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "wangp_worker.py"
 _PARAMS = {"prompt", "resolution", "width", "height", "aspect_ratio", "duration", "fps", "num_frames",
            "start_frame", "end_frame", "refs", "video", "audio", "audio_offset", "lora"}
+_AUDIO_PARAMS = {"input", "instructions", "voice", "response_format", "negative_prompt", "seed", "tier"}
 
 
 def _request_unit(unit: dict) -> dict:
     work = {key: unit.get(key) for key in ("item_id", "kind", "role", "model", "version", "input_sha")}
-    work["params"] = {key: value for key, value in (unit.get("params") or {}).items() if key in _PARAMS}
+    allowed = _PARAMS | _AUDIO_PARAMS if work["role"] in TEXT_AUDIO_ROLES else _PARAMS
+    work["params"] = {key: value for key, value in (unit.get("params") or {}).items() if key in allowed}
     return work
 
 
@@ -43,13 +45,7 @@ class WanGPProvider(LocalJobs):
         super().__init__(state or state_directory(self.name))
 
     def _active(self) -> bool:
-        if not (self.state / "worker.lock").is_file():
-            return False
-        try:
-            with lock_file(self.state / "worker.lock", timeout=0):
-                return False
-        except LockBusy:
-            return True
+        return lock_is_held(self.state / "worker.lock")
 
     def worker_status(self) -> dict:
         status = read_record(self.state / "worker.json") or {}
@@ -158,8 +154,12 @@ class WanGPProvider(LocalJobs):
         """Проверяет выбранный режим по плану до появления зависимых файлов."""
         work = _request_unit(unit)
         work["pending_media"] = {field: len(items) for field, items in pending_media.items()}
-        if unit.get("role") == "lipsync" and pending_media.get("video") and not work["params"].get("video"):
-            work["params"].update(unit.get("planned_video") or {})
+        if pending_media.get("video") and not work["params"].get("video"):
+            planned = unit.get("planned_video") or {}
+            if work["role"] == "lipsync":
+                work["params"].update(planned)
+            elif work["role"] == "foley" and "duration" in planned:
+                work["params"].setdefault("duration", planned["duration"])
         try:
             self._rpc("prepare", unit=work, attempt_id="preflight")
         except (ProviderError, StateError) as exc:
@@ -167,7 +167,9 @@ class WanGPProvider(LocalJobs):
         return []
 
     def preflight_problems(self, model: str, params: dict) -> list[str]:
-        role = params.get("role") or ("video" if "start_frame" in params else "image")
+        role = params.get("role")
+        if not role:
+            role = "tts" if "input" in params else "video" if "start_frame" in params else "image"
         return self.prepare({"role": role, "model": model, "params": params}, "preflight")["problems"]
 
     def submit(self, model: str, params: dict) -> str:
@@ -200,10 +202,14 @@ class WanGPProvider(LocalJobs):
             raise ProviderError("Не удалось записать попытку в локальный журнал WanGP") from exc
 
     def _orphan_result(self, record: Path, attempt: str, extension: str) -> bool:
-        for suffix in (".png", ".jpg", ".jpeg", ".webp", ".mp4"):
+        for suffix in (".png", ".jpg", ".jpeg", ".webp", ".mp4", ".wav"):
             if record.with_suffix(suffix).exists():
                 return True
-        for file in (self.state / "media").glob(f"cf-{attempt}*.*"):
+        media = self.state / "media"
+        if (any(os.path.lexists(media / f"cf-{attempt}_post.{ext}") for ext in ("mp4", "mov", "mkv"))
+                or os.path.lexists(self.state / "foley" / f"cf-{attempt}_post.mp4")):
+            return True
+        for file in media.glob(f"cf-{attempt}*.*"):
             try:
                 result_source(self.state, file, attempt, extension)
             except RequestError:
@@ -228,7 +234,8 @@ class WanGPProvider(LocalJobs):
 
     def job_status_snapshot(self, job_id: str) -> dict | None:
         record = self._record(job_id)
-        if record is not None and record["status"] in PENDING and not self._active():
+        status = record.get("status") if record is not None else None
+        if isinstance(status, str) and status in PENDING and not self._active():
             record = recover_record(self.state, self._record_path(job_id), record)
         return self._public(record) if record is not None else None
 

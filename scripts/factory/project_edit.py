@@ -20,7 +20,7 @@ from factory.manifest import Manifest, ManifestConflict
 from factory.project import (DEFAULT_PROVIDER_BY_TYPE, DEFAULT_RETENTION_MODE, FORMAT_ASPECT, LANGUAGES,
                              Project, checked_retention_mode, load_project, normalize_format, type_for,
                              unconfigured_models)
-from factory.providers.local_state import LockBusy, lock_file
+from factory.providers.local_state import LockBusy, lock_file, lock_is_held
 from factory.safety import inside, is_safe_name
 
 MAX_EPISODES = 200
@@ -33,6 +33,8 @@ _STORY_FIELDS = {"theme", "genre", "format", "language", "audience", "episode_du
 _DELETE_PREFIX = ".project-delete-"
 _DELETE_DIRECTORY = re.compile(r"\.project-delete-[a-z0-9_]+")
 _DELETE_RETRY_DELAYS = (0.05, 0.15)
+_GENERATION_BUSY = "В проекте идёт генерация. Дождитесь её окончания или остановите её."
+_DRIVER_LOCK = re.compile(r"(?:[0-9a-f]{64}|[0-9a-f]{32}\.batch)\.lock")
 _WINDOWS_BUSY = {5, 32, 33}  # Access denied, sharing violation, lock violation.
 _REPARSE_NAME_SURROGATE = 0x20000000
 
@@ -219,14 +221,71 @@ def edit_form(projects_root: Path | str, key: str, knowledge_dir) -> dict:
     return {"project": key, "revision": revision, "fields": _form(project, key)}
 
 
-def deletion_info(projects_root: Path | str, key: str) -> dict:
-    directory = _project_dir(Path(projects_root).resolve(), key)
+def _deletion_target(directory: Path, key: str) -> dict:
     contents, revision = _snapshot(directory)
     try:
         title = _title(_raw_brief(contents), key)
     except BriefError:
         title = key
     return {"project": key, "revision": revision, "name": title}
+
+
+def deletion_info(projects_root: Path | str, key: str, *, task_busy: bool = False) -> dict:
+    directory = _project_dir(Path(projects_root).resolve(), key)
+    target = _deletion_target(directory, key)
+    busy = task_busy or _generation_is_active(directory)
+    return {**target, "busy": busy, "reason": _GENERATION_BUSY if busy else None}
+
+
+def _record(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _generation_attempts(directory: Path) -> list[dict]:
+    path = directory / "manifest.json"
+    try:
+        if path.resolve() != path:
+            raise BriefError("Манифест должен находиться внутри проекта")
+    except RuntimeError:
+        raise BriefError("Манифест должен находиться внутри проекта") from None
+    try:
+        data = _record(json.loads(path.read_bytes()))
+    except (OSError, ValueError):
+        return []  # Фоновую задачу нельзя подтвердить по недоступному манифесту.
+    return [attempt for unit in _record(data.get("units")).values()
+            for attempt in _record(_record(unit).get("attempts")).values()
+            if isinstance(attempt, dict) and attempt.get("status") in
+            ("queued", "running", "cancel_requested", "unknown")]
+
+
+def _generation_lock_held(path: Path) -> bool:
+    try:
+        return path.resolve() == path and path.is_file() and lock_is_held(path)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _driver_is_active(directory: Path) -> bool:
+    locks = directory / ".production-runs"
+    try:
+        return locks.resolve() == locks and any(_DRIVER_LOCK.fullmatch(path.name) and _generation_lock_held(path)
+                                               for path in locks.glob("*.lock"))
+    except (OSError, RuntimeError):
+        return False
+
+
+def _generation_is_active(directory: Path) -> bool:
+    from factory import production
+
+    if _driver_is_active(directory):
+        return True
+    attempts = _generation_attempts(directory)
+    for attempt in attempts:
+        attempt_id = attempt.get("attempt_id")
+        if (isinstance(attempt_id, str) and re.fullmatch(r"[0-9a-f]{32}", attempt_id)
+                and _generation_lock_held(directory / "attempt_media" / attempt_id / "dispatch.lock")):
+            return True
+    return production.active_provider_job(attempts) or _driver_is_active(directory)
 
 
 def check_no_active_run(manifest: Manifest) -> None:
@@ -456,8 +515,7 @@ def delete(projects_root: Path | str, key: str, *, confirm: str, revision: str |
         _check_delete_directory(root, root_info)
         directory = _project_dir(root, key)
         directory_info = _check_delete_directory(directory)
-        check_idle(_manifest(directory))
-        current = deletion_info(root, key)
+        current = _deletion_target(directory, key)
         if revision is not None and revision != current["revision"]:
             raise ManifestConflict("Бриф изменился. Откройте подтверждение удаления заново.")
         if confirm != current["name"]:
@@ -476,8 +534,11 @@ def delete(projects_root: Path | str, key: str, *, confirm: str, revision: str |
         def move_project() -> None:
             check_temporary()
             _check_delete_directory(directory, directory_info)
-            check_idle(_manifest(directory))
-            if deletion_info(root, key)["revision"] != current["revision"]:
+            if _generation_is_active(directory):
+                raise ManifestConflict(_GENERATION_BUSY)
+            check_temporary()
+            _check_delete_directory(directory, directory_info)
+            if _deletion_target(_project_dir(root, key), key)["revision"] != current["revision"]:
                 raise ManifestConflict("Бриф изменился. Откройте подтверждение удаления заново.")
             if target.exists(follow_symlinks=False):
                 raise BriefError("Служебная папка удаления уже занята.")

@@ -101,6 +101,18 @@ def _finish(runner, task):
     return runner.current()
 
 
+@pytest.mark.parametrize(("project_format", "aspect", "size"), [
+    ("wide_16x9", "16:9", (832, 468)), ("shorts_9x16", "9:16", (468, 832)),
+])
+def test_timeline_480p_keeps_even_dimensions_and_exact_aspect(project, project_format, aspect, size):
+    brief = project / "project.json"
+    data = {**json.loads(brief.read_bytes()), "format": project_format, "resolution": "480p"}
+    brief.write_text(json.dumps(data), encoding="utf-8")
+    assert timeline.Timeline(project, "ep01").view()["format"] == {
+        "aspect": aspect, "width": size[0], "height": size[1], "fps": timeline.FPS,
+    }
+
+
 @pytest.mark.parametrize(("project_format", "width", "height"), [("wide_16x9", 320, 180), ("shorts_9x16", 180, 320)])
 def test_timeline_builds_ordered_stills_without_script(project, tmp_path, monkeypatch, still,
                                                         project_format, width, height):

@@ -14,11 +14,13 @@ from pathlib import Path
 from factory import production, takes
 from factory.audio_plan import load_audio_plan
 from factory.manifest import Manifest, ManifestError
-from factory.models import ModelError
+from factory.models import ModelError, all_cards
 from factory.preprod import episode_ref_ids
-from factory.project import ProjectError, load_project
+from factory.project import ProjectError, WAVESPEED_AUTO_MODELS, load_project
 from factory.providers import get_provider
 from factory.providers.base import ProviderError
+from factory.providers.wavespeed import WaveSpeedProvider
+from factory.scene_models import choose_scene_model, with_pending_media
 from factory.shots import ShotsError, load_shots, stills_mode
 
 KNOWLEDGE_DIR = Path("knowledge")
@@ -98,14 +100,9 @@ def forecast(project_dir: Path | str,
             f"отрезок {project.segment_seconds} с, по кадру на отрезок")
 
     if frames:
-        _add_row(rows, problems, "storyboard", frames, lambda: _unit(
-            project.image_provider, project.image_model, knowledge_dir,
-            {"resolution": project.resolution, "tier": project.image_tier}))
+        _forecast_visual(rows, problems, assumptions, project, knowledge_dir, "image", "storyboard", frames)
     if segments:
-        _add_row(rows, problems, "segments", segments, lambda: _unit(
-            project.video_provider, project.video_model, knowledge_dir,
-            {"resolution": project.resolution, "tier": project.video_tier,
-             "duration": project.segment_seconds}))
+        _forecast_visual(rows, problems, assumptions, project, knowledge_dir, "video", "segments", segments)
 
     lines = _ceil_div(seconds, FORECAST_LINE_SECONDS) * episodes
     _add_row(rows, problems, "voice_lines", lines, lambda: _unit(
@@ -125,6 +122,35 @@ def _unit(provider_name: str, model: str, knowledge_dir, params: dict) -> float:
     if not model:
         raise EstimateError("выберите модель для оценки")
     return get_provider(provider_name, knowledge_dir).estimate(model, params)
+
+
+def _forecast_visual(rows, problems, assumptions, project, knowledge_dir, role, stage, count) -> None:
+    model = getattr(project, f"{role}_model")
+    provider = getattr(project, f"{role}_provider")
+    params = {"resolution": project.resolution, "tier": getattr(project, f"{role}_tier")}
+    if role == "video":
+        params["duration"] = project.segment_seconds
+    if model != WAVESPEED_AUTO_MODELS[role]:
+        _add_row(rows, problems, stage, count, lambda: _unit(provider, model, knowledge_dir, params))
+        return
+
+    cards = {card["id"]: card for card in all_cards(Path(knowledge_dir))
+             if "wavespeed" in (card.get("providers") or {})}
+    params["aspect_ratio"] = project.aspect
+    if role == "video":
+        params = with_pending_media(params, {"start_frame": ["forecast"]})
+    selection = choose_scene_model(WaveSpeedProvider(knowledge_dir), lambda _, name: cards.get(name, {}),
+                                   role, project, params)
+    if selection.card is None:
+        problems.append(f"{stage}: {selection.problem}")
+        return
+    model = selection.card["id"]
+    label = selection.card.get("display_name") or model
+    stage_label = "кадров" if role == "image" else "отрезков"
+    assumptions.append(f"Для прогноза {stage_label} использована {label}. Автоподбор уточнит модель по каждой сцене.")
+    _add_row(rows, problems, stage, count, lambda: _unit(provider, model, knowledge_dir, params))
+    if rows and rows[-1]["stage"] == stage:
+        rows[-1].update(provider=provider, model=model)
 
 
 def _add_row(rows: list[dict], problems: list[str], stage: str, count: int,
@@ -259,6 +285,8 @@ def _production_estimate(project_dir: Path, episode: str, *, counted_refs: set[s
         row = rows.setdefault(key, {"stage": stage, "provider": item["provider"], "model": item["model"],
                                     "count": 0, "cost": 0.0, "ready_cost": 0.0, "unknown_price": 0, "waiting": 0,
                                     "execution": item["execution"]})
+        if item.get("model_label"):
+            row["model_label"] = item["model_label"]
         problems.extend(f"{item['item_id']}: {problem}" for problem in item["problems"])
         if item["status"] not in {"queued", "running", "unknown", "cancel_requested"}:
             row["count"] += 1

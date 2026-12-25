@@ -4,6 +4,7 @@ import io
 import json
 import shutil
 import wave
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, Thread
 
@@ -172,6 +173,77 @@ def test_ac04_and_ac06_lost_receipt_retry_download_and_cost_are_idempotent(work)
     assert Manifest(root / "manifest.json").credits_total() == 1
 
 
+def test_run_reservations_use_publication_time_for_completed_attempts(work, monkeypatch):
+    root, _, _, _, cloud, _ = work
+    timestamp = "2026-12-24T09:00:00+00:00"
+    monkeypatch.setattr(takes, "_now", lambda: timestamp)
+    run_id = _run(root)
+    attempt = production.execute_unit(root, EP, MUSIC, run_id, wait=False)
+    reservation, = production.get_run(root, run_id)["reservations"]
+    assert reservation["stage"] == "audio" and reservation["episode"] == EP
+    assert reservation["started_at"] == reservation["updated_at"] == timestamp
+    assert reservation["status"] == "running" and reservation["finished_at"] is None
+
+    timestamp = "2026-12-24T09:03:00+00:00"
+    published = production.reconcile_attempt(root, EP, MUSIC, attempt["attempt_id"])
+    assert published["status"] == "published"
+    assert published["take"]["created_at"] == timestamp
+    published_at = timestamp
+
+    timestamp = "2026-12-24T10:00:00+00:00"
+    production.resolve_unknown(root, EP, MUSIC, attempt["attempt_id"], outcome="cost_confirmed", actual_cost_usd=1)
+    monkeypatch.setattr(production, "build_plan", lambda *args, **kwargs: pytest.fail("Опрос прогона прочитал план"))
+    reservation, = production.get_run(root, run_id)["reservations"]
+    assert reservation["started_at"] == "2026-12-24T09:00:00+00:00"
+    assert reservation["updated_at"] == timestamp
+    assert reservation["finished_at"] == published_at
+
+
+def test_active_reservations_average_recent_matching_history_without_a_plan(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 24, 10, tzinfo=timezone.utc)
+    units = {}
+
+    def record(key, *, unit="ep01/storyboard/intro", kind="frame", status="published", run_id="previous",
+               episode=EP, provider="wavespeed", model="fixture", size=(832, 480), finished=now, duration=500, started=None):
+        entry = units.setdefault(unit, {"kind": kind, "attempts": {}, "takes": {}})
+        take_id = f"take-{key}"
+        start = started or (finished - timedelta(seconds=duration)).isoformat()
+        attempt = {"attempt_id": key, "item_id": unit, "run_id": run_id, "episode": episode, "provider": provider,
+                   "model": model, "status": status, "credits_spent": 0, "take_id": take_id, "started_at": start}
+        if size is not None:
+            attempt["media_constraints"] = {"width": size[0], "height": size[1]}
+        entry["attempts"][key] = attempt
+        entry["takes"][take_id] = {"created_at": finished.isoformat()}
+
+    for number in (12, 2, 9, 3, 4, 5, 6, 1, 8, 7, 11, 10):
+        record(f"history-{number}", finished=now - timedelta(minutes=13 - number), duration=number * 10)
+    record("other-episode", episode="ep02")
+    record("other-provider", provider="runware")
+    record("other-model", model="different")
+    record("other-stage", unit="ep01/segments/intro", kind="segment")
+    record("older-resolution", size=(1280, 720))
+    record("missing-resolution", size=None, duration=30)
+    record("current-run", run_id="current")
+    record("failed", status="failed")
+    record("bad-timestamp", started="invalid")
+    record("zero-time", duration=0)
+    record("negative-time", duration=-5)
+    record("unrelated", model="other-current-model", status="running", run_id="current")
+    record("live", status="running", run_id="current")
+    record("queued", status="queued", run_id="current")
+    record("submitted", status="submitted", run_id="current")
+    record("unknown-resolution", size=None, status="running", run_id="current")
+    run = {"run_id": "current", "status": "active", "limit_usd": 0}
+    _json(tmp_path / "manifest.json", {"runs": {"current": run}, "units": units})
+    monkeypatch.setattr(production, "build_plan", lambda *args, **kwargs: pytest.fail("Опрос прогона прочитал план"))
+
+    reservations = {attempt["attempt_id"]: attempt for attempt in production.get_run(tmp_path, "current")["reservations"]}
+    assert [reservations[key]["history_seconds"] for key in ("live", "queued", "submitted")] == [75, 75, 75]
+    assert reservations["unknown-resolution"]["history_seconds"] == 30
+    assert "history_seconds" not in reservations["unrelated"]
+    assert "history_seconds" not in reservations["current-run"]
+
+
 def test_ac05_cancel_during_wait_keeps_completed_candidate_and_stops_followups(work):
     root, _, audio, _, cloud, _ = work
     audio["music_cues"].append({**audio["music_cues"][0], "id": "m2"})
@@ -203,7 +275,7 @@ def test_ac05_cancel_during_wait_keeps_completed_candidate_and_stops_followups(w
     assert len([call for call in cloud.calls if call[0] == "download"]) == 1
 
 
-def test_ac10_mixed_cli_keeps_local_voice_and_requires_explicit_music_permission(work, tones, capsys):
+def test_ac10_mixed_cli_keeps_local_voice_and_requires_explicit_music_permission(work, tones, capsys, monkeypatch):
     root, _, audio, local, cloud, _ = work
     audio["voice_lines"].append({"id": "v1", "speaker_id": "narrator", "segment_id": "intro", "text": "Свет"})
     _json(root / "episodes/ep01/audio.json", audio)
@@ -211,7 +283,8 @@ def test_ac10_mixed_cli_keeps_local_voice_and_requires_explicit_music_permission
     fingerprint = current_input_sha(root, EP, SAMPLE)
     sample = takes.import_take(m, SAMPLE, "voice_sample", tones[0], input_sha=fingerprint, episode=EP)
     takes.decide(m, SAMPLE, sample["take_id"], "done", input_sha=fingerprint)
-    args = ["--project", str(root), "--episode", EP, "--stage", "audio", "--yes"]
+    monkeypatch.setattr("builtins.input", lambda *args: pytest.fail("CLI запросил подтверждение сметы"))
+    args = ["--project", str(root), "--episode", EP, "--stage", "audio"]
     assert generate_batch.main([*args, "--dry-run"]) == 0
     assert "approval_sha" in capsys.readouterr().out
     assert _submissions(local) == _submissions(cloud) == []

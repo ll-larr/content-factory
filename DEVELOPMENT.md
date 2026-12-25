@@ -73,9 +73,11 @@ npm ci --prefix montage
 | `OPENROUTER_API_KEY` | Текстовые стадии и видеоотрезки OpenRouter |
 | `TYPESAFE_API_KEY` | Проверка фактов через Jev. Модель можно переопределить через `JEV_MODEL` |
 
-Установите нужные модели в WanGP, затем откройте **Модели → Запустить WanGP**.
-VoiceStudio запускается отдельно. Чтобы выбрать голос персонажа, сначала
-создайте голосовой профиль в VoiceStudio.
+Откройте **Модели → Запустить WanGP**. Каталог показывает, какие модели подходят
+для каждой задачи. Установите нужные веса через WanGP и нажмите **Обновить список**.
+Проверка каталога и запуск генерации не скачивают веса. Для озвучки можно выбрать
+голос Qwen3 CustomVoice в WanGP или профиль отдельно запущенного VoiceStudio.
+Подробнее об установке и проверках в [описании адаптера WanGP](knowledge/wangp-api.md).
 
 Для познавательных видео нужны **Codex** с поиском и **Jev**. Codex подбирает
 публикации и выдержки, Jev оценивает соответствие каждой выдержки утверждению.
@@ -100,13 +102,14 @@ python scripts/factory.py next --project projects/demo
 python scripts/factory.py check --project projects/demo --stage script --episode ep01
 python scripts/factory.py models --project projects/demo
 python scripts/factory.py estimate --project projects/demo --episode ep01
-python scripts/factory.py run --project projects/demo --episode ep01 --mode full --no-bypass-permission --dry-run
+python scripts/factory.py run --project projects/demo --episode ep01 --mode full --dry-run
 ```
 
-`run --dry-run` показывает готовность, входы и смету без запуска генерации.
-Для полного прогона или внешней генерации возьмите `plan_sha` и `approval_sha`
-из результата для каждой серии. Передайте их через `--plan-sha` и `--approval-sha`
-в формате `ep01=SHA`. Для внешней генерации также укажите `--limit-usd`
+`run --dry-run` позволяет посмотреть готовность, входы и смету перед запуском.
+При полном прогоне CLI берёт byPass permission из настроек проекта, а флаг
+`--no-bypass-permission` отключает его для этого прогона.
+Флаги `--plan-sha` и `--approval-sha` сверяют версии с результатом `--dry-run`
+и принимают значения в формате `ep01=SHA`. Для внешней генерации укажите `--limit-usd`
 и JSON-разрешение `--grant` с полями `provider`, `model` и `roles`. Область
 разрешения можно уточнить полями `episodes`, `item_ids` и `inputs`.
 Текстовые вызовы и поиск учитываются отдельно от сметы медиа.

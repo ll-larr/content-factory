@@ -65,6 +65,28 @@ def test_expand_substitutes_style_and_character(proj):
     assert "{{" not in got
 
 
+def test_legacy_prompt_expands_a_character_with_a_space_in_its_name(proj):
+    name = "Мама Дениса"
+    save_artifact(Artifact(path=proj / "bible" / "characters" / f"{name}.md",
+                           meta={"kind": "character", "status": "approved", "content_sha": body_sha(MURZIK)},
+                           body=MURZIK))
+    prompt = "{{style}} {{ char : Мама Дениса }} opens the door"
+
+    assert "orange tabby cat" in expand_prompt(prompt, proj)
+    assert prompt_problems(prompt, proj, [f"bible/characters/{name}-ref.png"]) == []
+    assert any("нет его референса" in problem
+               for problem in prompt_problems(prompt, proj, [f"bible/characters/Другая {name}-ref.png"]))
+
+
+@pytest.mark.parametrize("token", ["{{char:../Мама Дениса}}", "{{char:..}}", "{{char:Мама\nДениса}}",
+                                  "{{mood:очень мрачно}}"])
+def test_invalid_or_unknown_tokens_still_block_generation(proj, token):
+    prompt = "{{style}} " + token
+    assert prompt_problems(prompt, proj, [])
+    with pytest.raises(PromptError):
+        expand_prompt(prompt, proj)
+
+
 def test_expand_unknown_character_raises(proj):
     with pytest.raises(PromptError, match="barsik"):
         expand_prompt("{{char:barsik}} sleeps", proj)

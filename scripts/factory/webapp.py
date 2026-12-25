@@ -11,6 +11,7 @@ HTTP здесь нет — сервер (`scripts/serve.py`) остаётся т
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import math
 import os
@@ -27,12 +28,13 @@ from factory.preprod import (FACT_CHECK_STAGE, STAGE_LABELS, artifact_state, art
                              fact_check_input_problems, next_stage,
                              production_render_current, project_artifacts, stage_problems,
                              unit_stage, versioned_project)
-from factory.project import (FORMAT_LABELS, LANGUAGES, TEXT_ENGINES, ProjectError,
-                             checked_fact_check_choice, checked_text_choice, load_project, unconfigured_models,
-                             valid_resolution)
+from factory.project import (FORMAT_LABELS, LANGUAGES, TEXT_ENGINES, WAVESPEED_AUTO_MODELS, ProjectError,
+                             checked_fact_check_choice, checked_text_choice, load_project, resolution_presets,
+                             unconfigured_models, valid_resolution, validate_wavespeed_auto_model)
 from factory.project import TEXT_EFFORTS as project_text_efforts
 from factory.project import TEXT_MODEL_ALIASES as project_text_aliases
 from factory.providers import get_provider
+from factory.providers.base import ProviderError
 from factory.text import engine as text_engine
 from factory.safety import inside, is_safe_name
 from factory.tasks import TaskBusyError
@@ -50,8 +52,12 @@ AWAITING_APPROVAL = ("draft", "stale_self", "stale_deps")
 # и `generate_batch` (потолок трат при `full`): второе имя для той же вещи
 # означало бы, что панель и код спорят о том, кто сейчас за рулём.
 AUTONOMY_MODES = ("checkpoints", "full")
+WAVESPEED_AUTO_LABEL = "Авто по жанру и сцене"
 _ACTIVE_PRODUCTION = project_edit.ACTIVE_RUN_STATES
 _PRODUCTION_START = Lock()
+_WANGP_CATALOG_LOCK = Lock()
+_WANGP_CATALOG_CACHE: dict = {}
+_WANGP_CATALOG_ERRORS = (ImportError, OSError, ProviderError, ValueError)
 
 # Что панель правит в брифе. Список ОДИН и живёт здесь: у сервера был свой, и
 # новая настройка молча пропадала по дороге — панель говорила «Сохранено»,
@@ -178,8 +184,7 @@ def project_overview(project_dir: Path,
         # человеку число, которое гейт модели тут же отобьёт (D-3). Пустой
         # список — сетка неизвестна, тогда панель принимает любое целое.
         "segment_options": segment_options(project, knowledge_dir),
-        # Режим работы кнопки конвейера. `checkpoints` — шаг за шагом с
-        # подтверждением сметы, `full` — одно согласие на весь прогон.
+        # `checkpoints` запускает отдельные стадии, `full` ведёт выбранные серии.
         "autonomy": project.raw.get("autonomy", "checkpoints"),
         "bypass_permission": project.bypass_permission,
         # Чем пишутся тексты — такой же факт о проекте, как модель кадров.
@@ -218,6 +223,22 @@ def project_overview(project_dir: Path,
     return result
 
 
+def _auto_video_durations(knowledge_dir: Path | str) -> list[int]:
+    from factory.models import all_cards, validate_video_model
+    from factory.scene_models import AUTO_CANDIDATES
+
+    ids = AUTO_CANDIDATES[WAVESPEED_AUTO_MODELS["video"]]
+    options = set()
+    for card in all_cards(Path(knowledge_dir)):
+        if card["id"] not in ids:
+            continue
+        provider = (card.get("providers") or {}).get("wavespeed")
+        if provider:
+            allowed = provider.get("allowed_durations", card.get("allowed_durations")) or []
+            options.update(int(seconds) for seconds in allowed if not validate_video_model(card, seconds, "wavespeed"))
+    return sorted(options)
+
+
 def segment_options(project, knowledge_dir: Path | str = Path("knowledge")) -> list[int]:
     """Длительности отрезка, которые держит выбранная видеомодель.
 
@@ -228,6 +249,8 @@ def segment_options(project, knowledge_dir: Path | str = Path("knowledge")) -> l
     """
     from factory.models import ModelError, find_card
 
+    if project.video_model == WAVESPEED_AUTO_MODELS["video"]:
+        return _auto_video_durations(knowledge_dir)
     if project.video_provider == "wangp":
         spec = project.models["video"] or {}
         caps = spec.get("capabilities", {}) if isinstance(spec, dict) else {}
@@ -278,14 +301,7 @@ def _next_step(stage: tuple[str, str | None] | None,
                project_dir: Path | None = None,
                knowledge_dir: Path | str = Path("knowledge"), *,
                snapshot: dict | None = None) -> dict | None:
-    """Следующий шаг конвейера вместе с тем, ЧЕМ его запускать.
-
-    Резолвер (`preprod.next_stage`) отвечает «что дальше», а панели нужно ещё и
-    «каким runner'ом»: платные стадии идут через смету и подтверждение,
-    текстовые — сразу. Деление берётся из тех же двух списков, что и везде
-    (`PAID_STAGES`, `TEXT_RUNNABLE`), а не заводится третьим мнением: кнопка,
-    решающая это самостоятельно, однажды отправит платную стадию мимо сметы.
-    """
+    """Дополняет следующий шаг конвейера данными для запуска из панели."""
     from factory.preprod import PAID_STAGES, cli_stage
 
     if stage is None:
@@ -518,11 +534,7 @@ TEXT_RUNNABLE = ("pitch", "research", "story", "script", "characters",
 
 def run_stage(runner, projects_root: Path, project: str, episode: str,
               stage: str, *, autonomous: bool = False) -> dict:
-    """Запустить стадию тем же CLI, каким её запускает человек в терминале.
-
-    Смету панель показывает ДО этого вызова, поэтому платные стадии идут с
-    `--yes`: второй вопрос задавался бы в терминале, которого никто не видит.
-    """
+    """Запустить производственную стадию штатным CLI."""
     if stage not in RUNNABLE_STAGES:
         raise WebappError(
             f"неизвестная стадия {stage!r}; известны: {', '.join(RUNNABLE_STAGES)}")
@@ -569,7 +581,8 @@ def episode_estimate(project_dir: Path, episode: str,
 
 def _production_estimate_view(value: dict) -> dict:
     rows = [{"stage": item["role"], "count": 1, "cost": item["estimate_usd"],
-             "provider": item["provider"], "model": item["model"], "item_id": item["item_id"]}
+             "provider": item["provider"], "model": item["model"], "item_id": item["item_id"],
+             **{key: item[key] for key in ("model_auto", "model_label", "model_reason") if item.get(key)}}
             for item in value["items"] if item["status"] == "ready" and item["estimate_usd"] is not None]
     return {**value, "rows": rows, "total": value["total_usd"]}
 
@@ -603,18 +616,9 @@ def project_forecast(project_dir: Path,
 
 def project_estimate(project_dir: Path,
                      knowledge_dir: Path | str = Path("knowledge")) -> dict:
-    """Смета остатка по ВСЕМУ проекту — то, что человек видит перед стартом
-    автономного прогона.
+    """Объединяет посерийные сметы медиаопераций по проекту.
 
-    Считает та же функция, что и посерийную смету: складываем её результаты, а
-    не заводим второй расчёт (правило `factory/estimate.py`). Серия, по которой
-    смету не посчитать (нет плана съёмки — его ещё напишет текстовая половина),
-    не роняет ответ: она уходит строкой в `problems`, потому что «сметы нет»
-    здесь означает «работа ещё не описана», а не «работы нет».
-
-    Текстовые стадии в сумму не входят и никогда не входили: они платятся
-    токенами движка, а не счётом провайдера. Смешивать две валюты в одной сумме
-    хуже, чем честно сказать про это в панели.
+    Причины, мешающие рассчитать отдельную серию, возвращаются в `problems`.
     """
     project_dir = Path(project_dir)
     if versioned_project(project_dir):
@@ -710,6 +714,9 @@ def production_plan_view(project_dir: Path, episode: str) -> dict:
     visual_pairs = {role: {"provider": getattr(episode_project, f"{role}_provider"),
                            "model": getattr(episode_project, f"{role}_model")}
                     for role in ("image", "video")}
+    for role, pair in visual_pairs.items():
+        if pair["model"] == WAVESPEED_AUTO_MODELS[role]:
+            pair["model_label"] = WAVESPEED_AUTO_LABEL
     audio_pairs = {role: {"provider": episode_project.audio_provider(role),
                           "model": episode_project.audio_model(role)}
                    for role, value in audio_models.items() if not isinstance(value, dict) or "model" in value}
@@ -724,23 +731,25 @@ def production_plan_view(project_dir: Path, episode: str) -> dict:
 
 
 def production_catalog(project_dir: Path) -> dict:
-    from factory.providers.base import ProviderError
+    from factory import hardware, wangp_model_profiles
     from factory.production_web import _safe_data
 
+    project = _model_project(project_dir)
     voices = {"engines": [], "profiles": []}
-    workers = {}
     try:
         from factory.providers.voicestudio import catalog
         voices = catalog()
     except (ImportError, OSError, ProviderError, ValueError):
         pass
-    try:
-        from factory.providers.wangp import worker_status
-        workers["wangp"] = worker_status()
-    except (ImportError, OSError, ProviderError, ValueError):
-        workers["wangp"] = {"status": "unavailable"}
-    return _safe_data({"roles": model_roles(project_dir), "text": text_choice(project_dir),
-                       "voices": voices, "workers": workers, "run": latest_production_run(project_dir)})
+    worker = _wangp_worker_status()
+    installed = _wangp_catalog_for_view(worker) if project.schema_version == 2 else []
+    roles = _model_roles(project, Path("knowledge"), installed, cached=worker.get("cached", False))
+    computer = hardware.local_hardware()
+    if project.schema_version == 2:
+        wangp_model_profiles.enrich_roles(roles, computer)
+    return _safe_data({"roles": roles, "hardware": computer, "text": text_choice(project_dir),
+                       "voices": voices, "workers": {"wangp": worker},
+                       "run": latest_production_run(project_dir)})
 
 
 def _latest_production_record(manifest: Manifest) -> dict | None:
@@ -804,12 +813,12 @@ def _start_production(runner, project_dir: Path, payload: dict) -> dict:
     mode = payload.get("mode", "checkpoints")
     if mode not in ("checkpoints", "full"):
         raise WebappError("Для прогона выберите checkpoints или full")
-    bypass = payload.get("bypass_permission", False)
-    if type(bypass) is not bool or (bypass and mode != "full"):
-        raise WebappError("byPass permission подтверждается только для полного прогона")
+    bypass = payload.get("bypass_permission")
+    if ("bypass_permission" in payload and type(bypass) is not bool) or (bypass and mode != "full"):
+        raise WebappError("byPass permission доступен только при полном прогоне")
     episodes = payload.get("episodes")
     if episodes is None:
-        episodes = [payload["episode"]] if payload.get("episode") else episode_ids(project_dir)
+        episodes = [payload.get("episode")]
     known = episode_ids(project_dir)
     if not isinstance(episodes, list) or not episodes or any(not isinstance(ep, str) or ep not in known for ep in episodes):
         raise WebappError("Укажите существующие серии проекта")
@@ -831,12 +840,10 @@ def _start_production(runner, project_dir: Path, payload: dict) -> dict:
     if not isinstance(grants, list):
         raise WebappError("Перечислите внешние разрешения списком")
     expected_plans, expected_inputs = payload.get("expected_plans"), payload.get("expected_inputs")
-    if (mode == "full" or grants) and (expected_plans is None or expected_inputs is None):
-        raise WebappError("Обновите смету и подтвердите версию плана и входов")
     for selection in (expected_plans, expected_inputs):
         if selection is not None and (not isinstance(selection, dict) or set(selection) != set(episodes)
                                       or not all(isinstance(value, str) and value for value in selection.values())):
-            raise WebappError("Обновите смету для каждой выбранной серии")
+            raise WebappError("Укажите версию для каждой выбранной серии")
 
     try:
         run = production.start_run(project_dir, episodes, mode=mode, grants=grants,
@@ -1071,8 +1078,9 @@ def _apply_settings(path: Path, changes: dict, knowledge_dir, *, versioned: bool
         value = changes["resolution"]
         version = data.get("schema_version", 1)
         if not valid_resolution(value, version):
+            presets = ", ".join(resolution_presets(version))
             suffix = " или точный размер ШИРИНАxВЫСОТА" if version == 2 else ""
-            raise WebappError(f"Укажите разрешение 720p, 1080p{suffix}")
+            raise WebappError(f"Укажите разрешение {presets}{suffix}")
         data["resolution"] = value
     for key in ("fps", "num_frames"):
         if key not in changes:
@@ -1128,6 +1136,11 @@ def _checked_segment_seconds(data: dict, value, knowledge_dir) -> int:
     probe["segment_seconds"] = value
     try:
         project = _project_from_data(probe)
+        if project.video_model == WAVESPEED_AUTO_MODELS["video"]:
+            allowed = _auto_video_durations(knowledge_dir)
+            if allowed and value not in allowed:
+                raise WebappError(f"Автоподбор WaveSpeed поддерживает длительности {allowed}")
+            return value
         if project.schema_version == 2 and (not project.video_model or project.video_provider == "wangp"):
             entry = project.models["video"] or {}
             caps = entry.get("capabilities", {}) if isinstance(entry, dict) else {}
@@ -1250,9 +1263,9 @@ def project_edit_form(projects_root: Path | str, name: str,
         raise WebappError(str(exc)) from None
 
 
-def project_deletion_info(projects_root: Path | str, name: str) -> dict:
+def project_deletion_info(projects_root: Path | str, name: str, *, runner=None) -> dict:
     try:
-        return project_edit.deletion_info(projects_root, name)
+        return project_edit.deletion_info(projects_root, name, task_busy=bool(runner and runner.is_project_running(name)))
     except (OSError, project_edit.BriefError) as exc:
         raise WebappError(str(exc)) from None
 
@@ -1376,35 +1389,120 @@ def _role_current(project, role: str) -> dict:
 
 
 def _installed_wangp() -> list[dict]:
-    from factory.providers.base import ProviderError
+    from factory.providers.wangp import list_models, worker_status
+
+    worker = worker_status()
+    if worker.get("status") != "idle":
+        if worker.get("status") == "busy":
+            raise ProviderError("WanGP занят. Дождитесь завершения задания и обновите каталог")
+        raise ProviderError(worker.get("error") or "Запустите WanGP и дождитесь готовности каталога")
+    # Ответ живого процесса должен явно подтверждать готовность каждой модели.
+    return [{**row, "available": row.get("available") is True} for row in list_models()]
+
+
+def _wangp_worker_status() -> dict:
+    from factory.production import _safe
 
     try:
-        from factory.providers.wangp import list_models
-        return list_models()
-    except (ImportError, OSError, ProviderError, ValueError):
+        from factory.providers.wangp import worker_status
+
+        return dict(worker_status())
+    except _WANGP_CATALOG_ERRORS as error:
+        return {"status": "unavailable", "error": _safe(error) or "Не удалось проверить состояние WanGP"}
+
+
+def _wangp_catalog_error(error: Exception) -> str:
+    from factory.production import _safe
+
+    detail = _safe(error)
+    return f"Не удалось открыть каталог WanGP. {detail}" if detail else "Не удалось открыть каталог WanGP"
+
+
+def _wangp_catalog_key(worker: dict) -> tuple:
+    settings = tuple(os.environ.get(key) for key in ("CONTENT_FACTORY_WANGP_ROOT", "CONTENT_FACTORY_WANGP_PYTHON",
+                                                     "CONTENT_FACTORY_LORA_DIR"))
+    root = settings[0]
+    stamps = []
+    if root:
+        for name in ("wgp.py", "shared/api.py"):
+            try:
+                stat = (Path(root) / name).stat()
+            except OSError:
+                stamps.append(None)
+            else:
+                stamps.append((stat.st_mtime_ns, stat.st_size))
+    return worker.get("version"), settings, tuple(stamps)
+
+
+def _wangp_catalog_for_view(worker: dict) -> list[dict]:
+    identity = _wangp_catalog_key(worker)
+    session = worker.get("worker")
+    with _WANGP_CATALOG_LOCK:
+        last_session = _WANGP_CATALOG_CACHE.get("session")
+        if (_WANGP_CATALOG_CACHE.get("identity") != identity
+                or last_session and session and last_session != session):
+            _WANGP_CATALOG_CACHE.clear()
+        previous = _WANGP_CATALOG_CACHE.get("models")
+    if worker.get("status") in {"stopped", "busy"} and previous is not None:
+        worker["cached"] = True
+        return previous
+    if worker.get("status") != "idle":
         return []
+    try:
+        rows = _installed_wangp()
+    except _WANGP_CATALOG_ERRORS as error:
+        worker["catalog_error"] = _wangp_catalog_error(error)
+        return []
+    with _WANGP_CATALOG_LOCK:
+        _WANGP_CATALOG_CACHE.update(identity=identity, session=session, models=deepcopy(rows))
+    return rows
 
 
-def _local_candidates(models: list[dict], role: str, project) -> list[dict]:
+def _local_candidates(models: list[dict], role: str, project, *, cached: bool = False) -> list[dict]:
+    from factory.production import _safe
+    from factory.production_plan import _video_length
+
     catalog_role = role.removeprefix("audio.")
     result = []
     for model in models:
-        if catalog_role not in model.get("roles", []):
+        roles = model.get("roles")
+        if (not isinstance(roles, (list, tuple)) or catalog_role not in roles
+                or model.get("provider", "wangp") != "wangp" or not isinstance(model.get("model"), str)
+                or not model["model"]):
             continue
-        caps = model.get("capabilities") or {}
-        durations = caps.get("allowed_durations") or []
-        reasons = []
-        if model.get("available") is False:
-            reasons.append("Локальная модель недоступна")
-        if role == "video" and durations and project.segment_seconds not in durations:
-            reasons.append(f"Допустимые длительности {durations}")
+        caps = model.get("capabilities")
+        caps = caps if isinstance(caps, dict) else {}
+        compatibility = _video_length({}, project, caps)[-1] if role == "video" else []
+        availability_status = model.get("availability_status")
+        available = model.get("available")
+        confirmed = model.get("available", True) is True and availability_status in (None, "available")
+        reason = model.get("reason")
+        reason = _safe(reason) if isinstance(reason, str) else ""
+        if not confirmed and not reason:
+            reason = "Локальная модель недоступна" if available is False else "Готовность модели не подтверждена"
+        reasons = list(dict.fromkeys(problem.rstrip(".") for problem in [reason, *compatibility] if problem))
         result.append({"model": model["model"], "provider": "wangp", "name": model.get("name"),
                        "version": model.get("version"), "capabilities": caps,
-                       "status": "local", "execution": "local", "selectable": not reasons,
-                       "local_available": model.get("available"),
+                       "status": "local", "execution": "local", "compatible": not compatibility,
+                       "selectable": confirmed and not compatibility and not cached,
+                       "local_available": None if cached else available,
+                       "availability_status": availability_status,
                        "price": 0.0, "price_unit": "запрос", "reason": ". ".join(reasons),
                        "start_end": caps.get("supports_end_frame"), "refs": caps.get("supports_refs")})
     return result
+
+
+def _wavespeed_contract_for_project(card: dict, provider: str, project, tier: str | None = None):
+    if provider != "wavespeed" or not card["providers"][provider].get("contract"):
+        return None
+    from factory.providers.wavespeed_contract import resolve_contract
+
+    params = {"resolution": project.resolution, "aspect_ratio": project.aspect}
+    if card["type"] == "video":
+        params["duration"] = project.segment_seconds
+    if tier is not None:
+        params["tier"] = tier
+    return resolve_contract(card, params)
 
 
 def _card_price(card: dict, provider: str, project) -> tuple[float | None, str]:
@@ -1435,14 +1533,19 @@ def _card_price(card: dict, provider: str, project) -> tuple[float | None, str]:
     else:
         duration, unit = 0, "вызов"
 
+    if kind == "image" and provider == "wavespeed" and pv.get("contract"):
+        unit = "кадр без референсов"
     try:
+        contract = _wavespeed_contract_for_project(card, provider, project, tier)
+        if contract is not None:
+            return float(contract.estimate()), unit
         return (estimate_media_cost(card, provider, project.resolution,
                                     duration, tier), unit)
-    except (ModelError, KeyError, TypeError, ValueError):
+    except (ProviderError, ModelError, KeyError, TypeError, ValueError):
         return (None, unit)
 
 
-def _role_problems(card: dict, spec: dict, provider: str, project) -> list[str]:
+def _role_problems(card: dict, spec: dict, provider: str, project, tier: str | None = None) -> list[str]:
     """Что мешает взять эту карточку в эту роль. Пусто — можно.
 
     ЕДИНСТВЕННОЕ место, где этот вопрос решается: его зовёт и список выбора, и
@@ -1453,10 +1556,17 @@ def _role_problems(card: dict, spec: dict, provider: str, project) -> list[str]:
                                 validate_video_model)
 
     if spec["type"] == "image":
-        return validate_image_model(card, provider)
-    if spec["type"] == "video":
-        return validate_video_model(card, project.segment_seconds, provider)
-    return validate_audio_model(card, provider, spec["kind"])
+        problems = validate_image_model(card, provider)
+    elif spec["type"] == "video":
+        problems = validate_video_model(card, project.segment_seconds, provider)
+    else:
+        problems = validate_audio_model(card, provider, spec["kind"])
+    if not problems:
+        try:
+            _wavespeed_contract_for_project(card, provider, project, tier)
+        except ProviderError as exc:
+            problems.append(str(exc))
+    return problems
 
 
 def _one_row_per_model(candidates: list[dict], current: dict) -> list[dict]:
@@ -1508,24 +1618,46 @@ def model_roles(project_dir: Path,
     Роли, которых нет у жанра (липсинк там, где губ в кадре нет), не
     показываются вовсе — тем же ответом, что даёт лестница стадий.
     """
+    project = _model_project(project_dir)
+    installed = []
+    if project.schema_version == 2:
+        try:
+            installed = _installed_wangp()
+        except _WANGP_CATALOG_ERRORS:
+            pass
+    return _model_roles(project, Path(knowledge_dir), installed)
+
+
+def _model_project(project_dir: Path):
+    try:
+        return load_project(Path(project_dir) / "project.json")
+    except (ProjectError, OSError, ValueError) as error:
+        raise WebappError(str(error)) from None
+
+
+def _model_roles(project, knowledge_dir: Path, installed: list[dict], *, cached: bool = False) -> list[dict]:
     from factory.genres import stage_allowed
     from factory.models import all_cards
 
-    project_dir = Path(project_dir)
     try:
-        project = load_project(project_dir / "project.json")
         card_of_genre = project.genre_card(knowledge_dir)
-    except (ProjectError, OSError, ValueError) as e:
-        raise WebappError(str(e)) from None
+    except (ProjectError, OSError, ValueError) as error:
+        raise WebappError(str(error)) from None
 
-    cards = all_cards(Path(knowledge_dir))
-    installed = _installed_wangp() if project.schema_version == 2 else []
+    cards = all_cards(knowledge_dir)
+    wangp_supported = project.schema_version == 2
     rows = []
     for role, spec in MODEL_ROLES.items():
         if role == "audio.lipsync" and not stage_allowed(card_of_genre, "lipsync"):
             continue
 
         candidates = []
+        if wangp_supported and role in WAVESPEED_AUTO_MODELS:
+            candidates.append({
+                "model": WAVESPEED_AUTO_MODELS[role], "provider": "wavespeed",
+                "name": WAVESPEED_AUTO_LABEL, "status": "automatic", "automatic": True,
+                "selectable": True, "price": None, "price_unit": "", "reason": "",
+            })
         for card in cards:
             if card.get("type") != spec["type"]:
                 continue
@@ -1540,6 +1672,7 @@ def model_roles(project_dir: Path,
                 # существует; поэтому она в списке одной строкой и с причиной.
                 candidates.append({
                     "model": card["id"], "provider": None, "status": status,
+                    "name": card.get("display_name") or card["id"],
                     "selectable": False, "price": None, "price_unit": "",
                     "native_audio": bool(card.get("native_audio")),
                     "reason": "в карточке не объявлен ни один провайдер — "
@@ -1553,9 +1686,11 @@ def model_roles(project_dir: Path,
                 # отобьёт, значит дать человеку выбрать несуществующее.
                 problems = _role_problems(card, spec, provider, project)
                 price, price_unit = _card_price(card, provider, project)
+                entry = card["providers"][provider]
                 candidates.append({
                     "model": card["id"],
                     "provider": provider,
+                    "name": card.get("display_name") or card["id"],
                     "status": status,
                     "selectable": not problems,
                     "price": price,
@@ -1572,17 +1707,16 @@ def model_roles(project_dir: Path,
                     # нет, остаётся None: «нет стыка кадров» на модели картинок
                     # значило бы ровно ничего.
                     "start_end": (
-                        bool((card.get("providers") or {}).get(provider, {})
-                             .get("supports_start_end"))
+                        bool(entry.get("supports_start_end"))
                         if spec["type"] == "video" else None),
-                    "refs": (card.get("supports_refs") is not False
+                    "refs": (entry.get("supports_refs", card.get("supports_refs")) is not False
                              if spec["type"] == "image" else None),
                     "reason": "; ".join(problems),
                 })
 
         current = _role_current(project, role)
-        if project.schema_version == 2:
-            candidates.extend(_local_candidates(installed, role, project))
+        if wangp_supported:
+            candidates.extend(_local_candidates(installed, role, project, cached=cached))
             key = (current["model"], current["provider"])
             if (current["model"] and current["provider"] in {"wangp", "voicestudio"}
                     and not any((c["model"], c["provider"]) == key for c in candidates)):
@@ -1593,9 +1727,10 @@ def model_roles(project_dir: Path,
             candidates = _one_row_per_model(candidates, current)
         rows.append({
             "role": role, "label": spec["label"], "note": spec["note"],
+            "wangp_supported": wangp_supported,
             "current": current,
             "candidates": sorted(candidates,
-                                 key=lambda c: (c["model"], c["provider"] or "")),
+                                 key=lambda c: (not c.get("automatic"), c["model"], c["provider"] or "")),
         })
     return rows
 
@@ -1625,6 +1760,7 @@ def set_project_models(project_dir: Path, changes: dict,
 
 
 def _apply_models(project, changes: dict, knowledge_dir) -> dict:
+    from factory.genres import stage_allowed
     from factory.models import all_cards
 
     data = project.raw
@@ -1632,8 +1768,7 @@ def _apply_models(project, changes: dict, knowledge_dir) -> dict:
     text = changes.get("text")
     if text is not None:
         models["text"] = _checked_text_choice(text)
-    installed = _installed_wangp() if any(isinstance(c, dict) and c.get("provider") == "wangp"
-                                         and c.get("model") for c in changes.values()) else []
+    installed = None
     cards = all_cards(Path(knowledge_dir)) if any(role != "text" for role in changes) else []
 
     for role, choice in changes.items():
@@ -1647,10 +1782,23 @@ def _apply_models(project, changes: dict, knowledge_dir) -> dict:
         model = str(choice.get("model") or "").strip()
         provider = str(choice.get("provider") or "").strip()
         tier = choice.get("tier") or None
+        if provider == "wangp" and project.schema_version != 2:
+            raise WebappError("Переведите проект в формат версии 2, чтобы выбрать WanGP")
         if not provider or not model and project.schema_version == 1:
             raise WebappError(f"{role}: нужны и model, и provider")
         entry: dict = {"model": model or None, "provider": provider}
-        if model and provider == "wangp":
+        if tier:
+            entry["tier"] = str(tier)
+        if model in WAVESPEED_AUTO_MODELS.values():
+            validate_wavespeed_auto_model(role, entry, project.schema_version)
+        elif model and provider == "wangp":
+            if role == "audio.lipsync" and not stage_allowed(project.genre_card(knowledge_dir), "lipsync"):
+                raise WebappError("Липсинк недоступен для жанра проекта")
+            if installed is None:
+                try:
+                    installed = _installed_wangp()
+                except _WANGP_CATALOG_ERRORS as error:
+                    raise WebappError(_wangp_catalog_error(error)) from None
             candidate = next((row for row in _local_candidates(installed, role, project) if row["model"] == model), None)
             if candidate is None or not candidate["selectable"]:
                 raise WebappError(f"{role}: {candidate['reason'] if candidate else 'модели нет в локальном каталоге WanGP'}")
@@ -1661,10 +1809,8 @@ def _apply_models(project, changes: dict, knowledge_dir) -> dict:
             card = next((card for card in cards if card["id"] == model and provider in (card.get("providers") or {})), None)
             if card is None:
                 raise WebappError(f"{role}: нет выбранной пары {provider}/{model}")
-            if problems := _role_problems(card, MODEL_ROLES[role], provider, project):
+            if problems := _role_problems(card, MODEL_ROLES[role], provider, project, entry.get("tier")):
                 raise WebappError(f"{role}: " + "; ".join(problems))
-        if tier:
-            entry["tier"] = str(tier)
         if role.startswith("audio."):
             models.setdefault("audio", {})[role.split(".", 1)[1]] = entry
         else:
@@ -1881,7 +2027,7 @@ def run_voice_samples(runner, language: str = "ru", model: str = VOICE_MODEL,
 
     scripts_dir = Path(__file__).resolve().parent.parent
     cmd = [sys.executable, str(scripts_dir / "voice_samples.py"),
-           "--model", model, "--language", language, "--yes"]
+           "--model", model, "--language", language]
     for preset in voices_wanted or []:
         if not is_safe_name(preset):
             raise WebappError(f"недопустимое имя пресета {preset!r}")

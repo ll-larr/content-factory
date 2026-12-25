@@ -1,4 +1,7 @@
+from pathlib import Path
+
 import pytest
+from factory import manifest as storage
 from factory.manifest import Manifest, ManifestError
 
 
@@ -144,3 +147,90 @@ def test_reject_count_not_settable_by_caller(tmp_path):
     review_ready(m)
     with pytest.raises(ManifestError, match="unknown fields"):
         m.set_status("x", "rejected", reject_reason="r", reject_count=99)
+
+
+def windows_permission_error(code):
+    error = PermissionError("Не удалось заменить файл")
+    error.winerror = code
+    return error
+
+
+def test_transient_windows_errors_retry_atomic_manifest_and_media_renames(tmp_path, monkeypatch):
+    m = Manifest(tmp_path / "manifest.json")
+    m.save()
+    frame = tmp_path / "frame.png"
+    frame.write_bytes(b"before")
+    failures = {"frame.png": 5, "manifest.json": 32, ".manifest.json.transaction": 33, "closed": 32}
+    interrupted = {}
+    replace = storage.os.replace
+
+    def temporarily_blocked(source, destination):
+        if code := failures.pop(Path(destination).name, None):
+            interrupted[destination] = source
+            raise windows_permission_error(code)
+        if destination in interrupted:
+            assert source == interrupted.pop(destination)
+        replace(source, destination)
+
+    monkeypatch.setattr(storage.os, "replace", temporarily_blocked)
+    with m.edit() as live:
+        live.add("frame", kind="frame")
+        live.stage_file(frame, b"after")
+
+    assert not failures and not interrupted
+    assert frame.read_bytes() == b"after"
+    assert Manifest(m.path).get("frame")["status"] == "pending"
+    assert not list(tmp_path.glob(".*.transaction"))
+
+
+def test_permanent_windows_error_has_bounded_retries_and_rolls_back_files(tmp_path, monkeypatch):
+    m = Manifest(tmp_path / "manifest.json")
+    m.save()
+    old_manifest = m.path.read_bytes()
+    frame = tmp_path / "frame.png"
+    frame.write_bytes(b"before")
+    replace = storage.os.replace
+    attempted = []
+
+    def blocked_manifest(source, destination):
+        if destination == m.path:
+            assert frame.read_bytes() == b"after"
+            attempted.append(source)
+            raise windows_permission_error(5)
+        replace(source, destination)
+
+    monkeypatch.setattr(storage.os, "replace", blocked_manifest)
+    monkeypatch.setattr(storage, "_REPLACE_RETRY_DELAYS", (0, 0))
+
+    with pytest.raises(PermissionError) as problem, m.edit() as live:
+        live.add("frame", kind="frame")
+        live.stage_file(frame, b"after")
+
+    assert problem.value.winerror == 5
+    assert len(attempted) == 3 and len(set(attempted)) == 1
+    assert not attempted[0].exists()
+    assert m.path.read_bytes() == old_manifest
+    assert frame.read_bytes() == b"before"
+    assert not list(tmp_path.glob(".*.transaction"))
+
+
+@pytest.mark.parametrize(
+    "error", [PermissionError("Обычный отказ"), windows_permission_error(19), OSError("Проблема записи")],
+)
+def test_other_replace_errors_are_raised_without_retry(tmp_path, monkeypatch, error):
+    m = Manifest(tmp_path / "manifest.json")
+    m.add("frame", kind="frame")
+    attempted = []
+
+    def fail(source, _destination):
+        attempted.append(source)
+        raise error
+
+    monkeypatch.setattr(storage.os, "replace", fail)
+    with pytest.raises(type(error)) as problem:
+        m.save()
+
+    assert problem.value is error
+    assert len(attempted) == 1
+    assert not attempted[0].exists()
+    assert not m.path.exists()

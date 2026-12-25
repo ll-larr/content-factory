@@ -10,9 +10,12 @@ import re
 from pathlib import Path
 
 from factory.artifact import ArtifactError, canonical_block, has_canonical
-from factory.preprod import artifact_state, is_safe_name
+from factory.characters import CHARACTER_TOKEN_NAME
+from factory.preprod import artifact_state
+from factory.safety import inside
+from factory.shots import is_plan_id
 
-_PLACEHOLDER = re.compile(r"\{\{\s*([a-z_]+)(?:\s*:\s*([\w\-]+))?\s*\}\}")
+_PLACEHOLDER = re.compile(r"\{\{\s*([a-z_]+)(?:\s*:\s*(" + CHARACTER_TOKEN_NAME + r"))?\s*\}\}")
 # Публичное имя (не приватное) — тем же паттерном ищут "любые фигурные скобки"
 # и здесь, и generate_batch.py (гейт промпта движения отрезка). Раньше паттерн
 # был продублирован буквально в обоих модулях — единственный источник истины.
@@ -37,13 +40,13 @@ def _block(path: Path, name: str) -> str:
 
 
 def _character_card(project_dir: Path, name: str) -> Path:
-    """Путь карточки. Имя приходит из плейсхолдера {{char:...}} в shots.json, то
-    есть из данных — компонент пути обязан быть одним сегментом (ревью 2026-08-02).
-    Регулярка плейсхолдера уже не пропускает '/', но полагаться на неё одну нельзя:
-    её легко ослабить, а последствие — чтение и запись вне проекта."""
-    if not is_safe_name(name):
+    """Проверяет имя из кадра и разрешённый путь карточки внутри проекта."""
+    if not is_plan_id(name):
         raise PromptError(f"недопустимое имя персонажа {name!r}")
-    return Path(project_dir) / "bible" / "characters" / f"{name}.md"
+    card = project_dir / "bible" / "characters" / f"{name}.md"
+    if not inside(project_dir, card):
+        raise PromptError(f"карточка персонажа {name!r} находится вне проекта")
+    return card
 
 
 def expand_prompt(prompt: str, project_dir: Path) -> str:
@@ -98,7 +101,7 @@ def prompt_problems(prompt: str, project_dir: Path, refs: list[str]) -> list[str
     for junk in leftover_braces(prompt):
         problems.append(f"нераспознанный плейсхолдер {junk!r}")
 
-    refs_joined = " ".join(refs)
+    refs_stems = {Path(ref.replace("\\", "/")).stem for ref in refs}
     for kind, arg in found:
         if kind == "style":
             # {{style}} аргумента не принимает; {{style:foo}} прошёл бы гейт и упал
@@ -109,7 +112,11 @@ def prompt_problems(prompt: str, project_dir: Path, refs: list[str]) -> list[str
         if kind != "char" or not arg:
             problems.append(f"неизвестный плейсхолдер {{{{{kind}}}}}")
             continue
-        card = _character_card(project_dir, arg)
+        try:
+            card = _character_card(project_dir, arg)
+        except PromptError as exc:
+            problems.append(str(exc))
+            continue
         if not card.exists():
             problems.append(f"персонаж {arg!r}: нет карточки {card.name}")
             continue
@@ -122,6 +129,6 @@ def prompt_problems(prompt: str, project_dir: Path, refs: list[str]) -> list[str
             problems.append(f"персонаж {arg!r}: карточка не одобрена ({state})")
         if not has_canonical(card, "appearance"):
             problems.append(f"персонаж {arg!r}: нет блока canonical:appearance")
-        if f"{arg}-ref" not in refs_joined:
+        if f"{arg}-ref" not in refs_stems:
             problems.append(f"персонаж {arg!r}: нет его референса в refs кадра")
     return problems

@@ -5,10 +5,10 @@
   python scripts/generate_batch.py --project projects/<проект> --episode ep01 --stage characters
   python scripts/generate_batch.py --project projects/<проект> --episode ep01 --stage storyboard
   python scripts/generate_batch.py --project projects/<проект> --episode ep01 --stage segments
-Флаг --yes пропускает подтверждение сметы (для тестов/автоматизации).
+Флаг --dry-run проверяет входы и показывает расчёт без отправки заданий.
 Референсы персонажей и кадры идут через image-провайдера проекта, отрезки — через
 video-провайдера (оба задаются в project.json; дефолт — по типу контента, FINAL §4).
-Успешные генерации получают статус generated и ждут ревью (scripts/review.py).
+На отдельном шаге успешные генерации сохраняются для приёмки (scripts/review.py).
 
 Коды выхода: 0 успех; 1 сбои/отмена; 2 отказ по контракту входных данных стадии —
 модель не прошла валидацию, провайдеру не хватает конфигурации (напр. ключа),
@@ -324,9 +324,6 @@ def _versioned_main(project_dir: Path, args) -> int:
                     print(f"  {entry['field']}: {display}")
         run_id = args.run_id
         if run_id is None:
-            if not args.yes and input("Запустить? [y/N] ").strip().lower() != "y":
-                print("Отменено.")
-                return 1
             run = production.start_run(
                 project_dir, [args.episode], grants=grants, limit_usd=args.limit_usd,
                 expected_plans={args.episode: preview["plan_sha"]},
@@ -369,14 +366,13 @@ def main(argv=None) -> int:
     ap.add_argument("--stage", required=True,
                     choices=["storyboard", "segments", "characters",
                              "audio", "foley", "lipsync"])
-    ap.add_argument("--yes", action="store_true",
-                    help="не спрашивать подтверждение сметы")
+    ap.add_argument("--yes", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--run-id", help="ID согласованного прогона v0.2")
     ap.add_argument("--allow-external", action="append", default=[], metavar="ПРОВАЙДЕР/МОДЕЛЬ:РОЛЬ",
                     help="явно разрешить внешнюю пару на роль в этом прогоне")
     ap.add_argument("--limit-usd", help="предел внешних трат на прогон в USD")
     ap.add_argument("--item-id", help="обработать одну единицу стадии v0.2")
-    ap.add_argument("--dry-run", action="store_true", help="вывести смету v0.2")
+    ap.add_argument("--dry-run", action="store_true", help="проверить входы и оценить стоимость без генерации")
     args = ap.parse_args(argv)
     # Ключи из .env рядом с корнем: на чужой машине это единственный способ
     # задать их, не воюя с системными переменными окружения.
@@ -395,7 +391,7 @@ def main(argv=None) -> int:
     manifest = Manifest(project_dir / "manifest.json")
     if takes.is_versioned(manifest):
         return _versioned_main(project_dir, args)
-    if args.run_id or args.allow_external or args.limit_usd is not None or args.item_id or args.dry_run:
+    if args.run_id or args.allow_external or args.limit_usd is not None or args.item_id:
         return _validation_gate(["параметры прогона требуют проекта версии 0.2"])
 
     aspect = project.aspect
@@ -538,8 +534,9 @@ def main(argv=None) -> int:
             for problem in provider.preflight_problems(job["model"], job["params"])))
         if problems:
             return _validation_gate(problems)
-        for j in jobs:
-            j["dest"].parent.mkdir(parents=True, exist_ok=True)
+        if not args.dry_run:
+            for j in jobs:
+                j["dest"].parent.mkdir(parents=True, exist_ok=True)
         return _run_jobs(jobs, manifest, provider, provider_name, project, args)
 
     if args.stage == "segments":
@@ -691,7 +688,8 @@ def _run_jobs(jobs: list[dict], manifest, provider, provider_name: str,
     """
     for j in jobs:
         manifest.add(j["item_id"], kind=j["kind"])
-    manifest.save()
+    if not args.dry_run:
+        manifest.save()
 
     # Восстановление после прерванного прогона: generating → pending.
     recovered = False
@@ -699,7 +697,7 @@ def _run_jobs(jobs: list[dict], manifest, provider, provider_name: str,
         if manifest.get(j["item_id"])["status"] == "generating":
             manifest.set_status(j["item_id"], "pending")
             recovered = True
-    if recovered:
+    if recovered and not args.dry_run:
         manifest.save()
 
     # Цикл ревью (спека ревью §4.2): отклонённые — на перегенерацию, пока не
@@ -715,7 +713,7 @@ def _run_jobs(jobs: list[dict], manifest, provider, provider_name: str,
             requeued = True
         else:
             blocked.append(j["item_id"])
-    if requeued:
+    if requeued and not args.dry_run:
         manifest.save()
     if blocked:
         print(f"ЛИМИТ ОТКЛОНЕНИЙ ИСЧЕРПАН (max_rejections="
@@ -766,16 +764,7 @@ def _run_jobs(jobs: list[dict], manifest, provider, provider_name: str,
     models_used = ", ".join(sorted({j["model"] for j in todo}))
     print(f"СМЕТА: {len(todo)} генераций, ~{total:.4f} {provider.unit} "
           f"({args.stage}, провайдер {provider_name}, модели: {models_used}).")
-    # Потолок бюджета проверяет КОД, а не скилл: автономный запуск идёт с --yes,
-    # и любая пропущенная инструкция означала бы трату мимо потолка (находка
-    # финального ревью).
-    #
-    # Применяется он ВСЕГДА, когда задан, а не только при `autonomy: full`
-    # (решение пользователя 2026-09-09): человек, поставивший потолок и
-    # работающий вручную, раньше молча его не получал. Обязательным для
-    # автономного режима потолок быть перестал — тормозом там стала смета всего
-    # прогона с подтверждением перед стартом, а требование выдумать число
-    # только мешало включить режим.
+    # Проверяем заданный потолок бюджета при любом режиме запуска.
     budget = project.raw.get("budget_usd")
     if budget is not None:
         remainder = float(budget) - manifest.credits_total()
@@ -785,10 +774,8 @@ def _run_jobs(jobs: list[dict], manifest, provider, provider_name: str,
                   f"{manifest.credits_total():.4f}). Батч не урезаем — остановка.")
             return 3
 
-    if not args.yes:
-        if input("Запустить? [y/N] ").strip().lower() != "y":
-            print("Отменено.")
-            return 1
+    if args.dry_run:
+        return 0
 
     ok = fail = 0
     for j in todo:

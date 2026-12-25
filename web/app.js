@@ -1,8 +1,7 @@
 /* Пульт конвейера: запуск стадий, приёмка, ключи, балансы.
  *
- * Панель — единственный интерфейс продукта, поэтому здесь есть всё, что тратит
- * деньги. Правило одно: смету человек видит ДО траты, а сервер запускает те же
- * CLI, что и терминал. Никакой логики конвейера в браузере нет — только показ.
+ * Сервер ведёт конвейер через CLI и проверяет лимиты. Панель показывает
+ * состояние работы, смету и разрешения на передачу материалов.
  */
 "use strict";
 
@@ -87,10 +86,10 @@ function renderProjectMode() {
     radio.disabled = running;
   }
   const toggle = $("#bypass-permission");
-  toggle.checked = mode === "full" && state.data.bypass_permission === true;
+  toggle.checked = FactoryWorkflow.bypassEnabled(state.data);
   toggle.disabled = running || mode !== "full";
   const hint = mode === "full"
-    ? "Принимать новые дубли автоматически в пределах согласованных разрешений и лимита."
+    ? "Автоматически согласовывать тексты и принимать готовые и новые дубли во время прогона."
     : "Автоматическая приёмка доступна в режиме Авто.";
   $("#bypass-hint").textContent = hint;
   $("#project-bypass").title = hint;
@@ -355,9 +354,13 @@ function updateProjectSelection() {
 
 let projectMenu = null;
 
-function watchProjectActivity(session, project, notice, onChange) {
+function watchProjectActivity(session, url, notice, onChange, {
+  initialStatus, busyLabel = "Проект занят.", pollInterval = 1500, onlyWhileBusy = false,
+} = {}) {
   let closed = false;
+  let checking = false;
   let timer;
+  const loading = "Проверяем состояние проекта…";
   const setStatus = (message) => {
     if (session.blocked === message) return;
     session.blocked = message;
@@ -365,22 +368,34 @@ function watchProjectActivity(session, project, notice, onChange) {
     notice.textContent = message || "";
     onChange(Boolean(message));
   };
+  const applyStatus = ({busy, reason}) => setStatus(busy ? [busyLabel, reason].filter(Boolean).join(" ") : null);
+  function schedule() {
+    if (!closed && (!onlyWhileBusy || session.blocked)) timer = setTimeout(check, pollInterval);
+  }
   async function check() {
-    try {
-      const {busy, reason} = await api(`/api/project-status?project=${encodeURIComponent(project)}`);
-      if (!closed) setStatus(busy ? `Проект занят. ${reason}` : null);
-    } catch {
-      // Сервер повторяет проверку при записи. Сохраняем уже полученный запрет.
-      if (!closed && session.blocked === "Проверяем состояние проекта…") setStatus(null);
-    }
-    if (!closed) timer = setTimeout(check, 1500);
+    if (closed || checking) return;
+    clearTimeout(timer);
+    checking = true;
+    const status = await api(url, {cache: "no-store"}).catch(() => null);
+    checking = false;
+    if (closed) return;
+    if (typeof status?.busy === "boolean") applyStatus(status);
+    // Сервер повторяет проверку при записи. Сохраняем уже полученный запрет.
+    else if (session.blocked === loading) setStatus(null);
+    schedule();
   }
   session.stopWatching = () => {
     closed = true;
     clearTimeout(timer);
   };
-  setStatus("Проверяем состояние проекта…");
-  void check();
+  if (initialStatus) {
+    applyStatus(initialStatus);
+    schedule();
+  } else {
+    setStatus(loading);
+    void check();
+  }
+  return check;
 }
 
 function closeProjectMenu(restoreFocus = false) {
@@ -403,28 +418,30 @@ function openProjectMenu(card, point) {
   menu.className = "project-menu";
   menu.innerHTML = `
     <div id="project-menu" role="menu" aria-label="${esc(opener.getAttribute("aria-label"))}">
-      <button type="button" role="menuitem" tabindex="-1" data-project-action="edit">
+      <button type="button" role="menuitem" tabindex="-1" data-project-action="edit"
+        aria-describedby="project-menu-edit-status">
         ${icon("pencil", 16)} Редактировать бриф
       </button>
       <button type="button" role="menuitem" tabindex="-1" class="project-menu-danger" data-project-action="delete">
         ${icon("trash-2", 16)} Удалить проект
       </button>
     </div>
-    <p class="project-menu-reason" role="status" hidden></p>`;
+    <p id="project-menu-edit-status" class="project-menu-reason" role="status" hidden></p>`;
   card.appendChild(menu);
-  const items = $$("[role=menuitem]", menu);
+  const [edit] = $$("[role=menuitem]", menu);
   projectMenu = {menu, opener, project};
-  watchProjectActivity(projectMenu, project, $(".project-menu-reason", menu), (busy) => {
-    for (const item of items) item.setAttribute("aria-disabled", String(busy));
+  const url = `/api/project-status?project=${encodeURIComponent(project)}`;
+  watchProjectActivity(projectMenu, url, $(".project-menu-reason", menu), (busy) => {
+    edit.setAttribute("aria-disabled", String(busy));
     const rect = opener.getBoundingClientRect();
     const left = point?.x ?? rect.right - menu.offsetWidth;
     const top = point?.y ?? rect.bottom + 5;
     menu.style.left = `${Math.max(8, Math.min(left, document.documentElement.clientWidth - menu.offsetWidth - 8))}px`;
     menu.style.top = `${Math.max(8, Math.min(top, document.documentElement.clientHeight - menu.offsetHeight - 8))}px`;
-  });
+  }, {busyLabel: "Редактирование брифа недоступно."});
   opener.setAttribute("aria-expanded", "true");
   opener.setAttribute("aria-controls", "project-menu");
-  items[0].focus({preventScroll: true});
+  edit.focus({preventScroll: true});
 }
 
 rail.addEventListener("contextmenu", (event) => {
@@ -568,11 +585,11 @@ function setPipeCount(count) {
   badge.textContent = count || "";
 }
 
-function renderPipe() {
+function renderPipe({reload = true} = {}) {
   setPipeCount(0);
   renderProjectMode();
   if (productionPanel()) {
-    return productionPanel().mount(state.project, state.episode, state.data);
+    return productionPanel().mount(state.project, state.episode, state.data, {reload});
   }
   if (typeof FactoryProduction !== "undefined") FactoryProduction.unmount();
   const d = state.data;
@@ -596,6 +613,11 @@ function renderPipe() {
   const auto = d.autonomy === "full";
   const checkNext = !auto && (d.next?.run || d.next?.stage) === "factcheck";
   const checkProblem = checkNext ? factCheckActionProblem(d.next.episode) : "";
+  const costsMoney = auto || d.next?.kind === "paid" && (d.next.run || d.next.stage) !== "render";
+  const budgetLabel = d.budget?.limit == null ? "Лимит бюджета не задан"
+    : `Лимит бюджета ${money(d.budget.limit)} · потрачено ${money(d.budget.spent || 0)}`;
+  const actionLabel = auto ? "Запустить конвейер с платными стадиями"
+    : costsMoney ? "Запустить платную стадию" : "Следующий шаг";
 
   // В шапке формат, а не легаси-type: у познавательного сериала type всё ещё
   // animated_series, и показывать это человеку значит врать о жанре, который
@@ -622,14 +644,15 @@ function renderPipe() {
              title="${esc(auto
                ? "идёт по шагам сам, пока не упрётся в человека или в потолок бюджета"
                : checkNext ? checkProblem || FACT_CHECK_NOTICE
-               : d.next?.kind === "paid"
-                 ? "платная стадия — сначала смета"
-                 : "текстовая стадия, провайдерам видео не платит")}"
+               : costsMoney
+                 ? budgetLabel
+                 : d.next?.kind === "paid" ? "Монтаж и сведение" : "Текстовая стадия")}"
              ${d.next?.kind === "unknown" || checkProblem ? "disabled" : ""}
-             >${auto ? "Запустить конвейер" : "Следующий шаг"}${
+             >${actionLabel}${
                d.next ? " · " + esc(d.next.stage) : " · одобрить и дальше"}</button>`
         : `<span class="muted">Конвейер прошёл: делать нечего или всё ждёт приёмки</span>`}
-      <button class="btn" id="estimate-btn">${icon("wallet", 16)} Смета эпизода</button>
+      ${costsMoney ? `<p class="muted">${esc(budgetLabel)}</p>` : ""}
+      <button class="btn" id="estimate-btn">${icon("wallet", 16)} ${auto ? "Смета проекта" : "Смета эпизода"}</button>
     </div>
   </header>
 
@@ -669,8 +692,8 @@ function renderPipe() {
         <button data-autonomy="full" aria-pressed="${auto}">Автономно</button>
       </div>
       <span class="hint-inline muted">${auto
-        ? "смета всего остатка и одно подтверждение на старте; дальше шаги идут подряд, пока не кончится работа, не откажет стадия или не понадобится человек"
-        : "по шагу за нажатие: перед платной стадией показывается смета"}</span>
+        ? "Шаги выполняются подряд в пределах бюджета проекта."
+        : "Одно нажатие запускает выбранную стадию."}</span>
     </div>
 
     <label class="setting">
@@ -713,10 +736,10 @@ function renderPipe() {
   </div></details>`;
 
   const stages = `<h2 class="sec">Запустить стадию
-      <span class="hint">смета показывается до траты</span></h2>
+      <span class="hint">${esc(budgetLabel)}</span></h2>
     <div class="stages">${stagesForProject().map((s) => `
       <button class="stage-btn" data-stage="${s.id}">
-        ${icon(s.icon, 17)}<b>${esc(s.label)}</b></button>`).join("")}</div>`;
+        ${icon(s.icon, 17)}<b>${esc(s.label)}</b>${s.id === "render" ? "" : "<small>Платная стадия</small>"}</button>`).join("")}</div>`;
 
   const taskBox = `<div id="task-box"></div>`;
 
@@ -1029,98 +1052,12 @@ function announceTask(task, versioned) {
     <button class="linkish" data-artifact="${esc(draft)}">Открыть ответ</button>`, !success);
 }
 
-/* Подтверждение автономного прогона: смета остатка ПО ВСЕМУ проекту и один
-   вопрос. Дальше режим не спрашивает ничего — ни сметы по шагам, ни одобрений,
-   — поэтому единственное честное место для вопроса здесь.
-
-   Ответ ждём обещанием: диалог живёт до нажатия, а решение человека нужно
-   раньше, чем уйдёт первый платный запрос. */
-function confirmAutonomous(project) {
-  return new Promise(async (resolve) => {
-    const needsCheck = (state.data?.episodes || []).some(ep => ep.fact_check && !ep.fact_check.passed);
-    let est;
-    try {
-      est = await api(`/api/estimate?project=${encodeURIComponent(project)}`);
-    } catch (e) {
-      toast("смету не посчитать: " + e.message, true);
-      resolve(false);
-      return;
-    }
-    const rows = est.episodes.map((ep) => `<tr><td>${esc(ep.episode)}</td>
-      <td class="muted">${esc(ep.rows.map((r) => r.stage).join(", ") || "—")}</td>
-      <td class="mono right">${money(ep.total)}</td></tr>`).join("")
-      // Серии без плана съёмки: их цену называет прогноз по брифу. Отказ
-      // отвечать («станет известно после раскадровки») хуже честного «от».
-      + (est.forecast
-        ? `<tr><td>${esc(est.forecast.episodes_without_plan.join(", "))}</td>
-             <td class="muted">по брифу: ${esc(est.forecast.rows
-               .map((r) => `${r.stage} ×${r.count}`).join(", ") || "—")}</td>
-             <td class="mono right">от ~${money(est.forecast.total)}</td></tr>`
-        : "");
-    const problems = est.problems.length
-      ? `<p class="note err">${est.problems.map(esc).join("<br>")}</p>` : "";
-    // Прогноз — не замер, и допущения, из которых он собран, человек обязан
-    // видеть рядом с числом: иначе «от ~$12» читается как обещание.
-    const assumptions = est.forecast
-      ? `<p class="note">Прогноз по брифу считан так: ${
-          esc(est.forecast.assumptions.join("; "))}. Музыка, эффекты и фоли в
-         него не входят — их в плане может не быть вовсе.</p>`
-      : "";
-    const total = est.total + (est.forecast?.total ?? 0);
-    const budget = est.budget
-      ? `<p class="note">Потолок ${money(est.budget.limit)}, потрачено
-         ${money(est.budget.spent)}; после этой сметы останется
-         ${money(est.budget.left - total)}. Стадия, вылезающая за потолок,
-         остановится сама.</p>`
-      : `<p class="note">Потолок бюджета не задан — режим остановится только
-         сам: когда работы кончатся, стадия откажет или понадобится человек.</p>`;
-    if (needsCheck && !state.text) await loadText();
-    if (state.project !== project) { resolve(false); return; }
-    const checkProblem = needsCheck ? factCheckServiceProblem() : "";
-
-    openDialog(`<h3>Запустить проект «${esc(project)}» автономно?</h3>
-      <p class="lead">Шаги пойдут подряд без подтверждений: панель будет
-        одобрять чекпоинты сама (в файле останется <span class="mono">approved_by:
-        auto</span>) и запускать платные стадии без сметы по каждой. Ниже —
-        остаток работ по всем сериям на сейчас; по ходу он может вырасти:
-        раскадровка следующих серий ещё не написана.</p>
-      <div class="tbl-wrap"><table>
-        <thead><tr><th>серия</th><th>стадии</th><th class="right">сумма</th></tr></thead>
-        <tbody>${rows || '<tr><td colspan="3" class="muted">платить пока не за что</td></tr>'}</tbody>
-        <tfoot><tr><td>Итого</td><td class="muted">тексты платятся токенами движка
-          и в сумму не входят</td>
-          <td class="mono right">${est.forecast ? "от ~" : ""}${
-            money(total)}</td></tr></tfoot>
-      </table></div>${assumptions}${problems}${budget}
-      ${needsCheck ? `<p class="note">${FACT_CHECK_NOTICE}</p>` : ""}
-      ${checkProblem ? `<p class="note err">${esc(checkProblem)}</p>` : ""}
-      <div class="actions">
-        <button class="btn ghost" data-close id="auto-cancel">Отмена</button>
-        <span class="spacer"></span>
-        <button class="btn primary" id="auto-confirm" ${checkProblem ? "disabled" : ""}>Запустить автономно</button>
-      </div>`, false, false, {onDismiss: () => resolve(false)});
-
-    $("#auto-confirm").addEventListener("click", () => {
-      resolve(true);
-      closeDialog();
-    });
-  });
-}
-
-/* Автономный режим ведёт СЕРВЕР (`factory/autopilot.py`): он одобряет
-   чекпоинты, принимает сгенерированное и запускает следующий шаг сам. В
-   браузере этой логики нет намеренно — закрытая вкладка не должна
-   останавливать прогон, а две цепочки (тут и там) спорили бы за одну задачу. */
-
-/* Попросить сервер начать автономный прогон. Смета показана и подтверждена
-   здесь же; дальше вопросов не будет — в этом и смысл режима. */
 async function startAutonomous() {
-  if (productionPanel()) { await productionPanel().launch({mode: "full"}); return; }
   const project = state.project;
-  if (!(await confirmAutonomous(project))) return;
   try {
+    if (productionPanel()) { await productionPanel().launch({mode: "full"}); return; }
     const result = await post("/api/autopilot", { project });
-    (result.lines || []).forEach((line) => toast(line));
+    (result.lines || []).forEach(line => toast(line));
     if (result.started) {
       trackTask(result.started);
       toast(`Запущено автономно: ${result.started.stage}`);
@@ -1128,56 +1065,14 @@ async function startAutonomous() {
       toast("Автономный режим: запускать нечего — смотри журнал");
     }
     await loadProject();
-  } catch (e) { toast(e.message, true); }
+  } catch (error) { toast(error.message, true); }
 }
 
 async function runStage(stage, episode = state.episode) {
-  if (productionPanel()) { await productionPanel().launch({mode: "checkpoints", stage}, episode); return; }
-  const project = state.project;
-  // Смета — до траты. Монтаж ничего не тратит, его спрашивать незачем.
-  if (stage === "render") {
-    await startStage(project, episode, stage);
-    return;
-  }
-  let est;
   try {
-    est = await api(`/api/estimate?project=${encodeURIComponent(project)}` +
-                    `&episode=${encodeURIComponent(episode)}`);
-  } catch (e) {
-    toast("смету не посчитать: " + e.message, true);
-    return;
-  }
-  const rows = est.rows.map((r) => `<tr><td>${esc(r.stage)}</td>
-    <td class="mono">${r.count}</td>
-    <td class="mono right">${money(r.cost)}</td></tr>`).join("");
-  const budget = est.budget
-    ? `<p class="note">Потрачено ${money(est.budget.spent)} из ${money(est.budget.limit)};
-       после этой сметы останется ${money(est.budget.left - est.total)}.</p>`
-    : `<p class="note">Потолок бюджета не задан (<span class="mono">budget_usd</span>
-       в project.json).</p>`;
-  const problems = est.problems.length
-    ? `<p class="note err">${est.problems.map(esc).join("<br>")}</p>` : "";
-
-  openDialog(`
-    <h3>Смета остатка · ${esc(project)} · ${esc(episode)}</h3>
-    <p class="lead">Считается по фактическим ценам карточек; уже снятое и принятое
-      не считается. Запускается стадия <b>${esc(stage)}</b> — она возьмёт из этого
-      остатка свою часть.</p>
-    <div class="tbl-wrap"><table>
-      <thead><tr><th>стадия</th><th>шт</th><th class="right">сумма</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="3" class="muted">платить не за что</td></tr>'}</tbody>
-      <tfoot><tr><td>Итого</td><td></td>
-        <td class="mono right">${money(est.total)}</td></tr></tfoot>
-    </table></div>${problems}${budget}
-    <div class="actions">
-      <button class="btn ghost" data-close>Отмена</button><span class="spacer"></span>
-      <button class="btn primary" id="confirm-run">Запустить ${esc(stage)}</button>
-    </div>`);
-
-  $("#confirm-run").addEventListener("click", async () => {
-    closeDialog();
-    await startStage(project, episode, stage);
-  });
+    if (productionPanel()) { await productionPanel().launch({mode: "checkpoints", stage}, episode); return; }
+    await startStage(state.project, episode, stage);
+  } catch (error) { toast(error.message, true); }
 }
 
 async function startStage(project, episode, stage) {
@@ -1842,7 +1737,7 @@ async function renderModels() {
             ${c.model === r.current.model && c.provider === r.current.provider
               ? " selected" : ""}
             title="${esc(c.reason || c.status)}"
-            >${esc(c.model)}${c.provider ? " · " + esc(c.provider) : ""} · ${price(c.price, c.price_unit)}${
+            >${esc(c.name || c.model)}${c.provider ? " · " + esc(c.provider) : ""} · ${price(c.price, c.price_unit)}${
               // Статус показываем, только когда он что-то меняет: `verified` у
               // серой строки читался как «проверено, но почему-то нельзя».
               // Почему нельзя — это причина, и её место здесь, а не статуса.
@@ -1861,7 +1756,7 @@ async function renderModels() {
         return blocked.length ? `<details class="mwhy">
           <summary>недоступно: ${blocked.length}</summary>
           ${blocked.map((c) =>
-            `<div><b>${esc(c.model)}</b> — ${esc(c.reason)}</div>`).join("")}
+            `<div><b>${esc(c.name || c.model)}</b> — ${esc(c.reason)}</div>`).join("")}
         </details>` : "";
       })()}
     </section>`).join("")}</div>`;
@@ -2195,7 +2090,8 @@ async function openNewProject(format, opener, project = null) {
   projectForm = session;
   if (target) {
     const submit = $("#np-create");
-    watchProjectActivity(session, target.project, $("#np-project-status"), (busy) => {
+    const url = `/api/project-status?project=${encodeURIComponent(target.project)}`;
+    watchProjectActivity(session, url, $("#np-project-status"), (busy) => {
       submit.disabled = creatingProject || busy;
     });
   }
@@ -2478,7 +2374,7 @@ document.addEventListener("click", async (e) => {
   }
   const projectAction = e.target.closest("[data-project-action]");
   if (projectAction && projectMenu?.menu.contains(projectAction)) {
-    if (projectMenu.blocked) return;
+    if (projectAction.getAttribute("aria-disabled") === "true") return;
     const {project, opener} = projectMenu;
     closeProjectMenu(true);
     if (projectAction.dataset.projectAction === "edit") await openNewProject(undefined, opener, project);
@@ -2599,17 +2495,9 @@ document.addEventListener("click", async (e) => {
   // Кнопка рядом с состоянием: человек, прочитавший «не пройдена», не должен
   // искать ту же стадию в полосе внизу экрана.
   if (e.target.closest("#fc-run")) { await runTextStage("factcheck", ""); return; }
-  // «Запустить конвейер» — это всегда СЛЕДУЮЩИЙ шаг резолвера: на пустом
-  // проекте он и есть первая фаза, а какая именно — решает жанр. Панель не
-  // выбирает стадию сама, иначе у конвейера появился бы второй порядок.
+  // Автопрогон и следующий отдельный шаг используют порядок стадий сервера.
   if (e.target.closest("#run-pipeline")) {
-    // Автономный режим не спрашивает сметы перед каждым шагом: человек уже
-    // выбрал его тумблером, а тратами там правит потолок бюджета. В ручном
-    // режиме смета показывается, как и раньше.
     const auto = state.data?.autonomy === "full";
-    // Автономный прогон ведёт СЕРВЕР: панель показывает смету, спрашивает один
-    // раз и просит начать. Своей цепочки шагов у браузера нет — закрытая
-    // вкладка не должна её обрывать.
     if (auto) { await startAutonomous(); return; }
     const next = state.data?.next;
     if (!next) { toast("Делать нечего: всё закрыто или ждёт приёмки"); return; }
@@ -2668,8 +2556,9 @@ async function askDeleteProject(project, opener) {
   if (!project || deletingProjects.has(project)) return;
   const request = ++projectDialogRequest;
   const canOpen = () => request === projectDialogRequest && opener.isConnected && !opener.closest("[inert]");
+  const url = `/api/delete?project=${encodeURIComponent(project)}`;
   let target;
-  try { target = await api(`/api/delete?project=${encodeURIComponent(project)}`); }
+  try { target = await api(url, {cache: "no-store"}); }
   catch (e) {
     if (canOpen()) toast(e.message, true);
     return;
@@ -2695,9 +2584,9 @@ async function askDeleteProject(project, opener) {
   pendingDeletion = session;
   const field = $("#dp-name");
   const submit = $("#dp-confirm");
-  watchProjectActivity(session, target.project, $("#dp-project-status"), (busy) => {
+  session.refreshStatus = watchProjectActivity(session, url, $("#dp-project-status"), (busy) => {
     if (!deletingProjects.has(target.project)) submit.disabled = busy || field.value !== target.name;
-  });
+  }, {initialStatus: target, pollInterval: 5000, onlyWhileBusy: true});
   if (!window.matchMedia?.("(max-width: 460px), (pointer: coarse)").matches)
     field.focus({preventScroll: true});
 }
@@ -2736,6 +2625,7 @@ async function deleteProject() {
         button.disabled = Boolean(session.blocked) || field.value !== name;
         field.readOnly = false;
         showDialogError(error, e.message);
+        if (e.status === 409) void session.refreshStatus();
       } else toast(e.message, true);
       return;
     }
@@ -2850,7 +2740,7 @@ async function saveProductionMode(changes) {
     if (state.project !== project) return;
     state.data.autonomy = saved.autonomy;
     state.data.bypass_permission = saved.bypass_permission;
-    renderPipe();
+    renderPipe({reload: false});
     await loadProject({refreshText: false});
   } catch (error) {
     if (error.status === 409) await pollTask({hydrate: true});
@@ -2914,20 +2804,32 @@ async function doReview(action, item) {
 }
 
 async function showEstimate() {
+  const {project, episode, data} = state;
+  const full = data?.autonomy === "full";
   try {
-    const est = await api(`/api/estimate?project=${encodeURIComponent(state.project)}` +
-                          `&episode=${encodeURIComponent(state.episode)}`);
-    const rows = est.rows.map((r) => `<tr><td>${esc(r.stage)}</td>
-      <td class="mono">${r.count}</td>
-      <td class="mono right">${money(r.cost)}</td></tr>`).join("");
-    openDialog(`<h3>Смета остатка · ${esc(state.episode)}</h3>
-      <p class="lead">Сколько ещё стоит доснять эпизод. Уже снятое и принятое не считается.</p>
+    const est = await api(`/api/estimate?project=${encodeURIComponent(project)}` +
+                          (full ? "" : `&episode=${encodeURIComponent(episode)}`));
+    if (state.project !== project || state.episode !== episode || (state.data?.autonomy === "full") !== full) return;
+    const forecast = est.forecast;
+    const total = est.total + (forecast?.total ?? 0);
+    const rows = full ? est.episodes.map(ep => `<tr><td>${esc(ep.episode)}</td>
+      <td>${esc(ep.rows.map(row => row.stage).join(", "))}</td>
+      <td class="mono right">${money(ep.total)}</td></tr>`).join("")
+      : est.rows.map(row => `<tr><td>${esc(row.stage)}</td><td class="mono">${row.count}</td>
+      <td class="mono right">${money(row.cost)}</td></tr>`).join("");
+    const projected = forecast ? `<tr><td>${esc(forecast.episodes_without_plan.join(", "))}</td>
+      <td>${esc(forecast.rows.map(row => `${row.stage} ×${row.count}`).join(", "))}</td>
+      <td class="mono right">от ~${money(forecast.total)}</td></tr>` : "";
+    openDialog(`<h3>Смета остатка · ${esc(full ? project : episode)}</h3>
       <div class="tbl-wrap"><table>
-        <thead><tr><th>стадия</th><th>шт</th><th class="right">сумма</th></tr></thead>
-        <tbody>${rows || '<tr><td colspan="3" class="muted">платить не за что</td></tr>'}</tbody>
+        <thead><tr>${full ? "<th>серия</th><th>стадии</th>" : "<th>стадия</th><th>шт</th>"}<th class="right">сумма</th></tr></thead>
+        <tbody>${rows || projected ? rows + projected : '<tr><td colspan="3" class="muted">платить не за что</td></tr>'}</tbody>
         <tfoot><tr><td>Итого</td><td></td>
-          <td class="mono right">${money(est.total)}</td></tr></tfoot>
+          <td class="mono right">${forecast ? "от ~" : ""}${money(total)}</td></tr></tfoot>
       </table></div>
+      ${forecast ? `<p class="note">Прогноз по брифу: ${esc(forecast.assumptions.join("; "))}.</p>` : ""}
+      ${est.budget ? `<p class="note">Из лимита ${money(est.budget.limit)} после этих работ останется
+        ${money(est.budget.left - total)}.</p>` : ""}
       ${est.problems.length ? `<p class="note err">${est.problems.map(esc).join("<br>")}</p>` : ""}`);
   } catch (e) { toast(e.message, true); }
 }

@@ -198,7 +198,7 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/api/project-edit", "/api/delete"):
                 name = (parse_qs(url.query).get("project") or [""])[0]
                 result = (webapp.project_edit_form(PROJECTS_ROOT, name) if path == "/api/project-edit"
-                          else webapp.project_deletion_info(PROJECTS_ROOT, name))
+                          else webapp.project_deletion_info(PROJECTS_ROOT, name, runner=RUNNER))
                 return self._json(result)
             if path == "/api/voices":
                 q = parse_qs(url.query)
@@ -219,8 +219,7 @@ class Handler(BaseHTTPRequestHandler):
                 q = parse_qs(url.query)
                 name = (q.get("project") or [""])[0]
                 episode = (q.get("episode") or [""])[0]
-                # Без серии — смета всего остатка проекта: её показывают перед
-                # стартом автономного прогона, который идёт по всем сериям.
+                # Запрос без серии собирает смету по всему проекту.
                 if not episode:
                     return self._json(webapp.project_estimate(
                         self._project_dir(name)))
@@ -310,10 +309,10 @@ class Handler(BaseHTTPRequestHandler):
         if not (global_request or production_write or path in _PROJECT_WRITES):
             yield
             return
-        if not _MANUAL_REQUEST.acquire(blocking=False):
+        if not _MANUAL_REQUEST.acquire(blocking=path == "/api/delete"):
             raise TaskBusyError("Панель уже выполняет другое действие. Повторите попытку.")
         try:
-            if path != "/api/new":
+            if path not in {"/api/new", "/api/delete"}:
                 project = None if global_request else self._project_dir(values.get("project", ""))
                 reference_change = path in {"/api/references", "/api/references/upload"}
                 launches = (path in {"/api/run", "/api/text", "/api/autopilot", "/api/voices"}
@@ -378,14 +377,9 @@ class Handler(BaseHTTPRequestHandler):
             # закрытая вкладка этому не мешает.
             try:
                 name = payload.get("project", "")
-                project = self._project_dir(name)
-                if webapp.versioned_project(project):
-                    confirmation = payload.get("confirmation")
-                    if not isinstance(confirmation, dict) or confirmation.get("mode") != "full":
-                        raise WebappError("Обновите смету и подтвердите полный прогон")
-                    return self._json(webapp.start_production(RUNNER, project, confirmation))
+                self._project_dir(name)
                 return self._json(autopilot.kick(
-                    RUNNER, PROJECTS_ROOT, name, repo_root=ROOT))
+                    RUNNER, PROJECTS_ROOT, name, repo_root=ROOT, confirmation=payload.get("confirmation", payload)))
             except WebappError as e:
                 if RUNNER.is_running():
                     return self._error(409, str(e))

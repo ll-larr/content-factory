@@ -127,3 +127,13 @@ def make_jpeg():
                  "-frames:v", "1", "-f", "mjpeg", str(path)])
         return path
     return _make
+
+
+@pytest.fixture
+def make_still():
+    """Кадр 512×288 с деталями, который ffprobe может распознать как image2."""
+    def _make(path):
+        _ffmpeg(["-f", "lavfi", "-i", "testsrc2=size=512x288", "-frames:v", "1",
+                 "-threads", "1", "-update", "1", str(path)])
+        return path
+    return _make

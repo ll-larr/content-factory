@@ -44,8 +44,8 @@ def step(runner, projects_root: Path | str, task: dict, *,
          repo_root: Path | str = Path(".")) -> dict | None:
     """Сделать следующий шаг за человека. None — шага не было, и это нормально.
 
-    После отдельного запуска сразу возвращается. В подтверждённом автономном
-    прогоне проверяет режим на каждом шаге и останавливается, если
+    После отдельного запуска сразу возвращается. В автономном прогоне
+    проверяет режим на каждом шаге и останавливается, если
 
     * стадия отказала — гнать следующую по сломанному входу нечего;
     * делать больше нечего;
@@ -54,8 +54,7 @@ def step(runner, projects_root: Path | str, task: dict, *,
       переписывал бы готовое за деньги.
     """
     name = (task or {}).get("project")
-    # full разрешает начать прогон. Продолжить можно только задачу из
-    # подтверждённой цепочки, даже если режим переключили во время работы.
+    # Прогон ведут задачи, запущенные автопилотом.
     if not name or task.get("status") != "done" or not task.get("autonomous"):
         return None
 
@@ -123,11 +122,11 @@ def kick(runner, projects_root: Path | str, project: str, *,
             "проект в ручном режиме: включи автономный тумблером или веди "
             "конвейер по шагу")
     if versioned_project(project_dir):
-        if (not isinstance(confirmation, dict) or type(confirmation.get("bypass_permission")) is not bool
-                or not isinstance(confirmation.get("expected_plans"), dict)
-                or not isinstance(confirmation.get("expected_inputs"), dict)):
-            raise WebappError("Откройте смету и подтвердите параметры полного прогона")
-        response = start_production(runner, project_dir, {**confirmation, "mode": "full"})
+        if not isinstance(confirmation, dict):
+            raise WebappError("Выберите серии для полного прогона")
+        if confirmation.get("mode", AUTONOMOUS) != AUTONOMOUS:
+            raise WebappError("Для автопилота выберите режим full")
+        response = start_production(runner, project_dir, {**confirmation, "mode": AUTONOMOUS})
         return {**response, "started": response["task"], "lines": []}
     if reason := full_run_fact_check_problem(project_dir, episode_ids(project_dir)):
         raise WebappError(reason)

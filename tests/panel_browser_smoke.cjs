@@ -20,7 +20,9 @@ const episodePlan = "#prod-content";
 const workflowDetail = "#workflow-detail";
 const projectHeader = "#prod-project-header";
 const readEstimate = `${projectHeader} button[data-prod="estimate"][data-view-only]`;
-const stepEstimate = `${workflowDetail} button[data-prod="estimate"]`;
+const stepRun = `${workflowDetail} button[data-prod="run"]`;
+const stepPermissions = `${workflowDetail} button[data-prod="run-permissions"]`;
+const multiEpisodeRun = 'button[data-prod="run-episodes"]';
 const stepButton = name => `.workflow-step[data-step-id="${name}"]`;
 const dialog = "#veil:not([hidden]) [role=dialog]";
 const frames = [[1440, 960], [390, 844]];
@@ -664,8 +666,30 @@ async function exerciseWidePreview(browser, gui, fixture, report, {timeline, tas
   report.actions.push("a denied Fullscreen API request uses the viewport fallback and Esc returns without changing the saved timeline");
 }
 
+function modelProfilesFixture(catalog, saved) {
+  return {...catalog, hardware: {gpu: "NVIDIA GeForce RTX 2060", vram_gb: 6, ram_gb: 32,
+    compute_capability: 7.5}, roles: catalog.roles.map(role => {
+    if (role.role !== "image") return role;
+    const existing = role.candidates.find(row => row.provider === "wangp" && row.model === saved);
+    const ready = {...existing, name: "Z-Image Turbo 6B", profile: {family: "Z-Image", quality: 3,
+      vram: [8, 12], ram: [24, 32], fit: "heavy", fit_reason: "У этого ПК 6 ГБ VRAM, ориентир от 8 ГБ.",
+      description: "Текстовая генерация кадров. Turbo рассчитана на быстрый перебор вариантов."}};
+    const light = {...existing, model: "fixture-speed", name: "FLUX.2 Klein Turbo 4B", profile: {family: "FLUX.2", quality: 2,
+      vram: [4, 6], ram: [16, 24], fit: "fits", description: "Ускоренная версия для коротких проб."}};
+    const missing = {...existing, model: "fixture-z-image-extended-research-controlnet-q4-k-m", local_available: false,
+      selectable: false, availability_status: "missing", reason: "Файлы модели WanGP отсутствуют",
+      name: "Z-Image Turbo Fun ControlNet v2.1 — экспериментальная сборка с длинным именем",
+      profile: {family: "Z-Image", quality: "special", vram: [6, 8], ram: [16, 24], fit: "trial",
+        fit_reason: "Модель близка к пределу по видеопамяти.", warning: "Нужен совместимый загрузчик ControlNet.",
+        description: "Создаёт изображение по управляющей карте ControlNet. При сравнении версий используйте одинаковое исходное изображение и управляющую карту. В этом варианте сжатые веса снижают требования к памяти и могут менять детализацию изображения."}};
+    const others = Array.from({length: 111}, (_, index) => ({...missing, model: `fixture-library-${index + 1}`,
+      name: `Модель справочника ${index + 1}`, profile: {quality: "unknown", fit: "unknown"}}));
+    return {...role, candidates: [...role.candidates.filter(row => row.provider !== "wangp"), ready, light, missing, ...others]};
+  })};
+}
+
 async function exercise(browser, fixture, artifacts, report, {expectCreation, enableCreatedEngine, setCodex, expectTextPost,
-  expectReferencePosts, releaseReference, expectLaunch, finishLaunch}) {
+  expectReferencePosts, releaseReference, expectLaunch, showModelProfiles}) {
   const gui = controls(browser);
   const images = report.screenshots;
   const writeShot = async (label, size) => {
@@ -749,12 +773,20 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   const overview = project => fixtureRead(`/api/project/${encodeURIComponent(project)}`);
   const savedBrief = project => fixtureRead("/api/project-edit", {project});
   const timeline = (project = fixture.created) => fixtureRead("/api/timeline", {project, episode: fixture.episode});
-  const noPermission = () => gui.evaluate(() => {
-    const grants = Array.from(document.querySelectorAll("[data-grant]"));
-    const fields = Array.from(document.querySelectorAll("[data-grant-fields]"));
+  const permissionsForm = `${dialog} form[data-prod-form="launch"]:has(#prod-run-permissions)`;
+  const noPermission = () => gui.evaluate(selector => {
+    const form = document.querySelector(selector);
+    const grants = Array.from(form.querySelectorAll("[data-grant]"));
+    const fields = Array.from(form.querySelectorAll("[data-grant-fields]"));
     return grants.length > 0 && grants.every(box => !box.checked) && fields.every(field => field.hidden)
-      && document.querySelector('input[name="limit_usd"]').value === "";
-  });
+      && form.querySelector('input[name="limit_usd"]').value === "";
+  }, [permissionsForm]);
+  const estimateIsReadOnly = () => gui.evaluate(selector =>
+    !document.querySelector(`${selector} :is([type=submit], [data-grant], [name=limit_usd])`), [dialog]);
+  const launchVersions = async project => {
+    const {preview} = await fixtureRead("/api/production/plan", {project, episode: fixture.episode});
+    return {expected_plans: {[fixture.episode]: preview.plan_sha}, expected_inputs: {[fixture.episode]: preview.approval_sha}};
+  };
   const initial = await state();
   const formatCard = format => `#welcome button[data-new-format="${format}"]`;
   const assertWelcome = async focusedFormat => {
@@ -1183,7 +1215,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   await gui.noDialog();
   await gui.click(gear);
   await gui.present(projectMenu, "Удалить проект");
-  await gui.click(`${projectMenu} [data-project-action="delete"][aria-disabled="false"]`);
+  await gui.click(`${projectMenu} [data-project-action="delete"]:not([aria-disabled="true"])`);
   await gui.present(`${dialog} #dp-form`);
   await gui.fill("#dp-name", projectInput.name);
   await gui.present("#dp-confirm:disabled");
@@ -1208,14 +1240,15 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   const savedAuto = await overview(fixture.created);
   assert.equal(savedAuto.autonomy, "full");
   assert.equal(savedAuto.bypass_permission, true);
-  await gui.present(`${stepEstimate}:enabled`, "Смета и запуск");
+  await gui.present(`${stepRun}:enabled`, "Запустить серию");
+  assert.equal(await gui.evaluate(key => Boolean(document.querySelector(key)), [multiEpisodeRun]), false);
   await gui.scrollTop();
   await fit("desktop-auto");
   await writeShot("desktop-auto", frames[0]);
-  await gui.click(stepEstimate);
+  await gui.click(readEstimate);
   await gui.present(`${dialog} h3`, "Смета · Авто");
-  await gui.present(`${dialog} .lead`, "byPass permission включён");
   await gui.present(`${dialog} .prod-quote-total`, "Без оплаты внешнему API");
+  assert.ok(await estimateIsReadOnly());
   await gui.cancel();
   await loadPage("Page.reload", {ignoreCache: true});
   await gui.project(fixture.created);
@@ -1226,11 +1259,12 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   assert.equal((await overview(fixture.created)).bypass_permission, false);
   await setMode("full");
   await gui.present(`${bypass}:enabled:not(:checked)`);
-  await gui.click(stepEstimate);
-  await gui.present(`${dialog} .lead`, "Прогон остановится у дублей");
+  await gui.present(`${stepRun}:enabled`, "Запустить серию");
+  await gui.click(readEstimate);
   await gui.present(`${dialog} .prod-quote-total`, "Без оплаты внешнему API");
+  assert.ok(await estimateIsReadOnly());
   await gui.cancel();
-  report.actions.push("the header persists Auto and byPass after reload, cancels the quote, and resets byPass on leaving Auto");
+  report.actions.push("the header persists Auto and byPass after reload, resets byPass on leaving Auto, and offers a read-only estimate");
   await setMode("manual");
   await gui.present(`${bypass}:disabled:not(:checked)`);
   assert.equal((await overview(fixture.created)).autonomy, "manual");
@@ -1277,6 +1311,29 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   const beforeAuto = (await state()).posts;
   await expectMode("checkpoints");
   await setMode("full");
+  await gui.click(`#project-bypass:has(${bypass}:enabled:not(:checked)) > span`);
+  await gui.present(`${bypass}:enabled:checked`);
+  await step("audio", "ready");
+  await openMaterials();
+  assert.equal(await gui.evaluate(key => Boolean(document.querySelector(
+    `${key} :is(.workflow-review, [data-prod="accept-candidate"])`)), [workflowDetail]), false);
+  await gui.click(`${workflowDetail} [data-prod="history"][data-item="${fixture.review}"]`);
+  await gui.present(`${dialog} .prod-compare`, "Выбранный дубль");
+  assert.equal(await gui.evaluate(key => Boolean(document.querySelector(`${key} [data-prod-form="decide"]`)), [dialog]), false);
+  await gui.cancel();
+  await gui.present(`${stepPermissions}:enabled`, "Внешние разрешения");
+  const autoRun = expectLaunch({project: fixture.filled, episodes: [fixture.episode], mode: "full",
+    bypass_permission: true, grants: [], limit_usd: 0, ...await launchVersions(fixture.filled)});
+  await gui.click(`${stepRun}:enabled`);
+  await autoRun.received();
+  await gui.noDialog();
+  autoRun.activate();
+  await gui.present('#prod-activity [data-tone="running"]', "В работе");
+  autoRun.finish();
+  await expectMode("full");
+  autoRun.clear();
+  report.actions.push("Auto starts directly with byPass enabled and hides manual acceptance in the workflow and take history");
+
   const {episodes} = await overview(fixture.filled);
   const {builds} = await fixtureRead("/api/production/builds", {project: fixture.filled, episode: fixture.episode});
   const episode = episodes.find(item => item.id === fixture.episode);
@@ -1316,7 +1373,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   await fit("desktop-wide-checkpoints", true);
   await checkDock(gui, report, "desktop-wide-checkpoints");
   await writeShot("desktop-wide-checkpoints", wideFrame);
-  assert.deepEqual((await state()).posts, [...beforeAuto, "/api/settings", "/api/settings"]);
+  assert.deepEqual((await state()).posts, [...beforeAuto, "/api/settings", "/api/settings", "/api/settings"]);
   report.actions.push("the automatic build opens in native fullscreen and remains accessible under checkpoints with its portrait aspect ratio");
 
   const projectPosts = (await state()).posts;
@@ -1331,6 +1388,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   await gui.scrollTop();
   await fit("desktop-plan");
   await writeShot("desktop-plan", frames[0]);
+  showModelProfiles(true);
   await gui.tab("models");
   await gui.present("#tab-models", "Исполнители и модели");
   const form = 'form[data-model-role="image"]';
@@ -1338,6 +1396,67 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   const model = `${form} select[name="model"]`;
   assert.equal(await gui.value(provider), "wangp");
   assert.equal(await gui.value(model), fixture.model.model);
+  const profileCard = '[data-model-card="image"] .prod-model-profile';
+  const catalog = 'details[data-model-catalog="image"]';
+  const search = `${catalog} [data-model-filter="query"]`;
+  const fitFilter = `${catalog} [data-model-filter="fit"]`;
+  const gradeFilter = `${catalog} [data-model-filter="grade"]`;
+  const modelCount = `${catalog} [data-model-count]`;
+  const longRow = `${catalog} [data-model-id="fixture-z-image-extended-research-controlnet-q4-k-m"]`;
+  await gui.present(".prod-model-hardware", "NVIDIA GeForce RTX 2060");
+  await gui.present(".prod-model-guide:not([open]) > summary", "Как читать названия версий");
+  await gui.click(".prod-model-guide > summary");
+  await gui.present(".prod-model-guide[open] > dl", "Ref2VA и MSR");
+  await gui.click(".prod-model-guide > summary");
+  await gui.present(profileCard, "3 · Хорошая");
+  await gui.present(profileCard, "Мало памяти");
+  await gui.present(`${form} button[type="submit"]:enabled`);
+  await gui.change(model, "fixture-speed");
+  await gui.present(`${profileCard} [data-fit="fits"]`, "Хватит памяти");
+  await gui.present(profileCard, "Сохранённая модель WanGP");
+  await gui.change(model, fixture.model.model);
+
+  await gui.present(`${catalog} > summary`, "114 · готово 2 · не установлено 112");
+  await gui.click(`${catalog} > summary`);
+  await gui.present(modelCount, "Показано 114 из 114");
+  await gui.fill(search, "ControlNet Q4");
+  await gui.press("Enter", 13);
+  await gui.present(modelCount, "Показано 1 из 114");
+  assert.deepEqual((await state()).posts, projectPosts, "Pressing Enter in the read-only catalog cannot save a pair");
+  await gui.change(fitFilter, "fits");
+  await gui.present(`${catalog} [data-model-empty]:not([hidden])`, "По этим фильтрам модели не найдены");
+  await gui.change(fitFilter, "trial");
+  await gui.change(gradeFilter, "special");
+  await gui.present(modelCount, "Показано 1 из 114");
+  await gui.present(longRow, "Не установлены");
+  await gui.present(longRow, "На пределе");
+  await gui.click(`${longRow} [data-version-details] > summary`);
+  await gui.present(`${longRow} [data-version-details][open]`, "сжатые веса снижают требования к памяти");
+  assert.equal(await gui.value(model), fixture.model.model, "Inspecting an unavailable version cannot change the model");
+  await gui.evaluate(key => { globalThis.smokeModelSearch = document.querySelector(key); }, [search]);
+  await gui.click('#prod-worker [data-prod="refresh-models"]');
+  await poll("catalog refresh preserves its controls", () => gui.evaluate(key => {
+    const current = document.querySelector(key);
+    return current && current !== globalThis.smokeModelSearch && current.value === "ControlNet Q4";
+  }, [search]));
+  assert.equal(await gui.value(fitFilter), "trial");
+  assert.equal(await gui.value(gradeFilter), "special");
+  await gui.present(`${longRow} [data-version-details][open]`, "сжатые веса");
+
+  for (const [size, label] of [[frames[0], "desktop-model-classification"], [compactFrames[1], "mobile-model-classification"]]) {
+    await viewport(size);
+    await gui.evaluate(key => document.querySelector(key).scrollIntoView({block: "center"}), [longRow]);
+    await fit(label);
+    assert.ok(await gui.evaluate(key => {
+      const row = document.querySelector(key);
+      const list = row.closest(".prod-model-catalog-list");
+      return row.scrollWidth <= row.clientWidth + 1 && list.scrollWidth <= list.clientWidth + 1;
+    }, [longRow]), `Long model names fit in ${label}`);
+    await writeShot(label, size);
+  }
+  await viewport(frames[0]);
+  await gui.click(`${catalog} > summary`);
+  report.actions.push("WanGP profiles separate PC compatibility from installation, search 114 versions without saving on Enter, keep filters and expanded help after refresh, and fit at 360px");
   await gui.scrollTop();
   await writeShot("desktop-models", frames[0]);
   await gui.change(provider, "wavespeed");
@@ -1356,6 +1475,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   assert.deepEqual((await state()).posts, projectPosts);
   report.actions.push("same ID appears for two providers, switching clears the choice, cancellation preserves the pair");
   report.actions.push("theme changes preserve unsaved model settings and send no POST requests");
+  showModelProfiles(false);
 
   await gui.tab("voices");
   await gui.present("#tab-voices", "Выбрать голос");
@@ -1383,13 +1503,30 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   await gui.click(`${projectHeader} [data-prod="production-settings"]`);
   const settings = `${dialog} form[data-prod-form="settings"]`;
   await gui.present(settings, "Размер");
-  assert.equal(await gui.value(`${settings} input[name="resolution"]`), "180x320");
+  const resolution = `${settings} input[name="resolution"]`;
+  assert.equal(await gui.value(resolution), "180x320");
+  assert.deepEqual(await gui.evaluate(key => Array.from(document.querySelector(key).list.options, option => option.value),
+    [resolution]), ["480p", "720p", "1080p"]);
+  assert.equal(await gui.evaluate(key => document.querySelector(key).checkValidity(), [resolution]), true);
   assert.equal(await gui.evaluate(key => document.querySelector(key).querySelector('[name="autonomy"], [name="bypass_permission"]') !== null, [settings]), false);
-  await gui.cancel();
+  const otherSettings = await gui.evaluate(key => Object.fromEntries(
+    ["fps", "num_frames", "segment_seconds", "budget_usd"].map(name => {
+      const value = document.querySelector(key).elements.namedItem(name).value;
+      return [name, value === "" ? null : Number(value)];
+    })), [settings]);
+  const save480p = expectTextPost("/api/settings", {project: fixture.filled, resolution: "480p", ...otherSettings});
+  await gui.fill(resolution, "480p");
+  await gui.click(`${settings} [type="submit"]`);
+  await save480p();
+  await gui.noDialog();
+  report.actions.push("production settings offer 480p, 720p and 1080p, allow dimensions, and submit 480p with the existing settings");
 
   await gui.click(readEstimate);
+  await gui.present(`${dialog} h3`, "Смета · По шагам");
+  await gui.present(`${dialog} .prod-quote-total`, "0.24");
   await gui.present(`${dialog} .prod-quote-total`, "Без оплаты внешнему API");
-  assert.equal(await gui.evaluate(() => document.querySelectorAll("#prod-quote input, #prod-quote [type=submit]").length), 0);
+  assert.ok(await estimateIsReadOnly());
+  await fit("desktop-estimate");
   await gui.cancel();
 
   await step("audio", "review");
@@ -1397,36 +1534,94 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   await gui.present(`${workflowDetail} .workflow-review [data-prod="accept-candidate"]:enabled`, "Принять дубль");
   await gui.scrollTop();
   await writeShot("desktop-workflow-review", frames[0]);
-  await gui.click(`${stepEstimate}[data-stage-id="audio"]`);
-  await gui.present(`${dialog} h3`, "Смета · По шагам · Звук");
-  await gui.present(`${dialog} .prod-quote-total`, "0.24");
-  await gui.present(`${dialog} .prod-quote-total`, "Без оплаты внешнему API");
+  assert.equal(await gui.evaluate(() => document.querySelectorAll('button[data-prod="estimate"]').length), 1);
+  const audioRun = `${stepRun}[data-stage-id="audio"]`;
+  const audioPermissions = `${stepPermissions}[data-stage-id="audio"]`;
+  await gui.click(`${audioPermissions}:enabled`);
+  await gui.present(`${dialog} h3`, "Внешние разрешения · Звук");
+  const limitInput = `${permissionsForm} input[name="limit_usd"]`;
+  const submitPermissions = `${permissionsForm} [type="submit"]`;
+  const permissionMessage = `${dialog} [data-prod-message]:not([hidden])`;
+  await gui.present(limitInput);
   assert.ok(await noPermission(), "Permissions and limit are empty before author selection");
-  await fit("desktop-estimate");
+  await fit("desktop-permissions");
+  await gui.click(`${submitPermissions}:enabled`);
+  await gui.present(permissionMessage, "Выберите внешние операции и входы");
+  await gui.click(`${permissionsForm} label:has(input[data-grant])`);
+  await gui.click(`${submitPermissions}:enabled`);
+  await gui.present(permissionMessage, "Выберите разрешённые входы внешней операции");
+  await gui.click(`${permissionsForm} label:has(input[name$="-text"])`);
+  await gui.click(`${submitPermissions}:enabled`);
+  await gui.present(permissionMessage, "Укажите лимит внешних работ в USD");
   assert.deepEqual((await state()).posts, projectPosts);
-  report.actions.push("voices, mixer, keys, cast, builds and production settings open, and the scoped estimate defaults to no grants or limit");
 
-  const {preview: launchPreview} = await fixtureRead("/api/production/plan", {project: fixture.filled, episode: fixture.episode});
-  const fakeRun = expectLaunch({project: fixture.filled, episodes: [fixture.episode], stage: "audio",
-    mode: "checkpoints", bypass_permission: false, grants: [], limit_usd: 0,
-    expected_plans: {[fixture.episode]: launchPreview.plan_sha}, expected_inputs: {[fixture.episode]: launchPreview.approval_sha},
+  const audioScope = {project: fixture.filled, episodes: [fixture.episode], stage: "audio",
+    mode: "checkpoints", bypass_permission: false, ...await launchVersions(fixture.filled)};
+  await gui.fill(limitInput, "0.5");
+  const permittedRun = expectLaunch({...audioScope, limit_usd: 0.5, grants: [{provider: "wavespeed", model: "sonilo_music",
+    roles: ["music"], episodes: [fixture.episode], item_ids: [fixture.music], inputs: ["text"]}],
   });
-  const confirmLaunch = '#prod-quote [type="submit"]';
-  await gui.click(`${confirmLaunch}:enabled`, {count: 2});
+  await gui.click(`${submitPermissions}:enabled`);
+  await permittedRun.received();
+  await gui.present(`${submitPermissions}:disabled`);
+  permittedRun.activate();
+  await gui.noDialog();
+  await gui.present('#prod-activity [data-tone="running"]', "В работе");
+  permittedRun.finish();
+  await expectMode("checkpoints");
+  permittedRun.clear();
+  await step("audio", "review");
+  report.actions.push("external permissions require an operation, selected inputs and a spending limit before the synthetic launch");
+
+  const activeAt = Date.now();
+  const fakeRun = expectLaunch({...audioScope, grants: [], limit_usd: 0}, {
+    run_id: "eta-smoke", status: "active", mode: "checkpoints", stage: "audio", current_stage: "audio",
+    current_episode: fixture.episode, episodes: [fixture.episode], started_at: new Date(activeAt).toISOString(), reservations: [],
+  });
+  await gui.click(`${audioRun}:enabled`, {count: 2});
   await fakeRun.received();
-  await gui.present(`${confirmLaunch}:disabled`);
+  await gui.noDialog();
+  await gui.present('#prod-activity [data-tone="running"]', "Запускаем");
+  assert.equal(await gui.evaluate(key => Boolean(document.querySelector(key)), [`${audioRun}:enabled`]), false);
   fakeRun.activate();
   await gui.noDialog();
   await gui.present('#prod-activity [data-tone="running"]', "В работе");
+  const etaItem = '#prod-activity [data-eta="item"]';
+  const etaStage = '#prod-activity [data-eta="stage"]';
+  await gui.present('#prod-activity [data-eta="pending"]', "Оцениваем время…");
+  fakeRun.setReservations([{attempt_id: "eta-attempt", item_id: fixture.music, episode: fixture.episode, stage: "audio",
+    provider: "wavespeed", model: "sonilo_music", status: "running", phase: "inference", progress: 25,
+    started_at: new Date(activeAt - 90_000).toISOString(), updated_at: new Date().toISOString()}]);
+  await gui.present(etaItem, "До конца музыкальной дорожки ≈");
+  assert.equal(await gui.evaluate(key => document.querySelector(key).textContent, [etaStage]), "",
+    "A single remaining item should have one countdown");
+  const etaBefore = await gui.evaluate(key => {
+    globalThis.smokeEtaLabel = document.querySelector(key);
+    return globalThis.smokeEtaLabel.textContent;
+  }, [etaItem]);
+  await poll("countdown ticks without replacing its element", () => gui.evaluate((key, previous) => {
+    const label = document.querySelector(key);
+    return label === globalThis.smokeEtaLabel && label.textContent !== previous;
+  }, [etaItem, etaBefore]));
+  await gui.tab("mixer");
+  await gui.present('#prod-background-activity:not([hidden]) [data-eta="item"]', "До конца музыкальной дорожки ≈");
+  await gui.tab("pipe");
+  await viewport(compactFrames[1]);
+  await fit("mobile-workflow-eta");
+  assert.equal(await gui.evaluate(() => {
+    const eta = document.querySelector("#prod-activity .workflow-eta");
+    return eta.scrollWidth <= eta.clientWidth + 1;
+  }), true);
+  await viewport(frames[0]);
   await gui.present(`${stepButton("audio")}[data-step-state="running"]`);
   await gui.present(`#project-mode label:has(${modeRadio("checkpoints")}:disabled)`);
-  await gui.present(`${projectHeader} #delete-project:disabled`);
+  await gui.present(`${projectHeader} #delete-project:enabled`);
   await gui.present(`${workflowDetail} [data-prod="accept-candidate"]:disabled`);
   await gui.scrollTop();
   await fit("desktop-workflow-active");
   await writeShot("desktop-workflow-active", frames[0]);
   await openMaterials();
-  await gui.present(`${workflowDetail} button[data-prod="estimate"][data-item="${fixture.music}"]:disabled`);
+  await gui.present(`${stepRun}[data-item="${fixture.music}"]:disabled`);
   await gui.click('#prod-activity button[data-prod="show-run"]');
   await gui.present(`${dialog} .workflow-log`, "Контрольный локальный прогон");
   await gui.escape();
@@ -1440,10 +1635,12 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   assert.equal((await state()).units[fixture.review].take_id, fixture.old_voice);
   fakeRun.finish();
   await gui.present(`${acceptTake}:enabled`);
+  assert.equal(await gui.evaluate(() => document.querySelector("#prod-activity .workflow-eta")), null);
   fakeRun.clear();
   await gui.cancel();
   assert.deepEqual((await state()).posts, projectPosts);
-  report.actions.push("a double click sends one synthetic launch and locks new work, candidate acceptance and mode changes until the task finishes");
+  report.actions.push("a double click starts the stage directly with one synthetic request and locks work, acceptance and mode changes during the run");
+  report.actions.push("the countdown updates in place, appears in the background status, fits at 360px and disappears when the run finishes");
 
   await gui.section("scenes");
   await gui.present(episodePlan, fixture.original);
@@ -1536,15 +1733,20 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   await gui.scrollTop();
   await fit("mobile-plan");
   await writeShot("mobile-plan", frames[1]);
-  await gui.click(`${stepEstimate}[data-stage-id="audio"]`);
+  await gui.click(readEstimate);
   await gui.present(`${dialog} .prod-quote-total`, "0.24");
-  assert.ok(await noPermission());
+  assert.ok(await estimateIsReadOnly());
   await fit("mobile-estimate");
   await writeShot("mobile-estimate", frames[1]);
   report.mobile = await gui.evaluate(() => ({width: innerWidth, height: innerHeight,
     documentWidth: document.documentElement.scrollWidth, dialogWidth: document.querySelector("#veil-body").getBoundingClientRect().width}));
   assert.equal(report.mobile.width, width);
   assert.ok(report.mobile.documentWidth <= width + 2, `Mobile document overflows: ${JSON.stringify(report.mobile)}`);
+  await gui.cancel();
+  await gui.click(`${audioPermissions}:enabled`);
+  await gui.present(limitInput);
+  assert.ok(await noPermission());
+  await fit("mobile-permissions");
   await gui.cancel();
   await gui.section("scenes");
   await gui.present(".prod-scene");
@@ -1571,7 +1773,7 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
     await viewport(size);
     await gui.scrollTop();
     await fit(`plan-${size[0]}`);
-    await gui.click(`${stepEstimate}[data-stage-id="audio"]`);
+    await gui.click(readEstimate);
     await gui.present(`${dialog} .prod-quote-total`, "0.24");
     await fit(`estimate-${size[0]}`);
     await gui.cancel();
@@ -1890,10 +2092,10 @@ async function exercise(browser, fixture, artifacts, report, {expectCreation, en
   const engineIssues = `${workflowDetail} .workflow-engine .engine-issues`;
   await gui.click(`${engineIssues} > summary`);
   await gui.present(`${engineIssues}[open] p`, "TYPESAFE_API_KEY");
-  assert.equal(await gui.evaluate(key => !!document.querySelector(`${key}:enabled`), [stepEstimate]), false);
+  assert.equal(await gui.evaluate(key => !!document.querySelector(`${key}:enabled`), [stepRun]), false);
   await gui.click(readEstimate);
   await gui.present(`${dialog} .prod-quote-total`, "Без оплаты внешнему API");
-  assert.equal(await gui.evaluate(() => !!document.querySelector('#prod-quote [type="submit"]')), false);
+  assert.ok(await estimateIsReadOnly());
   await gui.cancel();
   await setMode("checkpoints");
   await step("factcheck");
@@ -1959,9 +2161,11 @@ async function main() {
   let textFixtureEnabled = false;
   let codexAvailable = false;
   let jevKeySet = false;
+  let modelProfiles = false;
   let expectedTextPost;
   let expectedReferences;
   let productionLaunch;
+  let launchCount = 0;
   const savedText = new Map();
   let creation;
   function expectCreation(fields) {
@@ -1990,18 +2194,22 @@ async function main() {
       return expectedReferences !== batch;
     });
   }
-  function expectLaunch(body) {
-    assert.equal(productionLaunch, undefined, "Only one synthetic production launch is allowed");
+  function expectLaunch(body, run = null) {
+    assert.equal(productionLaunch, undefined, "Finish checking the current synthetic production launch");
     // Keep the first response pending through the second click, then let the panel poll a deterministic task.
     const response = Promise.withResolvers();
-    const flight = productionLaunch = {body, response};
+    const flight = productionLaunch = {body, response, run};
     return {
       received: () => poll("one intercepted production launch", () => {
         if (flight.error) throw flight.error;
         return !!flight.task;
       }),
       activate: () => { flight.active = true; response.resolve(); },
-      finish: () => { flight.task = {...flight.task, status: "done", finished_at: Date.now() / 1000}; },
+      setReservations: reservations => { flight.run = {...flight.run, reservations}; },
+      finish: () => {
+        flight.task = {...flight.task, status: "done", finished_at: Date.now() / 1000};
+        if (flight.run) flight.run = {...flight.run, status: "finished", finished_at: new Date().toISOString()};
+      },
       clear: () => { productionLaunch = undefined; },
     };
   }
@@ -2057,10 +2265,16 @@ async function main() {
             launch.error = error;
             return respond("Fetch.failRequest", {errorReason: "BlockedByClient"});
           }
-          launch.task = {id: "local-browser-run", kind: "production", project: fixture.filled,
-            episode: fixture.episode, stage: "audio", status: "running", lines: ["Контрольный локальный прогон"]};
+          launch.task = {id: `local-browser-run-${++launchCount}`, kind: "production", project: launch.body.project,
+            episode: launch.body.episodes[0], stage: launch.body.stage || "audio", status: "running",
+            lines: ["Контрольный локальный прогон"]};
+          if (launch.run) launch.task.run_id = launch.run.run_id;
           await launch.response.promise;
-          return fulfill({task: launch.task, run: null});
+          return fulfill({task: launch.task, run: launch.run});
+        }
+        if (["/api/run", "/api/autopilot", "/api/voices"].includes(requestPath)) {
+          report.errors.push(`Unexpected launch: ${requestPath}`);
+          return respond("Fetch.failRequest", {errorReason: "BlockedByClient"});
         }
         if (emptyProjects && creation && !creation.error && requestPath === "/api/new") {
           try {
@@ -2075,7 +2289,8 @@ async function main() {
           creation.received = true;
           return respond("Fetch.continueRequest");
         }
-        if (textFixtureEnabled && expectedTextPost?.pathname === requestPath && !expectedTextPost.error) {
+        if ((textFixtureEnabled || requestPath === "/api/settings") &&
+            expectedTextPost?.pathname === requestPath && !expectedTextPost.error) {
           let body;
           try {
             body = JSON.parse(request.postData);
@@ -2085,6 +2300,7 @@ async function main() {
             return respond("Fetch.failRequest", {errorReason: "BlockedByClient"});
           }
           expectedTextPost = undefined;
+          if (requestPath === "/api/settings") return fulfill({warnings: []});
           if (requestPath === "/api/models") {
             const text = {model: null, effort: null, ...body.models.text};
             savedText.set(body.project, text);
@@ -2123,6 +2339,15 @@ async function main() {
       }
       if (local && request.method === "GET" && requestPath === "/api/task" && productionLaunch?.active) {
         return fulfill({task: productionLaunch.task});
+      }
+      if (local && request.method === "GET" && requestPath === "/api/production/run" && productionLaunch?.active &&
+          productionLaunch.run && new URL(request.url).searchParams.get("project") === productionLaunch.body.project) {
+        return fulfill({run: productionLaunch.run});
+      }
+      if (local && modelProfiles && request.method === "GET" && requestPath === "/api/production/catalog" &&
+          new URL(request.url).searchParams.get("project") === fixture.filled) {
+        const response = await fetch(request.url);
+        return fulfill(modelProfilesFixture(await response.json(), fixture.model.model));
       }
       if (local && createdEngine && request.method === "GET" && requestPath === "/api/text" &&
           new URL(request.url).searchParams.get("project") === fixture.created) {
@@ -2175,6 +2400,7 @@ async function main() {
     await exercise(browser, fixture, artifacts, report, {
       expectCreation, expectTextPost, expectReferencePosts, expectLaunch,
       enableCreatedEngine: () => { createdEngine = true; },
+      showModelProfiles: value => { modelProfiles = value; },
       setCodex: available => { textFixtureEnabled = true; codexAvailable = available; },
       releaseReference: run => fs.writeFile(path.join(work, `reference-${run}.ready`), ""),
     });

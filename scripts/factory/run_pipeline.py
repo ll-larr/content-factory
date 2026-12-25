@@ -74,8 +74,8 @@ def _approve_texts(root: Path, run: dict) -> None:
         if rel.parts[0] == "episodes":
             if rel.parts[1] not in run["episodes"]:
                 continue
-            if (path.parent / "shots.json").exists():
-                continue  # Сценарий готового плана не переодобряется в том же прогоне.
+            if not run["bypass_permission"] and (path.parent / "shots.json").exists():
+                continue
         if not artifact_written(path) or artifact_state(root, path) == "approved":
             continue
         if rel.name == "script.md":
@@ -151,7 +151,7 @@ def _media(root: Path, episode: str, run: dict, stage: str | None, item_id: str 
             message = f"{item}: {outcome.get('problem') or outcome['status']}"
             declined[item] = message
             failures.append(message)
-        else:
+        elif not run["bypass_permission"]:
             try:
                 _accept(root, episode, run, item, outcome["take"])
             except (production.ProductionConflict, takes.TakeConflict) as exc:
@@ -223,7 +223,7 @@ def _recover(root: Path, run: dict) -> list[dict]:
             except (OSError, ValueError):
                 continue
         outcomes.append(row)
-        if row["status"] == "published" and run["mode"] == "full":
+        if row["status"] == "published" and run["mode"] == "full" and not run["bypass_permission"]:
             manifest = Manifest(root / "manifest.json")
             candidate = next((take for take in takes.list_candidates(manifest, item)
                               if take["attempt_id"] == row["attempt_id"]), None)
@@ -241,12 +241,27 @@ def _drive_full(root: Path, run: dict) -> None:
     run_id = run["run_id"]
     while True:
         _active(root, run_id)
+        if run["bypass_permission"]:
+            _approve_texts(root, run)
         for episode in run["episodes"]:
             directory = root / "episodes" / episode
-            if (directory / "shots.json").is_file():
+            if ((directory / "shots.json").is_file()
+                    or run["bypass_permission"] and artifact_state(root, directory / "script.md") == "approved"):
                 _bind(root, episode, run, assign=run["bypass_permission"] and (directory / "audio.json").is_file())
-        _approve_texts(root, run)
-        step = next_stage(root, episodes=run["episodes"], excluded_units=set(declined))
+        review_problems = {}
+        if run["bypass_permission"]:
+            changed = False
+            for episode in run["episodes"]:
+                accepted, review_problems[episode] = production.accept_pending(root, episode, run_id)
+                changed = changed or bool(accepted)
+                for item in accepted:
+                    print(f"{item} · принят автоматически", flush=True)
+            if changed:
+                continue
+        else:
+            _approve_texts(root, run)
+        step = next_stage(root, episodes=run["episodes"], excluded_units=set(declined),
+                          ignore_selected_review=run["bypass_permission"])
         if step is None:
             unfinished = [ep for ep in run["episodes"] if build_plan(root, ep)["assembly"]["status"] != "ready"]
             if unfinished:
@@ -260,6 +275,9 @@ def _drive_full(root: Path, run: dict) -> None:
         if state in seen:
             raise PipelineError(f"Стадия {stage} не завершилась. Проверьте её входы и журнал")
         seen.add(state)
+        if stage == "production_review" and run["bypass_permission"]:
+            issues = [*review_problems[episode].values(), *declined.values()]
+            raise PipelineError(". ".join(issues) or f"{episode}: нет актуальных дублей для автоматической приёмки")
         if stage in PAID_STAGES or stage in {"production_review", "production_blocked"}:
             _media(root, episode, run, stage, None, declined)
             continue

@@ -9,13 +9,17 @@ from pathlib import Path
 
 VALID_QUALITY = {"high": 5, "budget": 10}  # режим -> секунд на отрезок (спека §4)
 VALID_STRICTNESS = {"low", "medium", "high"}
-VALID_RESOLUTIONS = {"720p", "1080p"}
+VALID_RESOLUTIONS = ("720p", "1080p")
 RETENTION_MODES = ("off", "natural", "enhanced", "maximum")
 DEFAULT_RETENTION_MODE = "natural"
 
 
+def resolution_presets(schema_version: int) -> tuple[str, ...]:
+    return ("480p", *VALID_RESOLUTIONS) if schema_version == 2 else VALID_RESOLUTIONS
+
+
 def valid_resolution(value, schema_version: int) -> bool:
-    return isinstance(value, str) and (value in VALID_RESOLUTIONS or schema_version == 2 and
+    return isinstance(value, str) and (value in resolution_presets(schema_version) or schema_version == 2 and
                                        re.fullmatch(r"[1-9]\d{0,4}x[1-9]\d{0,4}", value) is not None)
 
 # Языки, на которых конвейер умеет делать контент. Список открытый: добавить
@@ -32,6 +36,8 @@ DEFAULT_PROVIDER_BY_TYPE = {
     "animated_film": "runware",
     "animated_series": "runware",
 }
+
+WAVESPEED_AUTO_MODELS = {"image": "wavespeed_auto_image", "video": "wavespeed_auto_video"}
 
 # Разложение старого поля `type` на жанр и формат. Раньше они были смешаны в
 # одном значении, и «shorts» смешивал формат с жанром: познавательный шортс
@@ -414,6 +420,18 @@ def _visual_mode(data: dict, genre: str) -> str:
     return mode
 
 
+def validate_wavespeed_auto_model(role: str, entry, version: int) -> None:
+    model = entry.get("model") if isinstance(entry, dict) else entry
+    if model not in WAVESPEED_AUTO_MODELS.values():
+        return
+    if version != 2 or model != WAVESPEED_AUTO_MODELS.get(role):
+        raise ProjectError(f"models.{role}: этот вариант автоподбора доступен только для своей роли в проекте версии 2")
+    if not isinstance(entry, dict) or entry.get("provider") != "wavespeed":
+        raise ProjectError(f"models.{role}: для автоподбора выберите WaveSpeed")
+    if entry.get("tier") is not None:
+        raise ProjectError(f"models.{role}: автоподбор WaveSpeed сам определяет параметры модели")
+
+
 def load_project(path: Path) -> Project:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -446,6 +464,12 @@ def load_project(path: Path) -> Project:
         entry = data["models"][m]
         if isinstance(entry, dict) and "model" not in entry:
             raise ProjectError(f"models.{m} object is missing required 'model'")
+        validate_wavespeed_auto_model(m, entry, version)
+
+    audio = data["models"].get("audio")
+    if isinstance(audio, dict):
+        for role, entry in audio.items():
+            validate_wavespeed_auto_model(f"audio.{role}", entry, version)
 
     # Разрешение: top-level или models.video.resolution; default 720p
     resolution = data.get("resolution")
@@ -454,8 +478,9 @@ def load_project(path: Path) -> Project:
         resolution = video_entry.get("resolution")
     resolution = resolution or "720p"
     if not valid_resolution(resolution, version):
-        raise ProjectError(
-            f"unknown resolution: {resolution!r} (allowed: {sorted(VALID_RESOLUTIONS)})")
+        presets = ", ".join(resolution_presets(version))
+        exact = " or an exact WIDTHxHEIGHT size" if version == 2 else ""
+        raise ProjectError(f"unknown resolution: {resolution!r} (allowed: {presets}{exact})")
 
     quality = data.get("quality_mode", "high")
     if quality not in VALID_QUALITY:

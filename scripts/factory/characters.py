@@ -18,7 +18,8 @@ class CharacterError(ValueError):
 
 _CARD_KEYS = ("id", "name", "appearance", "appearance_revision", "source_ref",
               "loras", "voice_profile", "approved", "aliases")
-_CHARACTER_TOKEN = re.compile(r"\{\{\s*char\s*:\s*([\w.\-]+)\s*\}\}")
+CHARACTER_TOKEN_NAME = r"[\w.-]+(?: +[\w.-]+)*"
+_CHARACTER_TOKEN = re.compile(r"\{\{\s*char\s*:\s*(" + CHARACTER_TOKEN_NAME + r")\s*\}\}")
 _STAGES = {"portrait": "portrait", "character_ref": "portrait", "image": "image",
            "frame": "image", "storyboard": "image", "video": "video", "segment": "video"}
 

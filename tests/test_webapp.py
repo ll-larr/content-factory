@@ -100,17 +100,16 @@ class ProductionRunner:
         return meta
 
 
-def test_panel_start_requires_current_confirmation_and_pins_explicit_bypass(root):
+@pytest.mark.parametrize(("override", "bypass"), [({}, True), ({"bypass_permission": False}, False)])
+def test_panel_full_start_pins_project_bypass_or_explicit_override(root, override, bypass):
     project = _production_project(root)
     runner = ProductionRunner()
-    payload = {"mode": "full", "episodes": ["ep01"]}
-    with pytest.raises(webapp.WebappError, match="смет"):
-        webapp.start_production(runner, project, payload)
+    with pytest.raises(webapp.WebappError, match="серии"):
+        webapp.start_production(runner, project, {"mode": "full"})
 
-    preview = webapp.production_plan_view(project, "ep01")["preview"]
-    payload.update(expected_plans={"ep01": preview["plan_sha"]}, expected_inputs={"ep01": preview["approval_sha"]})
+    payload = {"mode": "full", "episodes": ["ep01"], **override}
     run = webapp.start_production(runner, project, payload)["run"]
-    assert run["bypass_permission"] is False
+    assert run["bypass_permission"] is bypass
     with pytest.raises(webapp.WebappError, match="прогон|задач"):
         webapp.start_production(runner, project, payload)
     assert len(runner.started) == 1
@@ -150,6 +149,63 @@ def test_panel_plan_quote_uses_a_single_read_and_redacts_machine_values(root, mo
     assert combined["plan"]["plan_sha"] == combined["preview"]["plan_sha"]
     assert secret not in json.dumps(combined)
     assert "private" not in json.dumps(combined)
+
+
+def test_wavespeed_auto_panel_uses_supported_durations_and_quotes_end_frame(root, tmp_path):
+    from factory.models import find_card
+    from factory.project import WAVESPEED_AUTO_MODELS
+    from test_production_plan import accept, png, write
+
+    project = _production_project(root)
+    pairs = {role: {"provider": "wavespeed", "model": model} for role, model in WAVESPEED_AUTO_MODELS.items()}
+    webapp.set_project_models(project, pairs, KNOWLEDGE)
+    empty = webapp.production_plan_view(project, "ep01")
+    assert empty["plan"]["shots_plan_exists"] is False
+    assert empty["launch"]["autonomy"] == "full" and empty["launch"]["bypass_permission"] is True
+    for role, pair in pairs.items():
+        assert empty["launch"]["models"][role] == {**pair, "model_label": "Авто по жанру и сцене"}
+
+    durations = webapp.project_overview(project, KNOWLEDGE)["segment_options"]
+    assert 5 in durations and durations == sorted(set(durations))
+    with pytest.raises(webapp.WebappError, match="WaveSpeed поддерживает длительности"):
+        webapp.set_project_settings(project, {"segment_seconds": max(durations) + 1}, KNOWLEDGE)
+    webapp.set_project_settings(project, {"segment_seconds": 5}, KNOWLEDGE)
+
+    directory = project / "episodes" / "ep01"
+    write(directory / "shots.json", {"episode": "ep01",
+          "frames": [{"n": 1, "id": "door", "prompt": "Station entrance"},
+                     {"n": 2, "id": "light", "prompt": "Platform in the morning"}],
+          "segments": [{"n": 1, "id": "arrive", "start_frame_id": "door", "end_frame_id": "light", "prompt": "Move inside"}]})
+    write(directory / "audio.json", {})
+    for name in ("door", "light"):
+        accept(project, f"ep01/storyboard/{name}", png(tmp_path / f"{name}.png"))
+
+    combined = webapp.production_plan_view(project, "ep01")
+    item_id = "ep01/segments/arrive"
+    unit = next(unit for unit in combined["plan"]["units"] if unit["item_id"] == item_id)
+    item = next(item for item in combined["preview"]["items"] if item["item_id"] == item_id)
+    assert combined["plan"]["plan_sha"] == combined["preview"]["plan_sha"]
+    assert unit["model_auto"] == WAVESPEED_AUTO_MODELS["video"] and unit["model_reason"]
+    assert unit["model"] != unit["model_auto"]
+    card = find_card(KNOWLEDGE, unit["model"])
+    assert unit["model_label"] == card["display_name"]
+    assert card["providers"]["wavespeed"]["supports_start_end"] is True
+    assert item["estimate_usd"] > 0
+    assert {entry["field"] for entry in item["inputs"]} >= {"start_frame", "end_frame"}
+    assert webapp.project_overview(project, KNOWLEDGE)["episodes"][0]["production"]["statuses"][item_id] == "ready"
+
+    estimate = webapp.episode_estimate(project, "ep01", KNOWLEDGE)
+    row = next(row for row in estimate["rows"] if row["item_id"] == item_id)
+    assert row["cost"] == item["estimate_usd"]
+    for key in ("model", "model_label", "model_reason", "model_auto"):
+        assert row[key] == item[key] == unit[key]
+
+    webapp.set_project_models(project, {"video": {"model": "grok_video_v15", "provider": "wavespeed"}}, KNOWLEDGE)
+    manual = webapp.production_plan_view(project, "ep01")
+    item = next(item for item in manual["preview"]["items"] if item["item_id"] == item_id)
+    assert item["model"] == "grok_video_v15" and not item["model_auto"]
+    assert item["status"] == "blocked" and item["estimate_usd"] is None
+    assert any("конечный кадр" in problem or "end frame" in problem for problem in item["problems"])
 
 
 def test_public_report_preserves_source_links_and_redacts_local_paths(monkeypatch):
@@ -506,6 +562,38 @@ def test_settings_keep_other_fields_intact(root):
     assert saved["theme"] == PROJECT["theme"]
     assert saved["models"] == PROJECT["models"]
     assert saved["budget_usd"] == PROJECT["budget_usd"]
+
+
+@pytest.mark.parametrize(("format_id", "aspect"), [("wide_16x9", "16:9"), ("shorts_9x16", "9:16")])
+def test_v2_panel_saves_480p_for_the_wangp_frame_plan(root, format_id, aspect):
+    duration = {"duration_sec": 5} if format_id == "shorts_9x16" else {"episodes": 1, "episode_duration_sec": 5}
+    webapp.create_project(root, {"name": "frame-preset", "genre": "live_action", "theme": "Дождь",
+                                 "format": format_id, **duration}, KNOWLEDGE)
+    project = root / "frame-preset"
+    brief_path = project / "project.json"
+    brief = json.loads(brief_path.read_bytes())
+    brief["models"]["image"] = {"provider": "wangp", "model": "fixture-image"}
+    brief_path.write_text(json.dumps(brief), encoding="utf-8")
+    shots = project / "episodes/ep01/shots.json"
+    shots.write_text(json.dumps({"episode": "ep01", "frames": [{"n": 1, "id": "intro", "prompt": "Rain"}]}),
+                     encoding="utf-8")
+
+    with pytest.raises(webapp.WebappError, match="480p, 720p, 1080p.*ШИРИНАxВЫСОТА"):
+        webapp.set_project_settings(project, {"resolution": "360p"}, KNOWLEDGE)
+    saved = webapp.set_project_settings(project, {"resolution": "480p"}, KNOWLEDGE)
+    assert saved["resolution"] == webapp.project_overview(project, KNOWLEDGE)["resolution"] == "480p"
+    plan = webapp.production_plan_view(project, "ep01")["plan"]
+    frame = next(unit for unit in plan["units"] if unit["kind"] == "frame")
+    assert frame["provider"] == "wangp"
+    assert frame["params"]["resolution"] == "480p" and frame["params"]["aspect_ratio"] == aspect
+
+
+def test_legacy_panel_can_only_save_legacy_presets(root):
+    project = root / "pilot"
+    original = (project / "project.json").read_bytes()
+    with pytest.raises(webapp.WebappError, match="720p, 1080p$"):
+        webapp.set_project_settings(project, {"resolution": "480p"}, KNOWLEDGE)
+    assert (project / "project.json").read_bytes() == original
 
 
 # --- текстовые стадии в панели --------------------------------------------

@@ -12,8 +12,11 @@ import shutil
 import tempfile
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from statistics import fmean
+from time import monotonic
 from uuid import uuid4
 
 from factory import takes
@@ -25,11 +28,14 @@ from factory.artifact import has_canonical
 from factory.preprod import (PAID_STAGES, artifact_state, episode_cast, fact_check_problem,
                              full_run_fact_check_problem, genre_stage_problem, project_artifacts, unit_stage)
 from factory.production_plan import build_plan
-from factory.project import load_project
+from factory.project import WAVESPEED_AUTO_MODELS, load_project
 from factory.providers import get_provider
 from factory.providers.base import BaseHTTPProvider, ProviderError, ProviderJobFailed
 from factory.providers.local_state import LockBusy, lock_file
+from factory.providers.wavespeed import WaveSpeedProvider
+from factory.providers.wavespeed_contract import resolve_contract
 from factory.safety import inside, is_safe_name
+from factory.scene_models import AUTO_CANDIDATES, with_pending_media
 
 KNOWLEDGE_DIR = Path(__file__).resolve().parents[2] / "knowledge"
 LOCAL = {"wangp", "voicestudio"}
@@ -45,11 +51,16 @@ STAGE_ROLES = {
     "characters": {"portrait"}, "storyboard": {"image"}, "segments": {"video"},
     "audio": {"tts", "music", "sfx"}, "foley": {"foley"}, "lipsync": {"lipsync"},
 }
+_AUTO_GRANT_ROLES = {
+    WAVESPEED_AUTO_MODELS["image"]: {"portrait", "image"},
+    WAVESPEED_AUTO_MODELS["video"]: {"video"},
+}
 READY_STATES = {"completed", "complete", "success", "succeeded", "done", "ready"}
 FAIL_STATES = {"failed", "error", "expired"}
 CANCEL_STATES = {"cancelled", "canceled"}
 QUEUE_STATES = {"queued", "created", "pending"}
 RUNNING_STATES = {"processing", "in_progress", "running", "starting", "in progress"}
+_PROVIDER_STATUS_BUDGET = 2.0
 
 
 class ProductionError(ManifestError):
@@ -196,8 +207,11 @@ def _approval_sha(root: Path, plan: dict, project, items: list[dict]) -> str:
 def _external_price(provider, unit: dict, params: dict, card: dict | None = None) -> Decimal:
     if getattr(provider, "unit", None) not in {"$", "USD"}:
         raise ProductionError("цена исполнителя не подтверждена в USD")
-    if card and getattr(provider.estimate, "__func__", None) is BaseHTTPProvider.estimate:
-        tariff = provider._pv(card)
+    estimate_method = getattr(provider.estimate, "__func__", None)
+    tariff = provider._pv(card) if card and isinstance(provider, BaseHTTPProvider) else {}
+    if tariff.get("contract") and estimate_method is WaveSpeedProvider.estimate:
+        return _money(resolve_contract(card, params).estimate(), "цена исполнителя")
+    if tariff and estimate_method in {BaseHTTPProvider.estimate, WaveSpeedProvider.estimate}:
         tier = tariff.get("tiers", {}).get(params.get("tier") or tariff.get("default_tier")) or {}
         fixed = tier.get("usd_per_image", tariff.get("usd_per_image"))
         if fixed is not None:
@@ -256,6 +270,7 @@ def _preview(root: Path, plan: dict, project, manifest: Manifest) -> dict:
     items = []
     for unit in plan["units"]:
         item = {key: unit.get(key) for key in ("item_id", "kind", "role", "provider", "model", "version",
+                                               "model_auto", "model_label", "model_reason",
                                                "status", "input_sha", "required", "current", "attempt_id", "reuse_reason")}
         item["role"] = _role(unit)
         local = unit["provider"] in LOCAL
@@ -275,7 +290,10 @@ def _preview(root: Path, plan: dict, project, manifest: Manifest) -> dict:
                 elif unit["provider"] and unit["model"]:
                     adapter = get_provider(unit["provider"], KNOWLEDGE_DIR)
                     params = _external_params(unit["params"])
-                    card = _provider_card(adapter, unit, params, future=unit.get("media_dependencies"))
+                    future = _future_media(unit, item["inputs"])
+                    card = _provider_card(adapter, unit, params, future=future)
+                    if unit["provider"] == "wavespeed":
+                        params = with_pending_media(params, future)
                     item["contract_sha"] = _contract_sha(card)
                     amount = _external_price(adapter, unit, params, card)
                     item["estimate_usd"], item["estimate_exact"] = float(amount), str(amount)
@@ -319,6 +337,8 @@ def _grants(grants, episodes: list[str]) -> list[dict]:
                                             or any(not isinstance(name, str) or name not in MEDIA | TEXT | {"text"}
                                                    for name in inputs)))):
             raise ProductionError("некорректная пара, роль или область внешнего разрешения")
+        if model in _AUTO_GRANT_ROLES and (provider != "wavespeed" or set(roles) - _AUTO_GRANT_ROLES[model]):
+            raise ProductionError("автоподбор WaveSpeed не разрешает указанные роли или провайдера")
         result.append({"provider": provider, "model": model, "roles": list(roles),
                        "episodes": list(scope), "item_ids": list(item_ids) if item_ids is not None else None,
                        "inputs": list(inputs) if inputs is not None else None})
@@ -327,9 +347,16 @@ def _grants(grants, episodes: list[str]) -> list[dict]:
 
 def _match(run: dict, episode: str, unit: dict) -> dict | None:
     return next((grant for grant in run["grants"]
-                 if grant["provider"] == unit["provider"] and grant["model"] == unit["model"]
+                 if grant["provider"] == unit["provider"] and _approved_model(grant["model"], unit)
                  and _role(unit) in grant["roles"] and episode in grant["episodes"]
                  and (grant["item_ids"] is None or unit["item_id"] in grant["item_ids"])), None)
+
+
+def _approved_model(approved: str, unit: dict) -> bool:
+    if approved not in AUTO_CANDIDATES:
+        return approved == unit["model"]
+    return (unit["provider"] == "wavespeed" and unit.get("model_auto") == approved
+            and _role(unit) in _AUTO_GRANT_ROLES[approved] and unit["model"] in AUTO_CANDIDATES[approved])
 
 
 def _settings_sha(raw: dict) -> str:
@@ -421,13 +448,43 @@ def stage_text_files(live: Manifest, run_id: str, changes: dict[Path, bytes], *,
         if not inside(root, path) or path != path.resolve():
             raise ProductionError("выход текстовой стадии должен находиться внутри проекта")
         rel = path.relative_to(root).as_posix()
+        digest = hashlib.sha256(payload).hexdigest()
         if decision:
             if rel not in tracked or not rel.endswith(".md"):
                 raise ProductionError("текст не входит в согласованный прогон")
+            if rel.startswith("episodes/") and rel.split("/")[1] != episode:
+                raise ProductionError("текст не входит в текущую серию")
+            if rel == f"episodes/{episode}/script.md" and run["bindings"][episode]["files"]["shots.json"]:
+                from factory.artifact import load_artifact, split_frontmatter
+                from factory.preprod import dependencies
+                from factory.text.factcheck import _script_context_sha
+
+                if not run["bypass_permission"]:
+                    raise ProductionConflict(f"{rel}: готовая раскадровка требует ручной приёмки сценария")
+                binding = run["bindings"][episode]
+                _verify_bound_artifacts(root, episode, binding)
+                current = load_artifact(path)
+                meta, body = split_frontmatter(payload.decode("utf-8").replace("\r\n", "\n"), path)
+                proposed = replace(current, meta=meta, body=body)
+                if (not body or body != current.body
+                        or _script_context_sha(proposed) != _script_context_sha(current)):
+                    raise ProductionConflict(f"{rel}: текст или авторские поля сценария изменились")
+                deps = [{"path": dep.relative_to(root).as_posix(), "sha": load_artifact(dep).sha}
+                        for dep in dependencies(root, current)]
+                expected = {"status": "approved", "content_sha": current.sha, "approved_by": "auto",
+                            "approved_run_id": run_id, "approved_mode": run["mode"],
+                            "depends_on": deps or current.meta.get("depends_on")}
+                if any(meta.get(key) != value for key, value in expected.items()):
+                    raise ProductionConflict(f"{rel}: версия решения или зависимости приёмки изменились")
+                if problem := fact_check_problem(root, episode):
+                    raise ProductionError(problem)
+                binding["files"]["script.md"] = digest
+                if rel in binding["approved"]:
+                    binding["approved"][rel] = digest
         elif not _allowed(rel, allowed):
             raise ProductionError(f"{rel}: неожиданный выход стадии {stage}")
         live.stage_file(path, payload, expected_previous_sha=tracked.get(rel))
-        recorded[rel] = hashlib.sha256(payload).hexdigest()
+        recorded[rel] = digest
     tracked.update(recorded)
     run.setdefault("text_events", []).append({"stage": stage, "episode": episode, "files": recorded,
                                               "mode": run["mode"], "actor": "auto", "run_id": run["run_id"],
@@ -575,19 +632,85 @@ def _run_budget(manifest: Manifest, run: dict) -> dict:
             "estimated": sum((_held(a) for a in attempts if a.get("funds_status") == "estimated"), Decimal(0))}
 
 
+def _attempt_stage(unit: dict) -> str | None:
+    try:
+        return unit_stage(unit)
+    except KeyError:
+        return None
+
+
+def _publication_time(unit: dict, attempt: dict) -> str | None:
+    if attempt.get("status") != "published":
+        return None
+    take = unit.get("takes", {}).get(attempt.get("take_id"), {})
+    return take.get("created_at")
+
+
 def _run_view(manifest: Manifest, run: dict) -> dict:
     result = {key: deepcopy(value) for key, value in run.items()
               if key not in {"settings", "bindings", "batches", "limit_usd_exact", "text_files"}}
     for field in ("current_stage", "current_episode"):
         result[field] = run.get(field) if run["status"] == "active" else None
     result["budget"] = _public_budget(_run_budget(manifest, run))
-    result["reservations"] = [
-        {key: attempt.get(key) for key in ("attempt_id", "item_id", "episode", "provider", "model",
-                                           "status", "estimate", "credits_spent", "funds_status",
-                                           "external_id", "provider_status", "phase", "progress", "take_id",
-                                           "retry_authorized_at")}
-        for attempt in _attempts(manifest) if attempt.get("run_id") == run["run_id"]]
+    attempt_fields = ("attempt_id", "item_id", "episode", "provider", "model", "status", "estimate",
+                      "credits_spent", "funds_status", "external_id", "provider_status", "phase", "progress",
+                      "take_id", "retry_authorized_at", "started_at", "updated_at")
+    result["reservations"] = []
+    for unit in manifest.data.get("units", {}).values():
+        for attempt in unit.get("attempts", {}).values():
+            if attempt.get("run_id") != run["run_id"]:
+                continue
+            reservation = {key: attempt.get(key) for key in attempt_fields}
+            reservation.update(stage=_attempt_stage(unit), finished_at=_publication_time(unit, attempt))
+            result["reservations"].append(reservation)
     return result
+
+
+def _add_history_seconds(manifest: Manifest, run: dict) -> None:
+    units = manifest.data.get("units", {})
+
+    def match(attempt, stage):
+        constraints = attempt.get("media_constraints") or {}
+        size = constraints.get("width"), constraints.get("height")
+        return attempt.get("episode"), attempt.get("provider"), attempt.get("model"), stage, size
+
+    active = {}
+    for attempt in run["reservations"]:
+        if attempt["status"] not in {"running", "queued", "submitted"}:
+            continue
+        unit = units.get(attempt["item_id"], {})
+        stored = unit.get("attempts", {}).get(attempt["attempt_id"], {})
+        group = match(stored, attempt["stage"])
+        if all(group):
+            active.setdefault(group, []).append(attempt)
+    if not active:
+        return
+
+    samples = {}
+    for unit in units.values():
+        stage = _attempt_stage(unit)
+        for attempt in unit.get("attempts", {}).values():
+            group = match(attempt, stage)
+            source_run = attempt.get("run_id")
+            if group not in active or not source_run or source_run == run["run_id"]:
+                continue
+            published = _publication_time(unit, attempt)
+            if not published:
+                continue
+            try:
+                finished = datetime.fromisoformat(published)
+                started = datetime.fromisoformat(attempt.get("started_at"))
+                seconds = (finished - started).total_seconds()
+            except (TypeError, ValueError):
+                continue
+            if finished.tzinfo is not None and seconds > 0:
+                samples.setdefault(group, []).append((finished, seconds))
+
+    for group, timings in samples.items():
+        timings.sort(key=lambda timing: timing[0], reverse=True)
+        history = fmean(seconds for _, seconds in timings[:10])
+        for attempt in active[group]:
+            attempt["history_seconds"] = history
 
 
 def get_run(project_dir: Path, run_id: str) -> dict:
@@ -612,6 +735,7 @@ def get_run(project_dir: Path, run_id: str) -> dict:
             progress = state.get("progress")
             if type(progress) in {int, float} and 0 <= progress <= 100:
                 attempt["progress"] = progress
+    _add_history_seconds(manifest, result)
     return result
 
 
@@ -772,6 +896,73 @@ def _check_acceptance(root: Path, run: dict, attempt: dict, plan: dict) -> None:
             raise ProductionConflict(f"{item_id}: решение автора изменило выбор во время выполнения")
 
 
+def _check_import_selection(live: Manifest, attempt: dict, plan: dict) -> None:
+    """У импорта нет отправки, поэтому выбранные входы берём из версии при загрузке."""
+    episode, item_id = attempt["episode"], attempt["item_id"]
+    versions = live.data.get("plan_versions", {}).get(episode, {})
+    version = versions.get(attempt.get("plan_version_id"), {})
+    item_ids = _input_ids(plan, item_id)
+    original = {row["item_id"]: row["take_id"] for row in version.get("units", ())
+                if row["item_id"] in item_ids}
+    current = {row["item_id"]: (row["selected"] or {}).get("take_id") for row in plan["units"]
+               if row["item_id"] in item_ids}
+    if not version or version["plan_sha"] != attempt["plan_sha"] or original != current:
+        raise ProductionConflict(f"{item_id}: изменился выбор входов после загрузки файла")
+
+
+def accept_pending(project_dir: Path, episode: str, run_id: str) -> tuple[list[str], dict[str, str]]:
+    """Принимает актуальные опубликованные дубли разрешённого полного прогона."""
+    root = Path(project_dir).resolve()
+    manifest = Manifest(root / "manifest.json")
+    accepted, problems = [], {}
+    run = _run(manifest, run_id)
+    if (run["status"] != "active" or run["mode"] != "full" or not run["bypass_permission"]
+            or episode not in run["episodes"]):
+        raise ProductionConflict("серия вне действующего полного прогона с автоматической приёмкой")
+    script = takes._episode_dir(root, episode) / "script.md"
+    if artifact_state(root, script) != "approved" or fact_check_problem(root, episode):
+        return accepted, problems
+    if not any(take["status"] == "generated" for unit in manifest.data.get("units", {}).values()
+               for take in unit["takes"].values()):
+        return accepted, problems
+    plan = build_plan(root, episode, manifest=manifest)
+    _check_run(root, run, episode, plan)
+    reshoots = run["bindings"][episode].get("reshoots", {})
+    pending = [unit["item_id"] for unit in plan["units"] if unit["required"] and unit["status"] == "review"
+               and (not unit["current"] or unit["item_id"] in reshoots)]
+    # Разделяем запись на короткие транзакции, чтобы не задерживать отмену и ручную приёмку.
+    for offset in range(0, len(pending), 8):
+        with manifest.edit() as live:
+            run = _run(live, run_id)
+            plan = build_plan(root, episode, manifest=live)
+            _check_run(root, run, episode, plan)
+            planned_units = {unit["item_id"]: unit for unit in plan["units"]}
+            changed = set()
+            for item_id in pending[offset:offset + 8]:
+                planned = planned_units.get(item_id)
+                if not planned or planned["status"] != "review" or changed & _input_ids(plan, item_id):
+                    continue  # Следующий снимок учтёт только что принятые входы.
+                if blockers := _execution_gate(root, episode, planned):
+                    problems[item_id] = ". ".join(blockers)
+                    continue
+                unit = takes._unit(live, item_id)
+                for take_id in reversed(planned["candidate_ids"]):
+                    try:
+                        takes._apply_decision(
+                            live, item_id, take_id, "accept", input_sha=planned["input_sha"], actor="auto",
+                            reason=f"Проверки пройдены в прогоне {run_id}", episode=episode,
+                            selection_revision=takes._selection_revision(unit, episode),
+                            run_id=run_id, plan_sha=plan["plan_sha"], auto_plan=plan)
+                    except (takes.TakeError, ProductionError) as exc:
+                        problems.setdefault(item_id, _safe(exc))
+                    else:
+                        accepted.append(item_id)
+                        changed.add(item_id)
+                        problems.pop(item_id, None)
+                        break
+    return accepted, problems
+
+
 def _check_grant(run: dict, episode: str, unit: dict, transfers: list[dict], *, future: dict | None = None) -> None:
     grant = _match(run, episode, unit)
     if grant is None:
@@ -871,6 +1062,8 @@ def _preflight_branch(root: Path, plan: dict, run: dict, item_id: str) -> dict[s
                     _check_grant(run, plan["episode"], unit, transfers, future=future)
                 params = _external_params(unit["params"])
                 card = _provider_card(adapter, unit, params, future=future)
+                if unit["provider"] == "wavespeed":
+                    params = with_pending_media(params, future)
                 branch_costs[key] = _check_external_request(adapter, unit, params, card)
         except (ManifestError, ProviderError, ModelError, OSError, ValueError, TypeError) as exc:
             problems.append(f"{key}: {_safe(exc)}")
@@ -897,7 +1090,10 @@ def _provider_card(adapter, unit: dict, params: dict, *, future: dict | None = N
         if params.get("audio") or future.get("audio"):
             problems.append("этот внешний адаптер не передаёт аудиовход видеомодели")
         if provider == "wavespeed" and (params.get("refs") or future.get("refs")):
-            problems.append("этот внешний адаптер не передаёт референсы видеомодели")
+            if configured.get("supports_refs", card.get("supports_refs")) is not True:
+                problems.append("эта модель WaveSpeed не принимает дополнительные референсы видео")
+            elif params.get("end_frame") or future.get("end_frame"):
+                problems.append("WaveSpeed не совмещает дополнительные референсы с конечным кадром")
     else:
         problems = validate_audio_model(card, provider, audio_kind=role)
         if provider == "wavespeed":
@@ -1104,7 +1300,7 @@ def _check_quote(run: dict, unit: dict, request: dict, cost: Decimal) -> None:
     if (quote["contract_sha"] is not None and quote["contract_sha"] != request["contract_sha"]
             or quote["input_sha"] == unit["input_sha"] and quote["status"] == "ready"
             and amount is not None and _money(amount, "смета") != cost):
-        raise ProductionConflict(f"{unit['item_id']}: изменилась согласованная смета или карточка модели")
+        raise ProductionConflict(f"{unit['item_id']}: после запуска изменилась цена или карточка модели")
 
 
 def _spend_limit(root: Path, live: Manifest, run: dict) -> Decimal:
@@ -1354,6 +1550,52 @@ def _get_attempt(manifest: Manifest, episode: str, item_id: str, attempt_id: str
 def _job_status(adapter, result: dict) -> str:
     status = (adapter._status(result) if isinstance(adapter, BaseHTTPProvider) else "") or result.get("status")
     return status.lower() if isinstance(status, str) else ""
+
+
+def active_provider_job(attempts: list[dict]) -> bool:
+    """Проверить, осталась ли у исполнителя подтверждённая работа по попыткам проекта."""
+    active = QUEUE_STATES | RUNNING_STATES | {"cancelling", "cancel_requested"}
+    remote_jobs = {}
+    for attempt in attempts:
+        provider = attempt.get("provider")
+        if not isinstance(provider, str):
+            continue
+        external_id = attempt.get("external_id")
+        if provider in LOCAL:
+            job_id = external_id or attempt.get("attempt_id")
+            if not isinstance(job_id, str) or not job_id:
+                continue
+            try:
+                adapter = get_provider(provider, KNOWLEDGE_DIR)
+                snapshot = getattr(adapter, "job_status_snapshot", None)
+                state = snapshot(job_id) if callable(snapshot) else None
+                if isinstance(state, dict) and _job_status(adapter, state) in active:
+                    return True
+            except (ProviderError, OSError, ValueError, TypeError):
+                continue
+        elif isinstance(external_id, str) and external_id.strip():
+            stamp = attempt.get("updated_at")
+            remote_jobs[provider, external_id] = stamp if isinstance(stamp, str) else ""
+
+    # Ограничиваем время сверки облачных заказов и начинаем с обновлённых недавно.
+    deadline = monotonic() + _PROVIDER_STATUS_BUDGET
+    for provider, job_id in sorted(remote_jobs, key=remote_jobs.get, reverse=True):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        try:
+            adapter = get_provider(provider, KNOWLEDGE_DIR)
+            if not isinstance(adapter, BaseHTTPProvider):
+                continue
+            adapter.request_timeout = min(1.0, remaining)
+            result = adapter.poll(job_id)
+            if not isinstance(result, dict) or (provider == "runware" and result.get("data") == []):
+                continue  # Пустой список Runware не подтверждает состояние заказа.
+            if _job_status(adapter, result) in active:
+                return True
+        except (ProviderError, OSError, ValueError, TypeError):
+            continue
+    return False
 
 
 def _cost(adapter, result: dict) -> Decimal | None:

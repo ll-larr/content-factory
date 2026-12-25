@@ -8,8 +8,10 @@
 from pathlib import Path
 
 import pytest
+import voice_samples
 
 from factory import keys, voices, webapp
+from factory.models import find_card
 
 REPO = Path(__file__).resolve().parents[1]
 KNOWLEDGE = REPO / "knowledge"
@@ -205,8 +207,48 @@ def test_generation_runs_the_same_cli_a_human_runs():
 
     assert runner.cmd[1].endswith("voice_samples.py")
     assert "--voice" in runner.cmd and "Kore" in runner.cmd
-    # Без --yes подпроцесс спросил бы подтверждение у стдина, которого нет.
-    assert "--yes" in runner.cmd
+    assert "--yes" not in runner.cmd
+
+
+def test_voice_samples_cli_runs_after_cost_and_balance_checks(tmp_path, monkeypatch, capsys):
+    checks = []
+
+    class Provider:
+        supports_balance = True
+
+        def preflight_problems(self, model, params):
+            checks.append("preflight")
+            return []
+
+        def estimate(self, model, params):
+            checks.append("estimate")
+            return 0.05
+
+        def balance(self):
+            checks.append("balance")
+            return 1.0
+
+        def submit(self, model, params):
+            checks.append("submit")
+            return params["voice"]
+
+        def wait(self, job):
+            assert job == "Kore"
+
+        def download(self, job, dest):
+            assert job == "Kore"
+            dest.write_bytes(b"sample fixture")
+
+    monkeypatch.setattr(voice_samples, "load_env", lambda _root: None)
+    monkeypatch.setattr(voice_samples, "KNOWLEDGE_DIR", tmp_path)
+    monkeypatch.setattr(voice_samples, "find_card", lambda _root, model: find_card(KNOWLEDGE, model))
+    monkeypatch.setattr(voices, "catalog", lambda *_: [{"preset": "Kore", "sample": False}])
+    monkeypatch.setattr(voice_samples, "get_provider", lambda *_: Provider())
+
+    assert voice_samples.main(["--voice", "Kore"]) == 0
+    assert checks == ["preflight", "estimate", "balance", "submit"]
+    assert voices.sample_path(tmp_path, MODEL, "ru", "Kore").is_file()
+    assert "$0.0500" in capsys.readouterr().out
 
 
 def test_generation_refuses_a_preset_name_that_is_not_a_file_name():

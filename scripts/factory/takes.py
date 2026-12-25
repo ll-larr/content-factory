@@ -19,6 +19,7 @@ from uuid import uuid4
 from factory.ffmpeg_tools import FfmpegError, _run
 from factory.manifest import Manifest, ManifestConflict, ManifestError
 from factory.project import Project, load_project
+from factory.providers.media_input import IMAGE_FORMATS, local_input_options
 from factory.safety import inside, is_safe_name
 
 SCHEMA_VERSION = 2
@@ -246,8 +247,6 @@ def reshoot_requested(manifest: Manifest, item_id: str, *, episode: str | None =
 
 # Только локальный файл известных форматов. ffprobe извлекает свойства,
 # ffmpeg дочитывает и декодирует все данные, включая участок после заголовка.
-_IMAGE_FORMATS = {".png": "png_pipe", ".jpg": "jpeg_pipe", ".jpeg": "jpeg_pipe",
-                  ".webp": "webp_pipe"}
 _VIDEO_FORMATS = {".mp4": "mov,mp4,m4a,3gp,3g2,mj2"}
 _AUDIO_FORMATS = {".wav": "wav", ".mp3": "mp3"}
 
@@ -258,7 +257,7 @@ def inspect_media(path: Path, kind: str) -> dict:
     suffix = path.suffix.lower()
     image = kind in {"frame", "character_ref", "image", "portrait"}
     if image:
-        formats, stream_type = _IMAGE_FORMATS, "video"
+        formats, stream_type = IMAGE_FORMATS, "video"
     elif kind in {"segment", "lipsync", "video", "final"}:
         formats, stream_type = _VIDEO_FORMATS, "video"
     elif kind == "foley":
@@ -270,8 +269,8 @@ def inspect_media(path: Path, kind: str) -> dict:
     demuxers = formats.get(suffix)
     if not size or not demuxers:
         raise TakeError(f"{path.name}: пустой файл или неподходящий формат для {kind}")
-    constraints = ["-protocol_whitelist", "file", "-format_whitelist", demuxers]
     try:
+        constraints = local_input_options(path, demuxers)
         probe = subprocess.run(
             ["ffprobe", "-v", "error", *constraints, "-show_format", "-show_streams",
              "-of", "json", str(path)], capture_output=True, check=True, timeout=30)
@@ -637,7 +636,7 @@ def _episode(manifest: Manifest, item_id: str, requested: str | None) -> str | N
 
 
 def _require_current(manifest: Manifest, item_id: str, episode: str | None,
-                     input_sha: str, plan_sha: str | None = None) -> tuple[dict, dict]:
+                     input_sha: str, plan_sha: str | None = None, *, plan: dict | None = None) -> tuple[dict, dict]:
     if not isinstance(input_sha, str) or not input_sha.strip():
         raise TakeError(f"{item_id}: нужен отпечаток входов")
     root = _root(manifest)
@@ -647,7 +646,8 @@ def _require_current(manifest: Manifest, item_id: str, episode: str | None,
         raise TakeError(f"{item_id}: укажите серию для проверки входов")
     from factory.production_plan import build_plan
 
-    plan = build_plan(root, episode, manifest=manifest)
+    if plan is None:
+        plan = build_plan(root, episode, manifest=manifest)
     current = next((unit for unit in plan["units"] if unit["item_id"] == item_id), {})
     if (current.get("input_sha") != input_sha or
             (plan_sha is not None and plan.get("plan_sha") != plan_sha)):
@@ -936,7 +936,7 @@ def _apply_decision(live: Manifest, item_id: str, take_id: str, decision: str, *
                     input_sha: str | None, actor: str, reason: str,
                     selection_revision: int, confirm: bool = False,
                     episode: str | None = None, run_id: str | None = None,
-                    plan_sha: str | None = None) -> tuple[dict, dict]:
+                    plan_sha: str | None = None, auto_plan: dict | None = None) -> tuple[dict, dict]:
     status = DECISIONS.get(decision)
     if status is None:
         raise TakeError(f"неизвестное решение: {decision!r}")
@@ -952,12 +952,14 @@ def _apply_decision(live: Manifest, item_id: str, take_id: str, decision: str, *
     if selection_revision != _selection_revision(unit, review_episode):
         raise TakeConflict(f"{item_id}: выбор дубля изменился, обновите приёмку")
     if run_id is not None:
-        _check_auto_decision(live, item_id, unit, take, run_id, plan_sha)
+        if actor != "auto" or status != "done" or confirm:
+            raise TakeConflict(f"{item_id}: недопустимое автоматическое решение")
+        auto_plan = _check_auto_decision(live, item_id, unit, take, run_id, plan_sha, review_episode, auto_plan)
     if take_id == unit["selected"] and take["status"] == status and not confirm:
         if take["input_sha"] != input_sha:
             raise TakeConflict(f"{item_id}: изменились входы дубля")
         _require_current(live, item_id, _episode(live, item_id, review_episode),
-                         input_sha, plan_sha)
+                         input_sha, plan_sha, plan=auto_plan)
         _checked_file(live, take)
         if restored.get("shared_selection", {}).pop(item_id, None):
             _bump_selection(unit, review_episode)
@@ -971,7 +973,7 @@ def _apply_decision(live: Manifest, item_id: str, take_id: str, decision: str, *
     plan_version_id = None
     if status in ACCEPTED:
         review_episode = _episode(live, item_id, review_episode)
-        plan, constraints = _require_current(live, item_id, review_episode, input_sha, plan_sha)
+        plan, constraints = _require_current(live, item_id, review_episode, input_sha, plan_sha, plan=auto_plan)
         file = _checked_file(live, take)
         if allowed_legacy:
             take["properties"] = inspect_media(file, unit["kind"])
@@ -999,23 +1001,45 @@ def _apply_decision(live: Manifest, item_id: str, take_id: str, decision: str, *
 
 
 def _check_auto_decision(live: Manifest, item_id: str, unit: dict, take: dict,
-                         run_id: str, plan_sha: str | None) -> None:
-    from factory.production import _check_acceptance, _run
+                         run_id: str, plan_sha: str | None, episode: str | None, plan: dict | None) -> dict:
+    from factory.production import _check_acceptance, _check_import_selection, _check_unit_scope, _run
     from factory.production_plan import build_plan
 
     run = _run(live, run_id)
     attempt = unit["attempts"].get(take["attempt_id"], {})
-    if (run["mode"] != "full" or attempt.get("run_id") != run_id or not plan_sha
-            or attempt.get("episode") not in run["episodes"] or attempt.get("status") != "published"):
+    source_run_id = attempt.get("run_id")
+    same_run = source_run_id == run_id
+    if (run["mode"] != "full" or not plan_sha or episode not in run["episodes"]
+            or attempt.get("episode") != episode or attempt.get("item_id") != item_id
+            or attempt.get("status") != "published" or attempt.get("take_id") != take["take_id"]
+            or attempt.get("input_sha") != take["input_sha"] or not (same_run or run["bypass_permission"])):
         raise TakeConflict(f"{item_id}: дубль не относится к автоматической приёмке этого прогона")
     if attempt.get("cancel_requested_at"):
-        raise TakeConflict(f"{item_id}: запрошена отмена попытки, требуется решение автора")
-    episode = attempt["episode"]
-    _check_acceptance(_root(live), run, attempt, build_plan(_root(live), episode, manifest=live))
-    if not run["bypass_permission"]:
-        selected = selected_item(live, item_id, episode=episode, input_sha=take["input_sha"])
-        if needs_manual_review(unit["kind"], selected, take["input_sha"]):
-            raise TakeConflict(f"{item_id}: требуется решение автора")
+        raise TakeConflict(f"{item_id}: попытка была отменена")
+    imported = take["origin"] == "import" and not source_run_id and attempt["request"].get("origin") == "import"
+    if not same_run and not imported:
+        source = live.data.get("runs", {}).get(source_run_id, {})
+        if (take["origin"] != "generation" or episode not in source.get("episodes", ())
+                or source.get("status") not in {"active", "finished", "stopped"}):
+            raise TakeConflict(f"{item_id}: исходный прогон дубля отменён или вне согласованной серии")
+    root = _root(live)
+    if plan is None:
+        plan = build_plan(root, episode, manifest=live)
+    _check_acceptance(root, run, attempt, plan)
+    planned = next((row for row in plan["units"] if row["item_id"] == item_id), None)
+    if not planned or not planned["required"] or planned["kind"] != unit["kind"]:
+        raise TakeConflict(f"{item_id}: материал вне согласованного плана")
+    _check_unit_scope(run, planned)
+    if imported:
+        _check_import_selection(live, attempt, plan)
+    if run["bypass_permission"]:
+        approved_reshoot = run["bindings"][episode].get("reshoots", {}).get(item_id)
+        if planned["status"] != "review" or (planned["current"] and not (
+                same_run and approved_reshoot and approved_reshoot == attempt.get("reshoot"))):
+            raise TakeConflict(f"{item_id}: есть актуальный выбор или дубль больше не ожидает приёмки")
+    elif needs_manual_review(unit["kind"], planned["selected"], take["input_sha"]):
+        raise TakeConflict(f"{item_id}: требуется решение автора")
+    return plan
 
 
 def is_manual_review(take: dict | None) -> bool:

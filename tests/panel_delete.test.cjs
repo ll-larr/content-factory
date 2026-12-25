@@ -5,7 +5,9 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const source = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8");
-const target = {project: "pilot", name: "Маяк", revision: "current"};
+const target = {project: "pilot", name: "Маяк", revision: "current", busy: false, reason: null};
+const deletionUrl = "/api/delete?project=pilot";
+const editStatusUrl = "/api/project-status?project=pilot";
 const success = {deleted: target.project, name: target.name};
 const json = (data, status = 200) => ({ok: status < 400, status, json: async () => data});
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -16,9 +18,11 @@ function deferred() {
   return {promise, resolve};
 }
 
-function panel(reply, {projects = ["pilot", "other"], selected = "pilot"} = {}) {
+function panel(reply, {projects = ["pilot", "other"], selected = "pilot",
+    deletionStatus = () => target, editStatus = () => ({busy: false})} = {}) {
   const requests = [], alerts = [], cards = new Map(), elements = new Map(), forgotten = [];
-  const events = new Map();
+  const events = new Map(), timers = new Map();
+  let nextTimer = 0;
   function node() {
     const attributes = new Map();
     let disabled = false;
@@ -61,6 +65,7 @@ function panel(reply, {projects = ["pilot", "other"], selected = "pilot"} = {}) 
   }
   const document = {
     body: {appendChild: element => alerts.push(element)},
+    documentElement: {clientWidth: 1280, clientHeight: 720},
     addEventListener(type, listener) { events.set(type, listener); },
     getElementById() { return null; },
     createElement: node,
@@ -85,7 +90,8 @@ function panel(reply, {projects = ["pilot", "other"], selected = "pilot"} = {}) 
   const context = vm.createContext({
     document, URLSearchParams, Audio: class { addEventListener() {} },
     window: {...node(), FactoryTimeline: {forgetProject: project => forgotten.push(project)}},
-    setTimeout() {}, clearTimeout() {},
+    setTimeout(callback, delay) { timers.set(++nextTimer, {callback, delay}); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
     async fetch(url, options) {
       if (startup && url === "/api/projects") {
         startup = false;
@@ -93,7 +99,8 @@ function panel(reply, {projects = ["pilot", "other"], selected = "pilot"} = {}) 
       }
       const body = options?.body && JSON.parse(options.body);
       requests.push({url, body, cache: options?.cache});
-      if (url === "/api/delete?project=pilot") return json(target);
+      if (url === deletionUrl) return json(await deletionStatus());
+      if (url === editStatusUrl) return json(await editStatus());
       if (url.startsWith("/api/project-status?project=")) return json({busy: false});
       return reply(url, body);
     },
@@ -105,18 +112,111 @@ function panel(reply, {projects = ["pilot", "other"], selected = "pilot"} = {}) 
   element("#tab-pipe").innerHTML = "Открытый проект";
   element("#prompt").value = "Текущий текстовый черновик";
   context.updateProjectSelection();
+  function enterName(value) {
+    const field = element("#dp-name");
+    field.id = "dp-name";
+    field.value = value;
+    events.get("input")({target: field});
+  }
   return {
-    requests, alerts, cards, element, state, document, context, drafts, forgotten,
+    requests, alerts, cards, element, state, document, context, drafts, forgotten, enterName, timers,
+    openMenu() {
+      const {card, button, gear} = cards.get(target.project);
+      const edit = node(), remove = node(), reason = node();
+      const items = [edit, remove];
+      for (const [item, action] of [[edit, "edit"], [remove, "delete"]]) {
+        item.dataset.projectAction = action;
+        item.closest = selector => selector === "[data-project-action]" ? item : null;
+      }
+      gear.getBoundingClientRect = () => ({right: 240, bottom: 100});
+      card.querySelector = selector => ({"[data-project-settings]": gear, ".proj[data-project]": button})[selector];
+      card.appendChild = menu => Object.assign(menu, {
+        style: {}, offsetWidth: 200, offsetHeight: 130,
+        querySelector: selector => selector === ".project-menu-reason" ? reason : null,
+        querySelectorAll: selector => selector === "[role=menuitem]" ? items : [],
+        contains: item => items.includes(item),
+      });
+      context.openProjectMenu(card);
+      return {edit, remove, reason, click: target => events.get("click")({target})};
+    },
+    async tick(delay) {
+      const entry = [...timers].find(([, timer]) => timer.delay === delay);
+      assert.ok(entry, `Ожидался таймер на ${delay} мс`);
+      const [id, {callback}] = entry;
+      timers.delete(id);
+      await callback();
+    },
     async ask() {
       await context.askDeleteProject(target.project, cards.get(target.project).gear);
       await flush();
-      const field = element("#dp-name");
-      field.id = "dp-name";
-      field.value = target.name;
-      events.get("input")({target: field});
+      enterName(target.name);
     },
   };
 }
+
+test("запрет редактирования из-за оставшейся попытки не блокирует удаление в меню", async () => {
+  const status = deferred();
+  const app = panel(url => assert.fail(`Неожиданный запрос ${url}`), {editStatus: () => status.promise});
+  const menu = app.openMenu();
+  assert.equal(menu.edit.getAttribute("aria-disabled"), "true");
+  assert.notEqual(menu.remove.getAttribute("aria-disabled"), "true");
+  status.resolve({busy: true, reason: "Осталась незавершённая попытка генерации."});
+  await flush();
+  assert.equal(menu.edit.getAttribute("aria-disabled"), "true");
+  assert.match(menu.reason.textContent, /Редактирование брифа недоступно/);
+  await menu.click(menu.edit);
+  assert.equal(app.element("#veil").hidden, true);
+  await menu.click(menu.remove);
+  app.enterName(target.name);
+  assert.equal(app.element("#veil").hidden, false);
+  assert.equal(app.element("#dp-confirm").disabled, false);
+  assert.deepEqual(app.requests.map(({url}) => url), [editStatusUrl, deletionUrl]);
+  assert.equal(app.timers.size, 0);
+});
+
+test("подтверждение удаления ждёт окончания генерации и после обновления требует точное название", async () => {
+  let busy = true;
+  const app = panel(url => assert.fail(`Неожиданный запрос ${url}`), {
+    deletionStatus: () => ({...target, busy, reason: busy ? "Идёт генерация кадров." : null}),
+  });
+  await app.ask();
+  const submit = app.element("#dp-confirm"), status = app.element("#dp-project-status");
+  assert.equal(submit.disabled, true);
+  assert.equal(status.hidden, false);
+  assert.match(status.textContent, /Идёт генерация кадров/);
+  await app.context.deleteProject();
+  assert.deepEqual(app.requests, [{url: deletionUrl, body: undefined, cache: "no-store"}]);
+
+  app.enterName(`${target.name} `);
+  busy = false;
+  await app.tick(5000);
+  assert.equal(status.hidden, true);
+  assert.equal(submit.disabled, true);
+  app.enterName(target.name);
+  assert.equal(submit.disabled, false);
+  assert.equal(app.timers.size, 0);
+});
+
+test("после отказа удаления окно обновляет статус генерации и сохраняет введённое название", async () => {
+  let busy = false;
+  const app = panel(url => {
+    if (url === "/api/delete") return json({error: "Идёт генерация кадров."}, 409);
+    assert.equal(url, "/api/projects");
+    return json({projects: [target.project]});
+  }, {deletionStatus: () => ({...target, busy, reason: busy ? "Идёт генерация кадров." : null})});
+  await app.ask();
+  busy = true;
+  await app.context.deleteProject();
+  await flush();
+  assert.equal(app.element("#dp-confirm").disabled, true);
+  assert.equal(app.element("#dp-name").value, target.name);
+  assert.match(app.element("#dp-project-status").textContent, /Идёт генерация кадров/);
+
+  busy = false;
+  await app.tick(5000);
+  assert.equal(app.element("#dp-confirm").disabled, false);
+  assert.equal(app.element("#dp-name").value, target.name);
+});
 
 test("двойное подтверждение удаляет выбранную карточку один раз и сообщает, что файлы остались", async () => {
   const post = deferred(), overview = deferred();

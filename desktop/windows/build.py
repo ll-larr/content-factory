@@ -195,6 +195,9 @@ def repository_files() -> dict[str, Path]:
     # Start with the checked-in knowledge cards to exclude local additions.
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "knowledge"], cwd=REPO)
     names.update(name for name in tracked.decode("utf-8").split("\0") if name.endswith(".md"))
+    model_profiles = "knowledge/wangp-models.json"
+    if (REPO / model_profiles).is_file():
+        names.add(model_profiles)
     names.update(voice_samples())
     files = {}
     for name in sorted(names):
