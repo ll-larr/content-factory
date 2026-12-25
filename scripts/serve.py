@@ -22,7 +22,7 @@ import re
 import sys
 import threading
 import webbrowser
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -229,13 +229,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:                       # noqa: N802 (имя из stdlib)
         url = urlparse(self.path)
         path = unquote(url.path)
+        # GET проекта тоже может восстановить прерванную транзакцию манифеста.
+        guarded = path.startswith("/api/") and path not in {"/api/updates", "/api/task"}
+        try:
+            with self._updates().operation() if guarded else nullcontext():
+                return self._get(path, url.query)
+        except updates.UpdateRequestError as error:
+            return self._error(error.code, str(error))
+
+    def _get(self, path: str, raw_query: str) -> None:
         try:
             asset = PANEL_ASSETS.get(path)
             if asset:
                 file = WEB_DIR / asset
                 return self._file(file, PANEL_MIME_TYPES[file.suffix])
             if path == "/api/updates":
-                return self._update_get(url.query)
+                return self._update_get(raw_query)
             if path == "/api/projects":
                 return self._json(webapp.project_index(PROJECTS_ROOT))
             if path.startswith("/api/project/"):
@@ -245,7 +254,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/task":
                 return self._json({"task": RUNNER.current()})
             if path.startswith("/api/production/"):
-                query = {key: values[0] for key, values in parse_qs(url.query).items()}
+                query = {key: values[0] for key, values in parse_qs(raw_query).items()}
                 action = path.removeprefix("/api/production/")
                 if action in ("plan", "catalog", "run"):
                     project = self._project_dir(query.get("project", ""))
@@ -260,7 +269,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/keys":
                 return self._json({"keys": webapp.keys_state(ENV_ROOT)})
             if path == "/api/text":
-                q = parse_qs(url.query)
+                q = parse_qs(raw_query)
                 name = (q.get("project") or [""])[0]
                 project = self._project_dir(name)
                 options = webapp.text_engines()
@@ -268,12 +277,12 @@ class Handler(BaseHTTPRequestHandler):
                     "stages": webapp.text_stages(project, fact_check=options.get("fact_check")),
                     **options})
             if path == "/api/references":
-                query = self._reference_query(url.query, {"project"})
+                query = self._reference_query(raw_query, {"project"})
                 project = self._project_dir(query.get("project", ""))
                 return self._json({"references": references.list_references(project)})
             if path in {"/api/timeline", "/api/timeline/models", "/api/timeline/sources", "/api/timeline/media"}:
                 keys = {"project", "episode", "kind", "id"} if path.endswith("/media") else {"project", "episode"}
-                options = self._reference_query(url.query, keys)
+                options = self._reference_query(raw_query, keys)
                 editor = self._timeline(options)
                 if path.endswith("/media"):
                     return self._timeline_file(*editor.media(options.get("kind"), options.get("id")))
@@ -283,7 +292,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"sources": editor.sources()})
                 return self._json(editor.view())
             if path == "/api/models":
-                q = parse_qs(url.query)
+                q = parse_qs(raw_query)
                 name = (q.get("project") or [""])[0]
                 project_dir = self._project_dir(name)
                 return self._json({"roles": webapp.model_roles(project_dir),
@@ -291,21 +300,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/environment":
                 return self._json({"tools": webapp.environment_state()})
             if path == "/api/mixer":
-                q = parse_qs(url.query)
+                q = parse_qs(raw_query)
                 name = (q.get("project") or [""])[0]
                 return self._json(webapp.mixer(self._project_dir(name)))
             if path == "/api/new":
                 return self._json(webapp.new_project_options())
             if path == "/api/project-status":
-                name = (parse_qs(url.query).get("project") or [""])[0]
+                name = (parse_qs(raw_query).get("project") or [""])[0]
                 return self._json(webapp.project_mutation_status(RUNNER, self._project_dir(name)))
             if path in ("/api/project-edit", "/api/delete"):
-                name = (parse_qs(url.query).get("project") or [""])[0]
+                name = (parse_qs(raw_query).get("project") or [""])[0]
                 result = (webapp.project_edit_form(PROJECTS_ROOT, name) if path == "/api/project-edit"
                           else webapp.project_deletion_info(PROJECTS_ROOT, name, runner=RUNNER))
                 return self._json(result)
             if path == "/api/voices":
-                q = parse_qs(url.query)
+                q = parse_qs(raw_query)
                 return self._json(webapp.voice_catalog(
                     (q.get("language") or ["ru"])[0]))
             if path.startswith("/voice-sample/"):
@@ -320,7 +329,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/balances":
                 return self._json({"balances": webapp.balances()})
             if path == "/api/estimate":
-                q = parse_qs(url.query)
+                q = parse_qs(raw_query)
                 name = (q.get("project") or [""])[0]
                 episode = (q.get("episode") or [""])[0]
                 # Запрос без серии собирает смету по всему проекту.

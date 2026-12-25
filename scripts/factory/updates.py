@@ -112,9 +112,11 @@ class UpdateController:
         self._status = "current" if backend else "unsupported"
         self._message = ("Проверяем обновления панели." if backend
                          else "Автоматическое обновление для этого запуска недоступно.")
-        if backend and self._mode == "desktop" and self._current is None:
+        if backend and not valid_version(self._current):
+            self._current = None
             self._status = "unsupported"
-            self._message = "Эта сборка Windows не поддерживает автоматическое обновление."
+            self._message = ("Эта сборка Windows не поддерживает автоматическое обновление."
+                             if self._mode == "desktop" else "Не удалось определить текущую версию Git.")
 
     def _snapshot(self) -> dict:
         status, message = self._status, self._message
@@ -145,9 +147,10 @@ class UpdateController:
     def _check(self) -> None:
         latest, title = self._latest, self._title
         try:
-            latest, title = self._backend.check()
-            if latest is not None and not valid_version(latest):
+            candidate, commit_title = self._backend.check()
+            if candidate is not None and not valid_version(candidate):
                 raise RuntimeError("Источник обновлений вернул некорректную версию.")
+            latest, title = candidate, commit_title
             reason = self._backend.writable_reason(latest)
             if reason:
                 status, message = "blocked", reason
@@ -216,7 +219,7 @@ class UpdateController:
             self._status, self._message = "installing", INSTALLING_MESSAGE
             accepted = threading.Event()
             threading.Thread(target=self._install, args=(version, accepted),
-                             name="install-panel-update").start()
+                             name="install-panel-update", daemon=False).start()
             return self._snapshot(), accepted.set
 
     def _install(self, version: str, accepted: threading.Event) -> None:

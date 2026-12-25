@@ -322,6 +322,8 @@ def test_update_http_validates_origin_and_serializes_requests(tmp_path):
             code, _, _ = http(port, "/api/new", method="POST", body="{}",
                               headers={"Content-Type": "application/json"})
             assert code == 409
+            assert http(port, "/api/projects")[0] == 409
+            assert http(port, "/api/task")[0] == 200
             backend.release.set()
             thread.join(timeout=5)
             assert not thread.is_alive()
