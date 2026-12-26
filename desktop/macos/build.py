@@ -56,6 +56,10 @@ CERTIFI = (
     "certifi-2026.11.20-py3-none-any.whl",
     "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
 )
+FFMPEG_GPL = (
+    "https://raw.githubusercontent.com/FFmpeg/FFmpeg/n7.1/COPYING.GPLv2",
+    "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+)
 YAML = {
     "arm64": (
         "https://files.pythonhosted.org/packages/89/a0/6cf41a19a1f2f3feab0e9c0b74134aa2ce6849093d5517a0c550fe37a648/"
@@ -195,6 +199,8 @@ def install_node(payload: Path, downloads: Path, stage: Path, arch: str) -> None
         "--no-audit", "--no-fund", "--no-update-notifier", "--registry=https://registry.npmjs.org/",
         f"--userconfig={user_config}", f"--globalconfig={global_config}",
     ], cwd=montage, env=env, check=True, timeout=600)
+    shutil.copyfile(DESKTOP / "THIRD-PARTY.md", payload / "licenses/THIRD-PARTY.md")
+    shutil.copyfile(download(downloads, FFMPEG_GPL), payload / "licenses/FFmpeg-COPYING.GPLv2")
 
 
 def compile_launcher(bundle: Path, arch: str, revision: str) -> None:

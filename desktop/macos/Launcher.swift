@@ -197,6 +197,6 @@ signal(SIGPIPE, SIG_IGN)
 application.setActivationPolicy(.regular)
 let profile = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/Content Factory", isDirectory: true)
-let launcher = Launcher(bundle: bundle, profile: profile)
+private let launcher = Launcher(bundle: bundle, profile: profile)
 application.delegate = launcher
 application.run()
