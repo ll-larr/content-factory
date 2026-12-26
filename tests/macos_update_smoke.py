@@ -105,7 +105,7 @@ def offline_release(candidate, version, manifest):
 def launcher(anchor, profile):
     profile.mkdir(mode=0o700, exist_ok=True)
     commands = [anchor / build.LAUNCHER, "--update-smoke-test", "--profile-dir", profile]
-    env = {"HOME": str(profile), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    env = {"HOME": str(profile), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": str(profile.parent)}
     with subprocess.Popen(commands, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                           encoding="utf-8", env=env, cwd=anchor.parent, start_new_session=True) as process:
         messages = Queue()
@@ -223,8 +223,6 @@ def check_fallback(anchor, profile, old, new):
         reopened, notes = readiness(messages)
         assert reopened == address, notes
         assert expect_panel(reopened, old) != original
-        if not any(line.startswith("CF_ERROR ") for line in notes):
-            notes.append(messages.get(timeout=5) or "")
         assert any(line.startswith("CF_ERROR ") and "предыдущая версия Content Factory" in line
                    for line in notes), notes
         active = profile / "updates/active.json"

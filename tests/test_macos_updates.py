@@ -172,6 +172,8 @@ def test_stages_verified_release_for_native_architecture(mac, monkeypatch):
     assert backend.current_version() == CURRENT
     assert (root / build.shared.BUILD_MARKER).read_text(encoding="ascii").strip() == CURRENT
     assert (profile / ".env").read_text(encoding="utf-8") == "WAVESPEED_API_KEY=profile-placeholder\n"
+    assert backend.install(AVAILABLE)() == f"{AVAILABLE} {CDHASH}"
+    assert list((profile / "updates").iterdir()) == [ready]
 
 
 @pytest.mark.parametrize("issue", ["unpublished", "wrong_arch", "digest", "untrusted_url", "tag_mismatch"])
@@ -190,16 +192,21 @@ def test_discovery_requires_a_published_tag_and_matching_asset(mac, monkeypatch,
     assert not (profile / "updates").exists()
 
 
-@pytest.mark.parametrize("issue", ["digest", "size", "outside", "alias", "link"])
+@pytest.mark.parametrize("issue", ["digest", "size", "outside", "alias", "unicode", "link", "link_chain"])
 def test_rejects_invalid_zip_without_staging_or_changing_profile(mac, monkeypatch, issue):
     arch, _, profile, backend = mac
     regular = stat.S_IFREG | 0o644
+    symbolic = stat.S_IFLNK | 0o755
     extra = {
-        "outside": (f"{build.APP}/../../.env", b"unexpected", regular),
-        "alias": (f"{build.APP}/Contents/INFO.PLIST", b"unexpected", regular),
-        "link": (f"{build.APP}/escape", b"../../.env", stat.S_IFLNK | 0o755),
+        "outside": [(f"{build.APP}/../../.env", b"unexpected", regular)],
+        "alias": [(f"{build.APP}/Contents/INFO.PLIST", b"unexpected", regular)],
+        "unicode": [(f"{build.APP}/Café/first", b"unexpected", regular),
+                    (f"{build.APP}/Cafe\u0301/second", b"unexpected", regular)],
+        "link": [(f"{build.APP}/escape", b"../../.env", symbolic)],
+        "link_chain": [(f"{build.APP}/Contents/hop", b"../Contents", symbolic),
+                       (f"{build.APP}/escape", b"Contents/hop/../../.env", symbolic)],
     }
-    archive = _archive(arch, raw=[extra[issue]] if issue in extra else [])
+    archive = _archive(arch, raw=extra.get(issue, ()))
     content = {"digest": b"x" * len(archive), "size": archive + b"x"}.get(issue)
     _github(monkeypatch, arch, archive, content=content)
 
@@ -243,6 +250,24 @@ def test_install_rechecks_master_before_downloading(mac, monkeypatch):
         backend.install(AVAILABLE)
     assert contacted == [f"{desktop_updates.API}/branches/master"]
     assert not (profile / "updates").exists()
+
+
+def test_existing_update_directory_is_left_intact(mac, monkeypatch):
+    arch, _, profile, backend = mac
+    updates = profile / "updates"
+    updates.mkdir(mode=0o700)
+    destination = updates / AVAILABLE
+    destination.mkdir(mode=0o700)
+    marker = destination / "sentinel"
+    marker.write_bytes(b"existing contents")
+    _github(monkeypatch, arch, _archive(arch))
+    monkeypatch.setattr(macos_updates, "_code_hash", lambda _: CDHASH)
+
+    with pytest.raises(RuntimeError, match="уже занята"):
+        backend.install(AVAILABLE)
+    assert list(destination.iterdir()) == [marker]
+    assert marker.read_bytes() == b"existing contents"
+    assert list(updates.iterdir()) == [destination]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Creating directory symlinks can require Windows privileges")
