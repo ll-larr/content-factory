@@ -4,12 +4,17 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      cross_build_arm64:
+        description: Cross-build the macOS ARM64 package on Intel
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-build-${{ github.sha }}
+  group: desktop-build-${{ github.sha }}-${{ inputs.cross_build_arm64 && 'cross-arm64' || 'native' }}
   cancel-in-progress: false
 
 jobs:
@@ -53,9 +58,11 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-26
+            runner: ${{ inputs.cross_build_arm64 && 'macos-15-intel' || 'macos-26' }}
+            cross_build: ${{ inputs.cross_build_arm64 || false }}
           - arch: x64
             runner: macos-15-intel
+            cross_build: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -66,15 +73,20 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-          architecture: ${{ matrix.arch }}
-      - name: Build and smoke-test ZIP
+          architecture: ${{ matrix.cross_build && 'x64' || matrix.arch }}
+      - name: Build and validate ZIP
         shell: bash
         env:
           BUILD_ARCH: ${{ matrix.arch }}
+          CROSS_BUILD: ${{ matrix.cross_build }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          validation=--smoke-test
+          if [[ "$CROSS_BUILD" == true ]]; then
+            validation=--cross-build
+          fi
           python -B desktop/macos/build.py --work-dir "$RUNNER_TEMP/content-factory-release" \
-            --arch "$BUILD_ARCH" --smoke-test
+            --arch "$BUILD_ARCH" "$validation"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-package-${{ matrix.arch }}-${{ github.sha }}
@@ -106,6 +118,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CROSS_BUILD_ARM64: ${{ inputs.cross_build_arm64 || false }}
         run: |
           set -euo pipefail
           fail() {
@@ -117,6 +130,10 @@ jobs:
           tag="desktop-$GITHUB_SHA"
           ref="refs/tags/$tag"
           repo="repos/$GITHUB_REPOSITORY"
+          notes="Windows x64 · macOS arm64 · macOS x64 · $GITHUB_SHA"
+          if [[ "$CROSS_BUILD_ARM64" == true ]]; then
+            notes+=$'\n\nThe macOS ARM64 package was cross-built and checked on Intel. Native launch verification is pending.'
+          fi
           archives=(Content-Factory-Windows-x64.zip Content-Factory-macOS-arm64.zip Content-Factory-macOS-x64.zip)
           archive_names=$(printf '%s\n' "${archives[@]}" | jq -Rn '[inputs] | sort')
           for archive in "${archives[@]}"; do
@@ -177,7 +194,7 @@ jobs:
             title=$(gh api "$repo/commits/$GITHUB_SHA" --jq '.commit.message | split("\n")[0][:100]')
             release=$(gh api --method POST "$repo/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" \
               -f name="${title:-Content Factory Desktop ${GITHUB_SHA:0:12}}" \
-              -f body="Windows x64 · macOS arm64 · macOS x64 · $GITHUB_SHA" -F draft=true)
+              -f body="$notes" -F draft=true)
           fi
           jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" --arg tagged_commit "$tagged_commit" \
             --argjson names "$archive_names" '
@@ -219,7 +236,7 @@ jobs:
           if [[ "$master_commit" == "$GITHUB_SHA" ]]; then
             latest=true
           fi
-          gh api --method PATCH "$release_api" -F draft=false -f make_latest="$latest" >/dev/null
+          gh api --method PATCH "$release_api" -F draft=false -f make_latest="$latest" -f body="$notes" >/dev/null
 
           published_api="$repo/releases/tags/$tag"
           if ! release=$(gh api "$published_api"); then

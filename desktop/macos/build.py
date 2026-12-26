@@ -169,17 +169,22 @@ def install_python(payload: Path, downloads: Path, arch: str) -> None:
         install_wheel(download(downloads, asset), payload / SITE_PACKAGES)
 
 
-def install_node(payload: Path, downloads: Path, stage: Path, arch: str) -> None:
+def unpack_node(downloads: Path, stage: Path, arch: str) -> Path:
     node_name = f"node-v{NODE_VERSION}-darwin-{arch}"
     node_url = f"https://nodejs.org/dist/v{NODE_VERSION}/{node_name}.tar.xz"
     unpack(download(downloads, (node_url, NODE_HASHES[arch])), stage)
-    distribution = stage / node_name
-    binary = distribution / "bin/node"
-    npm_cli = distribution / "lib/node_modules/npm/bin/npm-cli.js"
+    return stage / node_name
+
+
+def install_node(payload: Path, downloads: Path, stage: Path, arch: str, runner_arch: str) -> None:
+    distribution = unpack_node(downloads, stage, arch)
     (payload / NODE).parent.mkdir(parents=True)
-    shutil.copy2(binary, payload / NODE)
+    shutil.copy2(distribution / "bin/node", payload / NODE)
     shutil.copyfile(distribution / "LICENSE", payload / "licenses/Node.txt")
 
+    runner = distribution if runner_arch == arch else unpack_node(downloads, stage, runner_arch)
+    binary = runner / "bin/node"
+    npm_cli = runner / "lib/node_modules/npm/bin/npm-cli.js"
     montage = payload / "montage"
     packages = json.loads((montage / "package-lock.json").read_bytes())["packages"]
     for name, dependency in packages.items():
@@ -197,7 +202,7 @@ def install_node(payload: Path, downloads: Path, stage: Path, arch: str) -> None
     subprocess.run([
         str(binary), str(npm_cli), "ci", "--omit=dev", "--include=optional", "--ignore-scripts",
         "--no-audit", "--no-fund", "--no-update-notifier", "--registry=https://registry.npmjs.org/",
-        f"--userconfig={user_config}", f"--globalconfig={global_config}",
+        f"--userconfig={user_config}", f"--globalconfig={global_config}", "--os=darwin", f"--cpu={arch}",
     ], cwd=montage, env=env, check=True, timeout=600)
     shutil.copyfile(DESKTOP / "THIRD-PARTY.md", payload / "licenses/THIRD-PARTY.md")
     shutil.copyfile(download(downloads, FFMPEG_GPL), payload / "licenses/FFmpeg-COPYING.GPLv2")
@@ -259,9 +264,14 @@ def native_files(bundle: Path, arch: str) -> list[Path]:
             raise ValueError(f"Incompatible deployment target for {path.relative_to(bundle)}: {version}")
         files.append(path)
 
-    required = {bundle / LAUNCHER, (bundle / PAYLOAD / PYTHON).resolve(), bundle / PAYLOAD / NODE}
+    compositor = bundle / PAYLOAD / "montage/node_modules/@remotion" / f"compositor-darwin-{arch}"
+    required = {
+        bundle / LAUNCHER, (bundle / PAYLOAD / PYTHON).resolve(), bundle / PAYLOAD / NODE,
+        *(compositor / name for name in ("remotion", "ffmpeg", "ffprobe")),
+    }
     if not required.issubset(files):
-        raise ValueError("The launcher, Python and Node.js must all be native macOS executables")
+        missing = ", ".join(path.name for path in sorted(required.difference(files)))
+        raise ValueError(f"Missing native executables for {arch}: {missing}")
     return files
 
 
@@ -322,8 +332,11 @@ def verify_bundle(bundle: Path, *, smoke: bool) -> None:
         ], env=env, cwd=bundle.parent, check=True, timeout=180)
 
 
-def build(work: Path, arch: str, *, smoke: bool) -> Path:
-    if sys.platform != "darwin" or platform.machine() != MACHINES[arch]:
+def build(work: Path, arch: str, *, smoke: bool, cross_build: bool = False) -> Path:
+    if cross_build and (arch != "arm64" or platform.machine() != MACHINES["x64"] or smoke):
+        raise ValueError("Cross-building requires an Intel Mac and --arch arm64 without --smoke-test")
+    runner_arch = "x64" if cross_build else arch
+    if sys.platform != "darwin" or platform.machine() != MACHINES[runner_arch]:
         raise ValueError(f"Build the {arch} ZIP on a native {MACHINES[arch]} macOS host")
     work = work.resolve()
     downloads = work / "downloads"
@@ -336,7 +349,7 @@ def build(work: Path, arch: str, *, smoke: bool) -> Path:
         payload = bundle / PAYLOAD
         copy_sources(payload, revision)
         install_python(payload, downloads, arch)
-        install_node(payload, downloads, stage, arch)
+        install_node(payload, downloads, stage, arch, runner_arch)
         compile_launcher(bundle, arch, revision)
         sign(bundle, native_files(bundle, arch))
 
@@ -348,6 +361,8 @@ def build(work: Path, arch: str, *, smoke: bool) -> Path:
         subprocess.run(["/usr/bin/ditto", "-x", "-k", "--norsrc", temporary, extracted], check=True, timeout=300)
         verify_bundle(extracted / APP, smoke=smoke)
         temporary.replace(output)
+    if cross_build:
+        print("Verified the arm64 architecture and application signature. Launch smoke test requires an Apple Silicon host.")
     print(f"Bundle {output}")
     print(f"Bundle SHA-256 {shared.digest(output)}")
     return output
@@ -358,9 +373,10 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, required=True, help="directory for verified downloads and the release ZIP")
     parser.add_argument("--arch", required=True, choices=MACHINES, help="native macOS architecture")
     parser.add_argument("--smoke-test", action="store_true", help="start the extracted app using a disposable profile")
+    parser.add_argument("--cross-build", action="store_true", help="produce an arm64 ZIP on an Intel Mac")
     args = parser.parse_args()
     try:
-        build(args.work_dir, args.arch, smoke=args.smoke_test)
+        build(args.work_dir, args.arch, smoke=args.smoke_test, cross_build=args.cross_build)
     except (OSError, ValueError, BadZipFile, tarfile.TarError, subprocess.SubprocessError) as error:
         parser.exit(1, f"macOS package build failed: {error}\n")
 
