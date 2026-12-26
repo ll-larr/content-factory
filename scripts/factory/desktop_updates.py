@@ -1,4 +1,4 @@
-"""Prepare a verified Windows release for the desktop launcher's handoff."""
+"""Read official desktop releases and prepare the Windows launcher's handoff."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -157,7 +157,8 @@ def _master_version() -> str:
     return version
 
 
-def _release(version: str) -> Release | None:
+def _release(version: str, *, bundle: str = BUNDLE,
+             platform_name: str = "Windows", allow_missing_asset: bool = False) -> Release | None:
     tag = f"desktop-{version}"
     data = _json(f"releases/tags/{tag}", optional=True)
     if data is None:
@@ -166,11 +167,13 @@ def _release(version: str) -> Release | None:
     if (data.get("tag_name") != tag or data.get("draft") is not False or data.get("prerelease") is not False
             or not isinstance(assets, list)):
         raise RuntimeError(BAD_METADATA)
-    matches = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == BUNDLE]
+    matches = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == bundle]
+    if not matches and allow_missing_asset:
+        return None
     if len(matches) != 1:
         raise RuntimeError(BAD_METADATA)
     asset = matches[0]
-    url = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{BUNDLE}"
+    url = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{bundle}"
     size, checksum = asset.get("size"), asset.get("digest")
     if (asset.get("browser_download_url") != url or asset.get("state") != "uploaded" or
             type(size) is not int or not 0 < size <= MAX_BUNDLE_SIZE or
@@ -183,7 +186,7 @@ def _release(version: str) -> Release | None:
         raise RuntimeError(BAD_METADATA)
     name = data.get("name")
     title = " ".join(name.split())[:160] if isinstance(name, str) else ""
-    return Release(version, title or f"Content Factory Windows {version[:12]}", url, checksum[7:], size)
+    return Release(version, title or f"Content Factory {platform_name} {version[:12]}", url, checksum[7:], size)
 
 
 def _download(release: Release, path: Path) -> None:

@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from factory import environment  # noqa: E402
 from factory.env import load_env  # noqa: E402
+from factory.macos_updates import MacOSUpdateBackend  # noqa: E402
 from factory.providers.local_state import LockBusy, StateError, lock_file, private_directory, write_atomic  # noqa: E402
 import serve  # noqa: E402
 
@@ -131,7 +132,7 @@ def _stop_on_input(server: ThreadingHTTPServer) -> None:
     for line in sys.stdin:
         if line.strip() != "CF_STOP":
             continue
-        if serve.RUNNER.is_running():
+        if not server.updates.begin_shutdown():
             print("CF_BUSY", flush=True)
             continue
         break
@@ -193,6 +194,7 @@ def main(argv=None) -> int:
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args(argv)
     os.umask(0o077)
+    handoff = None
     try:
         profile = _profile_directory(args.profile_dir, args.smoke_test)
         lock = profile / "panel.lock"
@@ -204,7 +206,10 @@ def main(argv=None) -> int:
                 if args.smoke_test:
                     _smoke_test(server, profile)
                 else:
+                    serve.configure_updates(server, root=ROOT, backend=MacOSUpdateBackend(ROOT, profile))
                     _run_panel(server)
+            if not args.smoke_test:
+                handoff = serve.finish_update(server)
     except LockBusy:
         print("CF_ERROR Content Factory уже запущен. Откройте панель через значок приложения в Dock.", flush=True)
         return 1
@@ -214,6 +219,8 @@ def main(argv=None) -> int:
     except (OSError, ImportError, subprocess.SubprocessError, ValueError) as error:
         print(f"CF_ERROR Не удалось запустить локальную панель. {error}", flush=True)
         return 1
+    if handoff is not None:
+        print(f"CF_UPDATE {handoff}", flush=True)
     return 0
 
 

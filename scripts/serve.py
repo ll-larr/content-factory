@@ -126,9 +126,11 @@ def _ensure_update_idle() -> None:
         raise updates.UpdateBlocked("Дождитесь завершения активной генерации в проектах.")
 
 
-def configure_updates(server, *, root=ROOT, restart_git=False) -> None:
+def configure_updates(server, *, root=ROOT, restart_git=False, backend: updates.Backend | None = None) -> None:
+    if backend is None:
+        backend = updates.backend_for(root, restart_git=restart_git, ensure_idle=_ensure_update_idle)
     server.updates = updates.UpdateController(
-        updates.backend_for(root, restart_git=restart_git, ensure_idle=_ensure_update_idle),
+        backend,
         busy=lambda: RUNNER.is_running(),
         ensure_idle=_ensure_update_idle,
         request_shutdown=server.shutdown,

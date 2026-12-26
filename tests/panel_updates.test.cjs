@@ -307,6 +307,32 @@ test("handles a server rejection and failures during the installation", async ()
   }
 });
 
+test("offers a retry when the desktop launcher restores the previous version", async () => {
+  let next = available({mode: "desktop"});
+  const app = panel(({url}) => json(url.endsWith("/install") ? {...next, status: "installing"} : next));
+  await flush();
+  app.click("updates-install");
+  await flush();
+
+  next = available({mode: "desktop", status: "current", current: newer, instance: "other"});
+  await app.advance(1800);
+  assert.equal(app.get("updates-title").textContent, "Устанавливаем обновление");
+  assert.equal(app.reloads, 0);
+
+  next = available({mode: "desktop", status: "checking", latest: null, instance: "restored"});
+  await app.advance(1800);
+  assert.equal(app.get("updates-message").textContent, "Новая версия не запустилась. Открыта прежняя версия панели.");
+  assert.equal(app.get("updates-install").textContent, "Проверить снова");
+  assert.equal(app.get("updates-install").disabled, false);
+  assert.equal(app.reloads, 0);
+
+  next = available({mode: "desktop", instance: "restored"});
+  app.click("updates-install");
+  await flush();
+  assert.equal(app.requests.at(-1).url, "/api/updates?refresh=1");
+  assert.equal(app.get("updates-install").textContent, "Обновить");
+});
+
 test("finishes a concurrent server check instead of leaving the install card waiting", async () => {
   const app = panel(({url}) => {
     if (url.endsWith("/install")) return json(available({status: "checking", error: "Дождитесь окончания проверки."}), 409);

@@ -100,6 +100,7 @@ class UpdateController:
         self._request_shutdown = request_shutdown
         self._lock = threading.Lock()
         self._active_operations = 0
+        self._closing = False
         self._instance = uuid.uuid4().hex
         self._mode = backend.mode if backend else "none"
         self._current = backend.current_version() if backend else None
@@ -115,7 +116,7 @@ class UpdateController:
         if backend and not valid_version(self._current):
             self._current = None
             self._status = "unsupported"
-            self._message = ("Эта сборка Windows не поддерживает автоматическое обновление."
+            self._message = ("Эта сборка Content Factory не поддерживает автоматическое обновление."
                              if self._mode == "desktop" else "Не удалось определить текущую версию Git.")
 
     def _snapshot(self) -> dict:
@@ -136,7 +137,7 @@ class UpdateController:
         with self._lock:
             interval = _MANUAL_INTERVAL if refresh else _AUTOMATIC_INTERVAL
             due = self._checked_at is None or time.monotonic() - self._checked_at >= interval
-            if (due and not self._checking and self._status not in _UPDATE_PHASES
+            if (due and not self._checking and not self._closing and self._status not in _UPDATE_PHASES
                     and self._status != "unsupported"):
                 self._checking = True
                 self._checked_at = time.monotonic()
@@ -155,7 +156,7 @@ class UpdateController:
             if reason:
                 status, message = "blocked", reason
             elif latest is None and self._mode == "desktop":
-                status, message = "current", "Готовое обновление для Windows пока не опубликовано."
+                status, message = "current", "Готовое обновление пока не опубликовано."
             elif latest == self._current:
                 status, message = "current", "Установлена актуальная версия панели."
             else:
@@ -174,6 +175,8 @@ class UpdateController:
             self._checking = False
 
     def _require_target(self, version: str) -> None:
+        if self._closing:
+            raise UpdateRequestError(409, "Панель завершает работу.")
         if not valid_version(version):
             raise UpdateRequestError(400, "Укажите полный идентификатор версии обновления.")
         if self._status in _UPDATE_PHASES:
@@ -198,6 +201,8 @@ class UpdateController:
     def operation(self):
         """Не начинать обработку записывающих запросов во время замены кода."""
         with self._lock:
+            if self._closing:
+                raise UpdateRequestError(409, "Панель завершает работу.")
             if self._status in _UPDATE_PHASES:
                 raise UpdateRequestError(409, INSTALLING_MESSAGE)
             self._active_operations += 1
@@ -246,6 +251,14 @@ class UpdateController:
     def restarting(self) -> bool:
         with self._lock:
             return self._status == "restarting"
+
+    def begin_shutdown(self) -> bool:
+        """Reserve an idle panel for shutdown outside an update."""
+        with self._lock:
+            if self._status in _UPDATE_PHASES or self._active_operations or self._busy():
+                return False
+            self._closing = True
+            return True
 
     def finish(self) -> str | None:
         with self._lock:

@@ -330,6 +330,9 @@ def verify_bundle(bundle: Path, *, smoke: bool) -> None:
         subprocess.run([
             str(bundle / LAUNCHER), "--smoke-test", "--profile-dir", str(bundle.parent / "Smoke Profile"),
         ], env=env, cwd=bundle.parent, check=True, timeout=180)
+        subprocess.run([
+            sys.executable, "-B", str(REPO / "tests/macos_update_smoke.py"), "--app", str(bundle),
+        ], check=True, timeout=600)
 
 
 def build(work: Path, arch: str, *, smoke: bool, cross_build: bool = False) -> Path:

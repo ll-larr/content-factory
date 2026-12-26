@@ -204,7 +204,10 @@
   }
 
   function startObservation(version, requested, accepted) {
-    installation = {version, requested, accepted, instance: snapshot.instance, mode: snapshot.mode, started: Date.now()};
+    installation = {
+      version, requested, accepted, current: revision(snapshot.current),
+      instance: snapshot.instance, mode: snapshot.mode, started: Date.now(),
+    };
     render();
     return installation;
   }
@@ -252,6 +255,10 @@
       if (progress(next.status)) {
         attempt.accepted = true;
         apply(next);
+      } else if (attempt.mode === "desktop" && next.mode === "desktop" && attempt.accepted && next.instance &&
+                 next.instance !== attempt.instance && attempt.current && next.current === attempt.current) {
+        finish({...next, status: "error"}, "Новая версия не запустилась. Открыта прежняя версия панели.");
+        return;
       } else if (next.instance === attempt.instance && (next.status === "error" || next.status === "blocked")) {
         finish(next);
         return;
