@@ -51,6 +51,15 @@ COMPOSITIONS = {"16x9": "Episode16x9", "9x16": "Episode9x16"}
 def run_node(cmd: list[str], cwd: Path = MONTAGE_DIR) -> int:
     """Выполнить команду Remotion. Вывод идёт напрямую в консоль пользователя:
     рендер длинный, прогресс важнее аккуратного захвата."""
+    if environment.macos_profile() is not None:
+        command = [str(ROOT / environment.MACOS_NODE), str(cwd / environment.REMOTION_CLI),
+                   *cmd[1:], "--bundle-cache=false"]
+        if cmd[1] == "render":
+            browser = environment.macos_browser()
+            if browser is None:
+                raise OSError("Для монтажа установите Google Chrome в папку «Программы».")
+            command.extend([f"--browser-executable={browser}", "--chrome-mode=chrome-for-testing"])
+        return subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL).returncode
     if os.environ.get(environment.DESKTOP_FLAG) == "1":
         command = [str(ROOT / environment.DESKTOP_NODE), str(cwd / environment.REMOTION_CLI), *cmd[1:]]
         browser = os.environ.get(environment.DESKTOP_BROWSER)

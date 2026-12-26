@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 # Сколько ждём ответа `--version`. Секунда — это уже застрявший процесс, а не
@@ -60,7 +61,25 @@ MONTAGE_INSTALL = "npm install --prefix montage"
 DESKTOP_FLAG = "CONTENT_FACTORY_DESKTOP"
 DESKTOP_BROWSER = "CONTENT_FACTORY_REMOTION_BROWSER"
 DESKTOP_NODE = Path("runtime/node/node.exe")
+MACOS_NODE = Path("runtime/node/bin/node")
+MACOS_PROFILE = "CONTENT_FACTORY_MACOS_PROFILE"
 REMOTION_CLI = Path("node_modules/@remotion/cli/remotion-cli.js")
+
+
+def macos_profile() -> Path | None:
+    value = os.environ.get(MACOS_PROFILE)
+    return Path(value) if value and sys.platform == "darwin" else None
+
+
+def macos_browser() -> Path | None:
+    configured = os.environ.get(DESKTOP_BROWSER)
+    if configured:
+        candidates = (Path(configured).expanduser(),)
+    else:
+        candidates = tuple(applications / "Google Chrome.app/Contents/MacOS/Google Chrome"
+                           for applications in (Path("/Applications"), Path.home() / "Applications"))
+    return next((path for path in candidates
+                 if path.is_absolute() and path.is_file() and os.access(path, os.X_OK)), None)
 
 
 def desktop_tool_env(root: Path, cache: Path) -> dict[str, str]:
@@ -96,18 +115,32 @@ def _version(tool: str) -> str:
 def check(repo_root: Path | str = Path(".")) -> list[dict]:
     """Состояние каждой зависимости: найдена ли, где, зачем нужна."""
     root = Path(repo_root)
-    desktop = os.environ.get(DESKTOP_FLAG) == "1"
+    macos = macos_profile() is not None
+    desktop = macos or os.environ.get(DESKTOP_FLAG) == "1"
     rows = []
     for spec in REQUIREMENTS:
         if desktop and spec["id"] == "npx":
             continue  # Настольный запуск вызывает Remotion напрямую через Node.
         if desktop and spec["id"] == "node":
-            executable = (root / DESKTOP_NODE).absolute()
+            executable = (root / (MACOS_NODE if macos else DESKTOP_NODE)).absolute()
             path = str(executable) if executable.is_file() else None
         else:
             path = shutil.which(spec["id"])
         rows.append({**spec, "found": path is not None, "path": path or "",
                      "version": _version(path) if path else ""})
+
+    if macos:
+        ffprobe = shutil.which("ffprobe")
+        browser = macos_browser()
+        rows.extend((
+            {"id": "ffprobe", "label": "ffprobe", "why": "проверка формата медиа",
+             "breaks": "импорт и монтаж медиа", "install": {"macos": "brew install ffmpeg"},
+             "found": ffprobe is not None, "path": ffprobe or "",
+             "version": _version(ffprobe) if ffprobe else ""},
+            {"id": "chrome", "label": "Google Chrome", "why": "Remotion рендерит кадры в Chrome",
+             "breaks": "монтаж эпизода", "install": {"macos": "установите Google Chrome в папку «Программы»"},
+             "found": browser is not None, "path": str(browser) if browser else "", "version": ""},
+        ))
 
     modules = root / MONTAGE_MODULES
     installed = (root / "montage" / REMOTION_CLI).is_file() if desktop else modules.is_dir()
@@ -133,7 +166,6 @@ def problems(repo_root: Path | str = Path("."), *,
              os_name: str | None = None) -> list[str]:
     """По строке на каждое отсутствующее: что сломается и чем ставится."""
     if os_name is None:
-        import sys
         os_name = {"win32": "windows", "darwin": "macos"}.get(
             sys.platform, "linux")
     return [f"{row['label']} не найден — не будет работать {row['breaks']}. "

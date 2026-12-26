@@ -20,6 +20,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from factory.environment import macos_profile
+
 CATALOG_URL = "https://openrouter.ai/api/v1/models"
 CACHE_NAME = "openrouter-models.json"
 CACHE_TTL_SECONDS = 24 * 3600
@@ -202,7 +204,10 @@ def _shape(raw: dict) -> list[dict]:
     return _latest(models)
 
 
-def _model_catalog(cache_dir: Path | str) -> dict:
+def _model_catalog(cache_dir: Path | str | None) -> dict:
+    if cache_dir is None:
+        profile = macos_profile()
+        cache_dir = profile / "cache" if profile else Path(".")
     cache = Path(cache_dir) / CACHE_NAME
     cached = None
     if cache.is_file():
@@ -241,12 +246,12 @@ def _model_catalog(cache_dir: Path | str) -> dict:
     return raw
 
 
-def text_models(cache_dir: Path | str = Path(".")) -> list[dict]:
+def text_models(cache_dir: Path | str | None = None) -> list[dict]:
     """Модели для выбора в панели. Сеть дёргается не чаще раза в сутки."""
     return _shape(_model_catalog(cache_dir))
 
 
-def model_supports_images(model_id: str, cache_dir: Path | str = Path(".")) -> bool | None:
+def model_supports_images(model_id: str, cache_dir: Path | str | None = None) -> bool | None:
     """Свойство выбранной модели, включая ранее выбранные версии."""
     if (model_id.startswith("~") or model_id.endswith((":batch", ":online"))
             or model_id == "openrouter/auto"):

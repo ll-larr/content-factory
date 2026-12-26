@@ -1,4 +1,4 @@
-name: Windows release
+name: Desktop release
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-release-${{ github.sha }}
+  group: desktop-build-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -42,44 +42,190 @@ jobs:
           path: ${{ runner.temp }}/content-factory-release/Content-Factory-Windows-x64.zip
           if-no-files-found: error
           compression-level: 0
+          overwrite: true
+          retention-days: 3
+
+  build-macos:
+    if: github.repository == 'll-larr/content-factory' && github.ref == 'refs/heads/master'
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
+      - name: Build and smoke-test ZIP
+        shell: bash
+        env:
+          BUILD_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -B desktop/macos/build.py --work-dir "$RUNNER_TEMP/content-factory-release" \
+            --arch "$BUILD_ARCH" --smoke-test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-package-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/content-factory-release/Content-Factory-macOS-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
           retention-days: 3
 
   publish:
-    needs: build
+    if: github.repository == 'll-larr/content-factory' && github.ref == 'refs/heads/master'
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: write
+    concurrency:
+      group: content-factory-desktop-publish
+      queue: max
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-package-${{ github.sha }}
-      - name: Publish the ZIP for this commit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: macos-package-*-${{ github.sha }}
+          merge-multiple: true
+      - name: Verify and publish desktop ZIPs
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          fail() {
+            printf '::error::%s\n' "$*" >&2
+            exit 1
+          }
+
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || fail 'Invalid build commit'
           tag="desktop-$GITHUB_SHA"
-          archive=Content-Factory-Windows-x64.zip
+          ref="refs/tags/$tag"
+          repo="repos/$GITHUB_REPOSITORY"
+          archives=(Content-Factory-Windows-x64.zip Content-Factory-macOS-arm64.zip Content-Factory-macOS-x64.zip)
+          archive_names=$(printf '%s\n' "${archives[@]}" | jq -Rn '[inputs] | sort')
+          for archive in "${archives[@]}"; do
+            [[ -s "$archive" ]] || fail "Missing or empty package $archive"
+          done
+
+          archive_digests() {
+            sha256sum --binary "${archives[@]}" | jq -Rnc \
+              '[inputs | split(" *") | {name: .[1], digest: ("sha256:" + .[0])}] | sort_by(.name)'
+          }
+          asset_digests() {
+            jq -c '.assets | map({name, digest}) | sort_by(.name)'
+          }
+          verify_release() {
+            jq -e --arg tag "$tag" --argjson draft "$1" --argjson names "$archive_names" \
+              --arg base "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/" '
+              .tag_name == $tag and .draft == $draft and .prerelease == false and
+              (.assets | map(.name) | sort) == $names and
+              all(.assets[]; .state == "uploaded" and (.size | type == "number" and . > 0) and
+                (.digest | test("^sha256:[0-9a-f]{64}$")) and
+                ($draft or .browser_download_url == ($base + .name)))
+            ' >/dev/null || fail "Unexpected release metadata for $tag (draft=$1)"
+          }
+          verify_tag() {
+            gh api "$repo/git/ref/tags/$tag" |
+              jq -e --arg ref "$ref" --arg sha "$GITHUB_SHA" \
+                '.ref == $ref and .object.type == "commit" and .object.sha == $sha' >/dev/null ||
+              fail "Release tag $tag does not reference $GITHUB_SHA"
+          }
+
+          local_digests=$(archive_digests)
+          release=$(gh api --paginate "$repo/releases?per_page=100" | jq -cs --arg tag "$tag" '
+            [.[][] | select(.tag_name == $tag)] |
+            if length > 1 then error("Multiple releases for " + $tag) else .[0] end
+          ')
+          if jq -e '.draft == false' <<< "$release" >/dev/null; then
+            verify_tag
+            verify_release false <<< "$release"
+            published_digests=$(asset_digests <<< "$release")
+            if [[ "$published_digests" != "$local_digests" ]]; then
+              # Rebuilding a signed app can produce a different ZIP for the same source commit.
+              published_dir=$(mktemp -d "$RUNNER_TEMP/published-desktop-XXXXXX")
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+                --pattern 'Content-Factory-*.zip' --dir "$published_dir"
+              [[ "$(cd "$published_dir" && archive_digests)" == "$published_digests" ]] ||
+                fail "Published packages for $tag failed checksum verification"
+            fi
+            exit 0
+          fi
+
+          tagged_commit=$(gh api "$repo/git/matching-refs/tags/$tag" | jq -r --arg ref "$ref" '
+            .[] | select(.ref == $ref) |
+            if .object.type == "commit" then .object.sha else error("Expected a lightweight release tag") end
+          ')
+          [[ -z "$tagged_commit" || "$tagged_commit" == "$GITHUB_SHA" ]] ||
+            fail "Release tag $tag already points to a different commit"
+          if [[ "$release" == null ]]; then
+            title=$(gh api "$repo/commits/$GITHUB_SHA" --jq '.commit.message | split("\n")[0][:100]')
+            release=$(gh api --method POST "$repo/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" \
+              -f name="${title:-Content Factory Desktop ${GITHUB_SHA:0:12}}" \
+              -f body="Windows x64 · macOS arm64 · macOS x64 · $GITHUB_SHA" -F draft=true)
+          fi
+          jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" --arg tagged_commit "$tagged_commit" \
+            --argjson names "$archive_names" '
+            .tag_name == $tag and .draft == true and .prerelease == false and
+            (.target_commitish == $sha or $tagged_commit == $sha) and
+            all(.assets[]; .name as $name | $names | index($name) != null)
+          ' <<< "$release" >/dev/null || fail "Unexpected draft or extra assets for $tag"
+
+          release_id=$(jq -er '.id | select(type == "number")' <<< "$release")
+          release_api="$repo/releases/$release_id"
+          upload_url=$(jq -er '.upload_url | split("{")[0]' <<< "$release")
+          [[ "$upload_url" == "https://uploads.github.com/$release_api/assets" ]] || fail 'Invalid upload URL'
+          for archive in "${archives[@]}"; do
+            digest=$(jq -er --arg name "$archive" '.[] | select(.name == $name) | .digest' <<< "$local_digests")
+            asset=$(jq -c --arg name "$archive" '[.assets[] | select(.name == $name)][0]' <<< "$release")
+            if jq -e --arg digest "$digest" '.state == "uploaded" and .digest == $digest' <<< "$asset" >/dev/null; then
+              continue
+            fi
+            if [[ "$asset" != null ]]; then
+              asset_id=$(jq -er '.id | select(type == "number")' <<< "$asset")
+              gh api --method DELETE "$repo/releases/assets/$asset_id"
+            fi
+            curl --fail --silent --show-error --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'Accept: application/vnd.github+json' --header 'Content-Type: application/zip' \
+              --data-binary "@$archive" \
+              "$upload_url?name=$archive" >/dev/null
+          done
+
+          release=$(gh api "$release_api")
+          verify_release true <<< "$release"
+          [[ "$(asset_digests <<< "$release")" == "$local_digests" ]] || fail 'Draft package checksum mismatch'
+          if [[ -z "$tagged_commit" ]]; then
+            gh api --method POST "$repo/git/refs" -f ref="$ref" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          verify_tag
+
           latest=false
-          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/branches/master" --jq '.commit.sha')" == "$GITHUB_SHA" ]]; then
+          master_commit=$(gh api "$repo/branches/master" --jq '.commit.sha')
+          if [[ "$master_commit" == "$GITHUB_SHA" ]]; then
             latest=true
           fi
-          if draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft'); then
-            if [[ "$draft" == true ]]; then
-              gh release upload "$tag" "$archive" --clobber --repo "$GITHUB_REPOSITORY"
-              gh release edit "$tag" --draft=false --latest="$latest" --repo "$GITHUB_REPOSITORY"
-            fi
-          else
-            title=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.commit.message | split("\n")[0][:100]')
-            gh release create "$tag" "$archive" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title="${title:-Content Factory Windows ${GITHUB_SHA:0:12}}" \
-              --notes "Windows x64 · $GITHUB_SHA" --latest="$latest"
+          gh api --method PATCH "$release_api" -F draft=false -f make_latest="$latest" >/dev/null
+
+          published_api="$repo/releases/tags/$tag"
+          if ! release=$(gh api "$published_api"); then
+            sleep 2
+            release=$(gh api "$published_api")
           fi
-          ref_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq 'select(.object.type == "commit") | .object.sha')
-          [[ "$ref_sha" == "$GITHUB_SHA" ]]
-          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" \
-            --jq '.assets[] | select(.name == "Content-Factory-Windows-x64.zip" and .state == "uploaded") | .digest')
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          verify_release false <<< "$release"
+          [[ "$(asset_digests <<< "$release")" == "$local_digests" ]] || fail 'Published package checksum mismatch'
+          verify_tag
